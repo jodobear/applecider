@@ -59,6 +59,12 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain and WASM target
         run: rustup target add wasm32-unknown-unknown
+      # secp256k1-sys compiles C for the WASM target.
+      - name: Install clang and llvm-ar
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
       # This checks portable modules only. Browser runtime support is untested.
       - name: Check event and streams modules
         run: cargo check --locked --manifest-path .github/wasm-probe/Cargo.toml --target wasm32-unknown-unknown
+        env:
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
