@@ -38,10 +38,10 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
 ///
 /// Fields within one filter are combined with logical AND. Values within
 /// `ids`, `authors` and `kinds` are combined with logical OR. A NIP-91 `&t`
-/// key requires every listed value. A NIP-01 `#t` key requires any of its
-/// values not also listed under `&t`; when none remain, it adds no constraint.
-/// [`Filter::matches`] currently also treats an empty tag value list as no
-/// constraint.
+/// key requires every listed value; an empty `&t` list adds no constraint.
+/// An absent tag selector adds no constraint. An explicitly empty NIP-01
+/// `#t` list matches nothing. A nonempty `#t` list requires any of its values
+/// not also listed under `&t`; when all are covered, it adds no constraint.
 pub struct Filter {
   /// Exact event IDs accepted by this filter.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +111,9 @@ impl Filter {
     }
 
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('#')) {
+      if values.is_empty() {
+        return false;
+      }
       let name = &key[1..];
       let and_values = self.tags.iter().find_map(|(key, values)| {
         key
@@ -141,6 +144,9 @@ impl Filter {
   pub fn with_nip91_compatibility(&self) -> Self {
     let mut compatible = self.clone();
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
+      if values.is_empty() {
+        continue;
+      }
       let or_values = compatible
         .tags
         .entry(format!("#{}", &key[1..]))
@@ -240,6 +246,68 @@ mod tests {
     };
 
     assert!(!filter.matches(&event()));
+  }
+
+  #[test]
+  fn empty_tag_list_matches_nothing() {
+    let event = event();
+    for json in [
+      r##"{"#e":[]}"##,
+      r##"{"#p":[]}"##,
+      r##"{"#e":[],"#p":["mentioned"]}"##,
+      r##"{"#p":[],"&p":["mentioned"]}"##,
+    ] {
+      let filter: Filter = serde_json::from_str(json).unwrap();
+      assert!(!filter.matches(&event), "{json}");
+    }
+  }
+
+  #[test]
+  fn absent_and_nonempty_tag_selectors_keep_their_constraints() {
+    let event = event();
+    for (json, expected) in [
+      (r#"{}"#, true),
+      (r##"{"#p":["mentioned"]}"##, true),
+      (r##"{"#p":["other","mentioned"]}"##, true),
+      (r##"{"#p":["other"]}"##, false),
+    ] {
+      let filter: Filter = serde_json::from_str(json).unwrap();
+      assert_eq!(filter.matches(&event), expected, "{json}");
+    }
+  }
+
+  #[test]
+  fn control_empty_author_and_time_bounds() {
+    let event = event();
+    for (json, expected) in [
+      (r#"{"ids":[]}"#, false),
+      (r#"{"authors":[]}"#, false),
+      (r#"{"kinds":[]}"#, false),
+      (r#"{"until":0}"#, false),
+      (r#"{"since":100,"until":100}"#, true),
+      (r#"{"limit":0}"#, true),
+    ] {
+      let filter: Filter = serde_json::from_str(json).unwrap();
+      assert_eq!(filter.matches(&event), expected, "{json}");
+    }
+  }
+
+  #[test]
+  fn nip91_empty_and_list_preserves_matching_after_compatibility() {
+    let event = event();
+    for (json, expected) in [
+      (r#"{"&p":[]}"#, true),
+      (r##"{"&p":[],"#p":["mentioned"]}"##, true),
+      (r##"{"&p":[],"#p":[]}"##, false),
+    ] {
+      let filter: Filter = serde_json::from_str(json).unwrap();
+      assert_eq!(filter.matches(&event), expected, "{json}");
+      assert_eq!(
+        filter.with_nip91_compatibility().matches(&event),
+        expected,
+        "{json}"
+      );
+    }
   }
 
   #[test]
