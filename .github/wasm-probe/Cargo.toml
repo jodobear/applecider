@@ -14,3 +14,4 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 async-stream = "0.3.6"
 lru = "0.19.2"
+nostr = { version = "0.45.8", default-features = false, features = ["std"] }

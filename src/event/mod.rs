@@ -1,11 +1,18 @@
 //! Nostr event values, filter values, and their pure matching helpers.
+//!
+//! [`VerifiedEvent`] marks an event whose ID and signature have been checked.
+
+mod verified;
+
+pub use verified::{VerifiedEvent, VerifyError};
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// A Nostr event in wire format. Decoding alone does not verify its ID or signature.
+/// A Nostr event in wire format. Decoding alone does not verify its ID or signature;
+/// [`VerifiedEvent::try_from`] checks both.
 pub struct Event {
   pub id: String,
   pub pubkey: String,

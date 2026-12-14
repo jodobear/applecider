@@ -21,6 +21,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 url = "2.5.9"
 lru = "0.19.2"
+# Event ID and signature verification. NIP features stay off.
+nostr = { version = "0.45.8", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "signal", "test-util", "io-util"] }
