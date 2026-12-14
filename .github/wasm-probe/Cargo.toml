@@ -1,0 +1,16 @@
+[package]
+name = "wasm-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Match root dependency versions. Tokio omits native networking features.
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", default-features = false, features = ["sync", "rt", "time", "macros"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+async-stream = "0.3.6"
+lru = "0.19.2"
