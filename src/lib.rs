@@ -20,5 +20,8 @@ pub mod streams;
 /// Protocol-neutral connection and socket building blocks.
 pub mod transport;
 
-pub use event::{Event, Filter, ReplaceKey, candidate_wins, compare_events_newest_first};
+pub use event::{
+  Event, Filter, ReplaceKey, VerifiedEvent, VerifyError, VerifyErrorKind, candidate_wins,
+  compare_events_newest_first,
+};
 pub use streams::{Driver, Source, StreamError};
