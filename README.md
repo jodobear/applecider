@@ -18,7 +18,9 @@ Default group request policy allows five-second grace after first EOSE. Drain st
 
 ## Try it
 
-Requires Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use), and locked dependencies. Demos contact live public relays.
+Requires Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use), a C compiler for aws-lc-rs, and locked dependencies. Demos contact live public relays.
+
+Native TLS enables rustls's aws-lc-rs provider and prefers hybrid post-quantum key exchange when supported by the relay. The demo installs this provider explicitly. Hosts that enable multiple rustls providers must install their chosen process default before opening TLS connections.
 
 ```sh
 # Live subscription, explicit retry across transport sessions. Stop after 10 seconds.
