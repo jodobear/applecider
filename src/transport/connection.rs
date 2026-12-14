@@ -1669,7 +1669,7 @@ mod runtime_tests {
   #[test]
   fn websocket_validation_preserves_causal_error() {
     type InvalidCase = (fn(&mut WebSocketConfig), WebSocketError);
-    let cases: [InvalidCase; 5] = [
+    let cases: [InvalidCase; 6] = [
       (
         |config: &mut WebSocketConfig| config.max_message_size = 0,
         WebSocketError::ZeroMaxMessageSize,
@@ -1684,6 +1684,10 @@ mod runtime_tests {
       ),
       (
         |config: &mut WebSocketConfig| config.max_write_buffer_size = 1,
+        WebSocketError::MaxWriteBufferBelowWriteBuffer,
+      ),
+      (
+        |config: &mut WebSocketConfig| config.max_write_buffer_size = config.write_buffer_size,
         WebSocketError::MaxWriteBufferBelowWriteBuffer,
       ),
       (
