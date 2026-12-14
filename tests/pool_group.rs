@@ -1,4 +1,4 @@
-//! Black-box adversarial checks for Phase 04's public pool and group contracts.
+//! Black-box adversarial checks for the public pool and group contracts.
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use rustic_applesauce::relay::{

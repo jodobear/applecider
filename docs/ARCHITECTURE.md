@@ -12,7 +12,7 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 | Relay protocol | [protocol.rs](../src/relay/protocol.rs): NIP-01 codecs, capabilities, live subscriptions, finite requests, publication acknowledgments, parent events. |
 | Identity/pool | [identity.rs](../src/relay/identity.rs): canonical relay keys. [pool.rs](../src/relay/pool.rs): relay reuse, pooled handles, aggregate driver. |
 | Groups | [group.rs](../src/relay/group.rs): fixed/dynamic membership, per-relay tagged outcomes, bounded deduplication, finite completion policies. Fan-out belongs here; pool has no pool-wide request/subscribe/publish methods. |
-| Hosts | [main.rs](../src/main.rs), [demos/](../src/demos/mod.rs): assemble handles/drivers, poll ops, report outcomes, request/await shutdown. |
+| Hosts | [demo example](../examples/demo/main.rs), [demos/](../examples/demo/demos/mod.rs): assemble handles/drivers, poll ops, report outcomes, request/await shutdown. |
 
 ### Operation flow
 
@@ -21,7 +21,7 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 3. Relay operation obtains decoded event view, admits REQ/EVENT, then polls replies. Reply routing uses subscription ID or published event ID. Current view construction alone does not register actual socket receiver.
 4. Finite single-relay request emits EOSE and ends with best-effort CLOSE. Live subscription emits EOSE and keeps listening. CLOSED, errors, cancellation, timeout have distinct outcomes.
 5. Group adds source identity, merges member work, suppresses repeated claimed event IDs within bounded activation cache. Finite default is first EOSE plus grace. Drain until stream ends; other members can still reply during grace. Source exhaustion can finish sooner.
-6. App drops views, requests shutdown, awaits returned driver. Retry requires explicit caller policy. [Live demo](../src/demos/relay_websocket.rs) reactivates subscription after terminal sessions.
+6. App drops views, requests shutdown, awaits returned driver. Retry requires explicit caller policy. [Live demo](../examples/demo/demos/relay_websocket.rs) reactivates subscription after terminal sessions.
 
 `ManagedSocket::events()` starts listener/demand when polled. `ManagedSocket::subscribe()` acquires lease immediately and yields `Result<ConnectionEvent, StreamError>`. `state()`, `current_state()`, `backoff_state()` remain passive.
 
@@ -69,7 +69,7 @@ Decision 06 keeps Tokio as default native runtime. Functional core stays synchro
 
 Avoid runtime-specific types in new portable public APIs; preserve existing public compatibility. No generic runtime abstraction, alternative runtime dependency or actor framework without demonstrated need. Existing Tokio-coupled streams/drivers need not all become portable at once.
 
-During subsequent cleanup/implementation planning, audit enabled Tokio features, existing runtime coupling, driver ownership. Current manifest enables Tokio `full`; [sharing](../src/streams/share.rs), [driver shutdown](../src/streams/driver.rs), transport and timed operators use Tokio directly. Plan early `wasm32-unknown-unknown` compilation checks for portable core; separately prove browser networking/lifecycle. These checks refine evidence without changing stabilization and first kind-0 profile CLI sequence. Keep that work on JSON; no negotiation scaffolding required.
+During subsequent cleanup/implementation planning, audit enabled Tokio features, existing runtime coupling, driver ownership. Manifest lists explicit Tokio features: library needs `rt`, `sync`, `time`, `macros`, `net`; demo example and tests add `rt-multi-thread`, `signal`, `io-util`, `test-util` as dev-dependencies only. [Sharing](../src/streams/share.rs), [driver shutdown](../src/streams/driver.rs), transport and timed operators use Tokio directly. Plan early `wasm32-unknown-unknown` compilation checks for portable core; separately prove browser networking/lifecycle. These checks refine evidence without changing stabilization and first kind-0 profile CLI sequence. Keep that work on JSON; no negotiation scaffolding required.
 
 ### State, execution and delivery
 

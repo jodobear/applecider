@@ -1089,18 +1089,18 @@ mod tests {
     assert!(!fresh.observe(&second, &super::RequestEvent::Eose));
   }
   #[test]
-  fn merge_retains_relay_tag_and_terminal_outcome() {
+  fn default_dedup_capacity_is_4096() {
     assert_eq!(GroupConfig::default().dedup_capacity().get(), 4096);
   }
   #[test]
-  fn default_request_forwards_eose_then_completes_after_grace() {
+  fn default_request_eose_grace_is_five_seconds() {
     assert_eq!(
       GroupConfig::default().request_eose_grace(),
       Duration::from_secs(5)
     );
   }
   #[test]
-  fn fixed_empty_operations_complete_without_items() {
+  fn default_membership_capacity_is_64() {
     assert_eq!(GroupConfig::default().membership_capacity().get(), 64);
   }
 
@@ -1163,7 +1163,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn membership_completion_freezes_and_failure_drops_children_once() {
+  async fn initial_membership_failure_ends_subscription_without_relay_calls() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (pool, _driver) =
       RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
@@ -1180,7 +1180,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn empty_group_behavior_is_documented_in_tests() {
+  async fn pending_membership_subscription_waits_without_relay_calls() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (pool, _driver) =
       RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();
@@ -1197,7 +1197,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn dynamic_request_timeout_fuses_and_drops_every_dependency() {
+  async fn pending_membership_request_times_out_once_without_relay_calls() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (pool, _driver) =
       RelayPool::new(Factory(Arc::clone(&calls)), PoolConfig::default()).unwrap();

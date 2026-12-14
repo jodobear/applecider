@@ -18,20 +18,20 @@ Default group request policy allows five-second grace after first EOSE. Drain st
 
 ## Try it
 
-Requires Rust supporting edition 2024 and locked dependencies. No minimum supported compiler declared. Demos contact live public relays.
+Requires Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use), and locked dependencies. Demos contact live public relays.
 
 ```sh
 # Live subscription, explicit retry across transport sessions. Stop after 10 seconds.
-cargo run --locked -- relay-websocket wss://nos.lol --seconds=10
+cargo run --locked --example demo -- relay-websocket wss://nos.lol --seconds=10
 
 # Discover NIP-66 relays, request across five selected relays.
-cargo run --locked -- relay-group wss://relay.nostr.watch --count=5
+cargo run --locked --example demo -- relay-group wss://relay.nostr.watch --count=5
 
 # Generate local API reference.
 cargo doc --locked --no-deps --open
 ```
 
-[Demo dispatcher](src/main.rs) defines flags/defaults. [relay-websocket](src/demos/relay_websocket.rs) shows live retry and shutdown. [relay-group](src/demos/relay_group.rs) shows discovery and fan-out. Relay text and decoded events remain untrusted input.
+[Demo dispatcher](examples/demo/main.rs) defines flags/defaults. [relay-websocket](examples/demo/demos/relay_websocket.rs) shows live retry and shutdown. [relay-group](examples/demo/demos/relay_group.rs) shows discovery and fan-out. Relay text and decoded events remain untrusted input.
 
 ## Documentation
 

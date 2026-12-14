@@ -621,7 +621,6 @@ impl RelayCapabilities {
   };
 }
 
-/// A socket which already sends and receives typed NIP-01 messages.
 /// A socket that already exchanges typed NIP-01 messages.
 pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   /// Backend-specific values retained beside decoded relay replies.
@@ -764,7 +763,7 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
 }
 
 #[derive(Clone, Debug)]
-/// Values produced by [`Relay::req`] and [`Relay::request`].
+/// Values produced by [`Relay::req`]. See [`RequestEvent`] for [`Relay::request`].
 pub enum ReqEvent<P> {
   /// The request was invalid and no activation resources were allocated.
   InvalidInput(Nip01EncodeError),
@@ -783,7 +782,7 @@ pub enum ReqEvent<P> {
 }
 
 #[derive(Clone, Debug)]
-/// Values produced by [`Relay::publish`].
+/// Legacy publication events. [`Relay::publish`] yields [`PublishAck`] or [`PublishError`].
 pub enum PublishEvent<P> {
   Parent(P),
   Sent { event_id: String },
@@ -917,8 +916,8 @@ impl<S: TypedRelaySocket> Relay<S> {
         "rust-streams:{}",
         NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
       );
-      // Subscribe before admission so an immediate relay response cannot race
-      // past this activation's view.
+      // Known gap: this view installs its socket receiver only when first
+      // polled, after admission below, so an immediate reply can still escape.
       let mut events = socket.relay_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
@@ -1208,7 +1207,8 @@ impl<S: TypedRelaySocket> Relay<S> {
       }
       let event = event.clone();
       let event_id = event.id.clone();
-      // Open the view before admission so an immediate OK cannot race past it.
+      // Known gap: this view installs its socket receiver only when first
+      // polled, after admission below, so an immediate OK can still escape.
       let mut events = socket.relay_events();
       let operation_socket = socket.clone();
       let values = stream! {
@@ -2396,7 +2396,7 @@ mod tests {
     ] {
       let production = source.split("#[cfg(test)]").next().unwrap();
       assert!(
-        !production.contains(&["#[cfg(", "any())]"].concat()),
+        !source.contains(&["#[cfg(", "any())]"].concat()),
         "always-false core test gate remains in {name}"
       );
       for forbidden in [

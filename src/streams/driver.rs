@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-/// A boxed explicit driver used when differently-shaped layers are composed.
 /// Type-erased future for a composed layer driver.
 pub type Driver = Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send>>;
 

@@ -50,4 +50,4 @@ Name tests for assertions proved. Default grace duration check proves configured
 
 Keep unit tests beside implementation. Large suite may move to sibling `tests.rs`. Use `tests/` for public-API cross-module behavior. Pure rule: small table, independent expected result. Race: scripted peer through real manager.
 
-Use controlled time, explicit synchronization. In [group grace test](tests/phase04_nyquist.rs), one relay stays silent, preventing every-member completion. For exact deadline, poll without waiting immediately before/at boundary. Open-ended await can advance paused clock past it.
+Use controlled time, explicit synchronization. In [group grace test](tests/pool_group.rs), one relay stays silent, preventing every-member completion. For exact deadline, poll without waiting immediately before/at boundary. Open-ended await can advance paused clock past it.

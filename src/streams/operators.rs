@@ -665,7 +665,7 @@ where
   }
 }
 
-/// Turns one inert stream into a shared [`Multicast`] and the driver feeding it.
+/// Turns one inert stream into a shared `Multicast` and the driver feeding it.
 ///
 /// rxjs `share`. Spawning or awaiting the returned [`Driver`] is what starts the
 /// work; until then the source is not polled and subscribers see nothing. The
@@ -687,7 +687,7 @@ where
   (shared, driver)
 }
 
-/// Turns one inert stream into a shared [`Replay`] and the driver feeding it.
+/// Turns one inert stream into a shared `Replay` and the driver feeding it.
 ///
 /// rxjs `shareReplay(depth)`. Subscribers joining after the driver has started
 /// receive the last `depth` values before continuing live.

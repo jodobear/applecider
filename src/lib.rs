@@ -1,4 +1,4 @@
-//! Composable asynchronous streams for reading from and serving Nostr relays.
+//! Composable asynchronous streams for communicating with Nostr relays.
 //!
 //! [`streams`] holds the base read-only and duplex stream contracts every
 //! other layer is written against. [`transport`] implements them over real
@@ -16,7 +16,6 @@
 pub mod event;
 /// NIP-01 client protocol and operations.
 pub mod relay;
-/// Base traits and primitives for read-only and duplex streams.
 pub mod streams;
 /// Protocol-neutral connection and socket building blocks.
 pub mod transport;

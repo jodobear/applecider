@@ -16,9 +16,9 @@
 //!
 //! | Primitive | A view opened now receives |
 //! |-----------|---------------------------|
-//! | [`Multicast`] | only values sent from now on |
-//! | [`Latest`] | the current value, then every later one |
-//! | [`Replay`] | the last `n` values, then every later one |
+//! | `Multicast` | only values sent from now on |
+//! | `Latest` | the latest value at first poll, then updates that may skip intermediate states |
+//! | `Replay` | up to `n` retained values, then live updates subject to lag |
 //!
 //! **Contracts** — what a shared handle offers:
 //!
@@ -32,7 +32,7 @@
 //! | [`Driver`] | the explicit future that makes an inert handle run |
 //! | [`Shutdown`] | synchronous, cloneable, permanent driver stop control |
 //!
-//! Three conventions run through all of it:
+//! Four conventions run through all of it.
 //!
 //! - **Handles are inert.** Constructing a handle starts nothing. A separate
 //!   [`Driver`] future owns the real work, and the application decides where it

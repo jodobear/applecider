@@ -2,26 +2,25 @@
 name = "rustic-applesauce"
 version = "0.1.0"
 edition = "2024"
-autobins = false
-description = "Learning project: nostr stream primatives"
+rust-version = "1.100.1"
+description = "Learning project: nostr stream primitives"
 license = "MIT"
+repository = "https://github.com/jodobear/rustic-applesauce"
+keywords = ["nostr", "relay", "websocket", "async", "stream"]
+categories = ["network-programming", "asynchronous"]
+include = ["/src", "/examples", "/tests", "/README.md"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync", "io-util"] }
-futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
-async-stream = "0.3"
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "tls12"] }
-tokio-util = { version = "0.7", features = ["codec"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-url = "2.5.8"
-lru = "0.18.4"
+tokio = { version = "1.54.2", features = ["rt", "macros", "sync", "time", "net"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+async-stream = "0.3.6"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "logging", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+url = "2.5.9"
+lru = "0.19.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
-
-[[bin]]
-name = "rustic-applesauce"
-path = "src/main.rs"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "signal", "test-util", "io-util"] }

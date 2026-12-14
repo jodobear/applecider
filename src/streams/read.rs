@@ -6,9 +6,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 
-/// Heap-allocated, sendable stream used to erase a source's concrete type.
-///
-/// One type-erased, single-subscription execution stream.
+/// A boxed, sendable stream for a single subscription.
 ///
 /// Unlike an RxJS `Observable`, this value is not a reusable factory. Use
 /// [`OperationSpec`](crate::streams::OperationSpec) when each subscription must

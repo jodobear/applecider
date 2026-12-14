@@ -11,8 +11,8 @@
 //! | Type | A subscriber joining now receives |
 //! |------|-----------------------------------|
 //! | [`Multicast`] | only values sent after it subscribed |
-//! | [`Latest`] | the current value, then every later one |
-//! | [`Replay`] | the last `n` values, then every later one |
+//! | [`Latest`] | the latest value at first poll, then updates that may skip intermediate states |
+//! | [`Replay`] | up to `n` retained values, then live updates subject to lag |
 //!
 //! [`Multicast`] and [`Replay`] are bounded and lossy: a subscriber that falls
 //! behind receives [`StreamError::Lagged`] and continues from the newest
@@ -96,7 +96,7 @@ impl<T: Clone + Send + 'static> Source for Multicast<T> {
 ///
 /// This is the shape of a status or state feed: there is no such thing as an
 /// empty `Latest`, [`get`](Self::get) is always answerable, and every
-/// subscriber's first item is the value at the moment it subscribed.
+/// subscriber receives the latest value when it first polls its view.
 pub struct Latest<T> {
   sender: Arc<watch::Sender<T>>,
 }
@@ -132,10 +132,10 @@ impl<T: Clone + Send + Sync + 'static> Latest<T> {
     Box::pin(WatchStream::new(self.sender.subscribe()))
   }
 
-  /// Resolves with the first value satisfying `predicate`, current one included.
+  /// Resolves with the first observed value satisfying `predicate`.
   ///
-  /// This never misses a qualifying value: the predicate is applied to the
-  /// value present when the wait begins, and then to each replacement.
+  /// The current value is checked first. Rapid replacements can cause the
+  /// receiver to skip intermediate values, including a brief match.
   pub async fn wait_for(&self, predicate: impl FnMut(&T) -> bool) -> T {
     self
       .sender

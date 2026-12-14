@@ -1,6 +1,6 @@
 # Contributing to Rustic Applesauce
 
-Fork continues existing project. Preserve project, history, attribution, license, package identity. Develop on fork. Offer self-contained improvements upstream through maintainer's preferred route when appropriate. Keep fork-specific workflow here unless invited upstream. Upstream maintainer decides what to adopt and when.
+[This fork](https://github.com/jodobear/rustic-applesauce) continues [hzrd149's project](https://github.com/hzrd149/rustic-applesauce). Preserve project, history, attribution, license, package identity. Develop, file issues and open PRs on this fork. Offer self-contained improvements upstream through maintainer's preferred route when appropriate. Keep fork-specific workflow here unless invited upstream. Upstream maintainer decides what to adopt and when.
 
 ## Issues
 

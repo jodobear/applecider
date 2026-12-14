@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// A Nostr event decoded from the newline-delimited JSON emitted by `nak req`.
+/// A Nostr event in wire format. Decoding alone does not verify its ID or signature.
 pub struct Event {
   pub id: String,
   pub pubkey: String,
@@ -36,9 +36,12 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 /// A NIP-01 filter with NIP-91 AND tags used to select events.
 ///
-/// Fields within one filter are combined with logical AND. Values within a
-/// field are combined with logical OR. NIP-01 OR tag keys use `#`, while
-/// NIP-91 AND tag keys use `&`, such as `#p` or `&t`.
+/// Fields within one filter are combined with logical AND. Values within
+/// `ids`, `authors` and `kinds` are combined with logical OR. A NIP-91 `&t`
+/// key requires every listed value. A NIP-01 `#t` key requires any of its
+/// values not also listed under `&t`; when none remain, it adds no constraint.
+/// [`Filter::matches`] currently also treats an empty tag value list as no
+/// constraint.
 pub struct Filter {
   /// Exact event IDs accepted by this filter.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +58,7 @@ pub struct Filter {
   /// Latest accepted `created_at` timestamp, inclusive.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub until: Option<u64>,
-  /// Maximum number of newest events returned for this filter.
+  /// Relay history hint: the most recent stored events to return initially.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub limit: Option<usize>,
   /// NIP-01 and NIP-91 constraints keyed by `#<tag-name>` or `&<tag-name>`.
@@ -66,8 +69,8 @@ pub struct Filter {
 impl Filter {
   /// Returns whether `event` satisfies every constraint in this filter.
   ///
-  /// `limit` does not affect matching; it is applied by the query operation
-  /// after matching events have been sorted newest-first.
+  /// `limit` does not affect matching. Relays apply it to stored history; this
+  /// crate does not apply it locally.
   pub fn matches(&self, event: &Event) -> bool {
     if self
       .ids

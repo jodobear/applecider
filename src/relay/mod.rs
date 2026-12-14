@@ -12,16 +12,30 @@
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let (socket, driver) = managed_socket("wss://relay.example.com", ConnectionConfig::default())?;
-//! let _driver = tokio::spawn(driver);
+//! let driver = tokio::spawn(driver);
 //! let relay = Relay::new(Nip01Codec::new(socket));
-//! let mut live = relay.subscribe(vec![Filter::default()]).activate();
+//!
+//! // A finite request ends after EOSE, CLOSED, an error or its timeout.
 //! let mut finite = relay
 //!   .request_with_timeout(vec![Filter::default()], Duration::from_secs(5))
 //!   .activate();
-//! let _live_value: Option<Result<SubscriptionEvent, _>> = live.next().await;
 //! while let Some(value) = finite.next().await {
-//!   if matches!(value, Ok(RequestEvent::Eose | RequestEvent::Closed { .. })) { break; }
+//!   let _value: Result<RequestEvent, _> = value;
 //! }
+//!
+//! // A live subscription continues after EOSE, so bound the wait.
+//! let mut live = relay.subscribe(vec![Filter::default()]).activate();
+//! let _ = tokio::time::timeout(Duration::from_secs(10), async {
+//!   while let Some(value) = live.next().await {
+//!     let _value: Result<SubscriptionEvent, _> = value;
+//!   }
+//! })
+//! .await;
+//!
+//! // Dropping the live view sends CLOSE and releases its demand.
+//! drop(live);
+//! relay.shutdown();
+//! driver.await??;
 //! # Ok(())
 //! # }
 //! ```
@@ -40,17 +54,28 @@
 //!
 //! # async fn example(event: Event) -> Result<(), Box<dyn std::error::Error>> {
 //! let (socket, driver) = managed_socket("wss://relay.example.com", ConnectionConfig::default())?;
-//! let _driver = tokio::spawn(driver);
+//! let driver = tokio::spawn(driver);
 //! let relay = Relay::new(Nip01Codec::new(socket));
 //! let safe: OperationSpec<PublishAck, PublishError<ManagedSocketEvent>, ()> =
 //!   relay.publish_with_timeout(event.clone(), Duration::from_secs(10));
-//! let _ = safe.activate().next().await;
+//! match safe.activate().next().await {
+//!   // Acceptance is the relay's claim; it proves no delivery to readers.
+//!   Some(Ok(PublishAck { accepted: true, .. })) => {}
+//!   // An explicit rejection, distinct from a transport failure.
+//!   Some(Ok(PublishAck { accepted: false, message })) => eprintln!("rejected: {message}"),
+//!   // Admission failure, timeout, or an indeterminate post-admission loss.
+//!   Some(Err(error)) => eprintln!("publish failed: {error}"),
+//!   None => {}
+//! }
 //!
 //! // Advanced opt-in: retry preserves emitted values and may duplicate work.
 //! let risky = relay.publish_attempt(event).retry(1, |error| {
 //!   matches!(error, PublishError::Indeterminate { .. })
 //! });
-//! let _ = risky.activate().next().await;
+//! let _outcome = risky.activate().next().await;
+//!
+//! relay.shutdown();
+//! driver.await??;
 //! # Ok(())
 //! # }
 //! ```

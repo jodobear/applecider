@@ -4,7 +4,13 @@ mod demos;
 async fn main() {
   // tokio-tungstenite enables rustls without a crypto provider feature, so the
   // process-level default must be installed before any TLS handshake happens.
-  rustls::crypto::ring::default_provider()
+  #[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecated ring for lacking post-quantum key exchange; \
+              choosing a replacement provider is a separate decision"
+  )]
+  let provider = rustls::crypto::ring::default_provider();
+  provider
     .install_default()
     .expect("install rustls ring crypto provider");
 
@@ -28,7 +34,7 @@ async fn main() {
     _ => {
       println!("Nostr client stream demo");
       println!();
-      println!("usage: cargo run -- <demo> [url] [options]");
+      println!("usage: cargo run --example demo -- <demo> [url] [options]");
       println!();
       println!(
         "  relay-websocket [url] [--seconds=N]  live reconnecting subscription (default: wss://nos.lol, until Ctrl-C)"
