@@ -1,4 +1,4 @@
-//! Validated, conservative WebSocket relay identities.
+//! Validated WebSocket relay identities with pathname slash normalization.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -8,8 +8,10 @@ use url::{Host, Url};
 /// An immutable canonical identity for a single WebSocket relay.
 ///
 /// The value is intentionally narrower than a generic URL normalizer. It
-/// folds only scheme/host case, default ports, empty roots, and literal dot
-/// path segments; meaningful path and query bytes remain identity-bearing.
+/// folds scheme/host case, default ports, empty roots, literal dot segments,
+/// and repeated pathname slashes. `/feed` and `//feed` share an identity,
+/// matching Applesauce's slash-normalization policy. Encoded path bytes and
+/// query bytes remain identity-bearing; `/feed/` remains distinct from `/feed`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelayIdentity(String);
 
@@ -123,9 +125,8 @@ fn normalize_path(raw_path: &str) -> String {
   }
 
   let mut segments = Vec::new();
-  for segment in raw_path.split('/') {
+  for segment in raw_path.split('/').skip(1) {
     match segment {
-      "" if segments.is_empty() => {}
       "." => {}
       ".." => {
         segments.pop();
@@ -133,6 +134,8 @@ fn normalize_path(raw_path: &str) -> String {
       segment => segments.push(segment),
     }
   }
+  // Resolve dots first so `..` removes the original previous segment.
+  segments.retain(|segment| !segment.is_empty());
   let mut normalized = String::from("/");
   normalized.push_str(&segments.join("/"));
   if raw_path.ends_with('/') && !normalized.ends_with('/') {
@@ -218,6 +221,42 @@ mod tests {
       serde_json::from_str::<RelayIdentity>(&serialized).unwrap(),
       identity
     );
+  }
+
+  #[test]
+  fn relay_identity_collapses_repeated_path_slashes() {
+    for (suffix, expected_suffix) in [
+      ("//feed", "/feed"),
+      ("///feed/", "/feed/"),
+      ("/a//feed", "/a/feed"),
+      ("///", "/"),
+      ("//feed?x=1&x=2&next=//a", "/feed?x=1&x=2&next=//a"),
+      ("//a%2F%2Fb", "/a%2F%2Fb"),
+    ] {
+      let identity = RelayIdentity::try_new(format!("wss://relay.example{suffix}")).unwrap();
+      let expected_url = format!("wss://relay.example{expected_suffix}");
+      assert_eq!(identity.as_str(), expected_url);
+      assert_eq!(identity, RelayIdentity::try_new(&expected_url).unwrap());
+      let serialized = serde_json::to_string(&identity).unwrap();
+      assert_eq!(
+        serde_json::from_str::<RelayIdentity>(&serialized).unwrap(),
+        identity
+      );
+    }
+  }
+
+  #[test]
+  fn literal_dot_segments_resolve_before_slashes_collapse() {
+    for (path, expected) in [("//a/./b/../feed", "/a/feed"), ("/a//../feed", "/a/feed")] {
+      let identity = RelayIdentity::try_new(format!("wss://relay.example{path}")).unwrap();
+      assert_eq!(identity.as_str(), format!("wss://relay.example{expected}"));
+    }
+  }
+
+  #[test]
+  fn encoded_dot_segments_are_preserved() {
+    let identity = RelayIdentity::try_new("wss://relay.example//%2e/%2F").unwrap();
+    assert_eq!(identity.as_str(), "wss://relay.example/%2e/%2F");
   }
 
   #[test]

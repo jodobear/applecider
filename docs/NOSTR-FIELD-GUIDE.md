@@ -384,9 +384,9 @@ Sources: [leak repairs](https://github.com/hzrd149/applesauce/commit/30ca21229ce
 
 ### 42. Endpoint equality differs from session authority
 
-Host case/default-port variants should not bypass denied relay policy. Significant `//feed` differs from `/feed`; current Rust normalizer collapses them. Normalize justified equivalents only, apply policy after hint expansion.
+Host case/default-port variants should not bypass denied relay policy. Rust relay identities collapse repeated pathname slashes to match Applesauce's relay-normalization policy. Servers can distinguish `//feed` from `/feed`, so this is a client policy rather than a universal URL equivalence. Apply policy after hint expansion.
 
-Test denied spelling variant opens no connection, distinct paths retained. Same URL for anonymous/authenticated accounts grants no permission or private-cache sharing.
+Test denied spelling variant opens no connection, repeated-slash variants reuse one pool entry, encoded path and query bytes remain unchanged. Same URL for anonymous/authenticated accounts grants no permission or private-cache sharing.
 
 Repeat session isolation with future wire-profile change. Incompatible requested settings reject pool sharing without changing relay identity/provenance. Old reply/CLOSE cannot affect replacement session; dropping one consumer leaves other interest active.
 

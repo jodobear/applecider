@@ -1029,6 +1029,35 @@ mod tests {
     assert_eq!(drivers.load(Ordering::SeqCst), 1);
   }
 
+  #[test]
+  fn repeated_path_slashes_reuse_one_pool_entry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = FakeFactory {
+      calls: Arc::clone(&calls),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+    let first = pool.relay("wss://relay.example/a/feed").unwrap();
+    let second = pool.relay("wss://relay.example/a//feed").unwrap();
+    assert_eq!(first.identity(), second.identity());
+    assert_eq!(first.generation(), second.generation());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+      pool.remove("wss://relay.example/a//feed").unwrap(),
+      PoolRemoval::Removed
+    );
+    assert_eq!(
+      pool.remove("wss://relay.example/a/feed").unwrap(),
+      PoolRemoval::NotPresent
+    );
+    let replacement = pool.relay("wss://relay.example/a/feed").unwrap();
+    assert_ne!(replacement.generation(), first.generation());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+  }
+
   #[tokio::test]
   async fn operation_capacity_bounds_delivery_and_reports_lag() {
     let factory = FakeFactory {
