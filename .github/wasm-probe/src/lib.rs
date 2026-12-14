@@ -3,3 +3,5 @@
 pub mod event;
 #[path = "../../../src/streams/mod.rs"]
 pub mod streams;
+#[path = "../../../src/profile.rs"]
+pub mod profile;

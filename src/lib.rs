@@ -14,6 +14,7 @@
 
 /// Core Nostr event and filter value types.
 pub mod event;
+pub mod profile;
 /// NIP-01 client protocol and operations.
 pub mod relay;
 pub mod streams;
