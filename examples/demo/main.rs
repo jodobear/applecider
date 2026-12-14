@@ -2,17 +2,11 @@ mod demos;
 
 #[tokio::main]
 async fn main() {
-  // tokio-tungstenite enables rustls without a crypto provider feature, so the
-  // process-level default must be installed before any TLS handshake happens.
-  #[expect(
-    deprecated,
-    reason = "rustls 0.23.48 deprecated ring for lacking post-quantum key exchange; \
-              choosing a replacement provider is a separate decision"
-  )]
-  let provider = rustls::crypto::ring::default_provider();
-  provider
+  // Select explicitly so dependency feature unification cannot make the
+  // process-level provider ambiguous before the first TLS handshake.
+  rustls::crypto::aws_lc_rs::default_provider()
     .install_default()
-    .expect("install rustls ring crypto provider");
+    .expect("install rustls aws-lc-rs crypto provider");
 
   let mut args = std::env::args().skip(1);
   let demo = args.next().unwrap_or_default();
