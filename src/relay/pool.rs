@@ -1030,7 +1030,7 @@ mod tests {
   }
 
   #[test]
-  fn distinct_path_segments_create_separate_pool_entries() {
+  fn repeated_path_slashes_reuse_one_pool_entry() {
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = FakeFactory {
       calls: Arc::clone(&calls),
@@ -1039,17 +1039,22 @@ mod tests {
       cleanups: Arc::new(AtomicUsize::new(0)),
     };
     let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
-    let first = pool.relay("wss://relay.example/feed").unwrap();
-    let second = pool.relay("wss://relay.example//feed").unwrap();
-    assert_ne!(first.identity(), second.identity());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let first = pool.relay("wss://relay.example/a/feed").unwrap();
+    let second = pool.relay("wss://relay.example/a//feed").unwrap();
+    assert_eq!(first.identity(), second.identity());
+    assert_eq!(first.generation(), second.generation());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     assert_eq!(
-      pool.remove("wss://relay.example//feed").unwrap(),
+      pool.remove("wss://relay.example/a//feed").unwrap(),
       PoolRemoval::Removed
     );
-    let retained = pool.relay("wss://relay.example/feed").unwrap();
-    assert_eq!(retained.generation(), first.generation());
+    assert_eq!(
+      pool.remove("wss://relay.example/a/feed").unwrap(),
+      PoolRemoval::NotPresent
+    );
+    let replacement = pool.relay("wss://relay.example/a/feed").unwrap();
+    assert_ne!(replacement.generation(), first.generation());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
   }
 
