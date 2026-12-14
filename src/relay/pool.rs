@@ -1029,6 +1029,30 @@ mod tests {
     assert_eq!(drivers.load(Ordering::SeqCst), 1);
   }
 
+  #[test]
+  fn distinct_path_segments_create_separate_pool_entries() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = FakeFactory {
+      calls: Arc::clone(&calls),
+      drivers: Arc::new(AtomicUsize::new(0)),
+      shutdowns: Arc::new(AtomicUsize::new(0)),
+      cleanups: Arc::new(AtomicUsize::new(0)),
+    };
+    let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+    let first = pool.relay("wss://relay.example/feed").unwrap();
+    let second = pool.relay("wss://relay.example//feed").unwrap();
+    assert_ne!(first.identity(), second.identity());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    assert_eq!(
+      pool.remove("wss://relay.example//feed").unwrap(),
+      PoolRemoval::Removed
+    );
+    let retained = pool.relay("wss://relay.example/feed").unwrap();
+    assert_eq!(retained.generation(), first.generation());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+  }
+
   #[tokio::test]
   async fn operation_capacity_bounds_delivery_and_reports_lag() {
     let factory = FakeFactory {

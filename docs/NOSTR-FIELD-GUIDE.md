@@ -384,7 +384,7 @@ Sources: [leak repairs](https://github.com/hzrd149/applesauce/commit/30ca21229ce
 
 ### 42. Endpoint equality differs from session authority
 
-Host case/default-port variants should not bypass denied relay policy. Significant `//feed` differs from `/feed`; current Rust normalizer collapses them. Normalize justified equivalents only, apply policy after hint expansion.
+Host case/default-port variants should not bypass denied relay policy. Significant `//feed` differs from `/feed`; Rust relay identities preserve this distinction. Normalize justified equivalents only, apply policy after hint expansion.
 
 Test denied spelling variant opens no connection, distinct paths retained. Same URL for anonymous/authenticated accounts grants no permission or private-cache sharing.
 
