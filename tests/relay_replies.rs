@@ -1,0 +1,305 @@
+// Only the connector and peer are scripted. Socket, driver, codec and relay are real.
+use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
+use rustic_applesauce::{
+  Event, Filter,
+  relay::{Nip01Codec, Relay, RequestEvent, SubscriptionEvent},
+  transport::{
+    BoxTransport, ConnectionConfig, ConnectionError, ConnectionEvent, ManagedSocket, SocketDriver,
+    SocketEvents, SocketFrame, TransportConnector, managed_socket_with_connector,
+  },
+};
+use serde_json::{Value, json};
+use std::{
+  collections::VecDeque,
+  pin::Pin,
+  sync::Arc,
+  task::{Context, Poll},
+  time::Duration,
+};
+use tokio::time::{Sleep, timeout};
+
+const LIMIT: Duration = Duration::from_secs(2);
+
+struct Script {
+  delay: Duration,
+  reply: Reply,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Reply {
+  Eose,
+  Event,
+  Closed,
+}
+
+impl TransportConnector for Script {
+  fn connect(&self, _: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+    let peer = Peer {
+      replies: VecDeque::new(),
+      delay: self.delay,
+      timer: None,
+      kind: self.reply,
+    };
+    Box::pin(async move { Ok(Box::pin(peer) as BoxTransport) })
+  }
+}
+
+struct Peer {
+  replies: VecDeque<SocketFrame>,
+  delay: Duration,
+  timer: Option<Pin<Box<Sleep>>>,
+  kind: Reply,
+}
+
+impl Stream for Peer {
+  type Item = Result<SocketFrame, ConnectionError>;
+
+  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    if let Some(timer) = self.timer.as_mut() {
+      if timer.as_mut().poll(cx).is_pending() {
+        return Poll::Pending;
+      }
+      self.timer = None;
+    }
+    match self.replies.pop_front() {
+      Some(frame) => Poll::Ready(Some(Ok(frame))),
+      None => Poll::Pending,
+    }
+  }
+}
+
+impl Sink<SocketFrame> for Peer {
+  type Error = ConnectionError;
+
+  fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn start_send(mut self: Pin<&mut Self>, frame: SocketFrame) -> Result<(), Self::Error> {
+    let SocketFrame::Text(raw) = frame else {
+      panic!("expected text");
+    };
+    let message: Value = serde_json::from_str(&raw).unwrap();
+    let reply = match message[0].as_str().unwrap() {
+      "REQ" => match self.kind {
+        Reply::Eose => json!(["EOSE", message[1]]),
+        Reply::Event => json!(["EVENT", message[1], event()]),
+        Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
+      },
+      "EVENT" => json!(["OK", message[1]["id"], true, ""]),
+      "CLOSE" => return Ok(()),
+      other => panic!("unexpected command {other}"),
+    };
+    self.replies.push_back(SocketFrame::Text(reply.to_string()));
+    if !self.delay.is_zero() {
+      self.timer = Some(Box::pin(tokio::time::sleep(self.delay)));
+    }
+    Ok(())
+  }
+
+  fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Poll::Ready(Ok(()))
+  }
+
+  fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    Poll::Ready(Ok(()))
+  }
+}
+
+fn socket(delay: Duration) -> (ManagedSocket, SocketDriver) {
+  socket_with_reply(delay, Reply::Eose)
+}
+
+fn socket_with_reply(delay: Duration, reply: Reply) -> (ManagedSocket, SocketDriver) {
+  managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script { delay, reply }),
+  )
+  .unwrap()
+}
+
+fn event() -> Event {
+  Event {
+    id: "fixture-event".into(),
+    pubkey: "fixture-author".into(),
+    created_at: 42,
+    kind: 1,
+    tags: vec![],
+    content: "fixture".into(),
+    sig: "unverified-fixture-signature".into(),
+  }
+}
+
+async fn observed_reply(observer: &mut SocketEvents) -> Value {
+  timeout(LIMIT, async {
+    loop {
+      if let ConnectionEvent::Frame { frame } = observer.next().await.unwrap().unwrap() {
+        let SocketFrame::Text(raw) = &*frame else {
+          panic!("expected text reply");
+        };
+        return serde_json::from_str(raw).unwrap();
+      }
+    }
+  })
+  .await
+  .expect("driver never received the scripted reply")
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_eose_reaches_the_request_that_triggered_it() {
+  let (socket, driver) = socket(Duration::ZERO);
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut request = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(request.next().now_or_never().is_none());
+  // Let the driver receive EOSE before the initiating operation resumes.
+  assert_eq!(observed_reply(&mut observer).await[0], "EOSE");
+  let outcome = request.next().await;
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(
+    matches!(outcome, Some(Ok(RequestEvent::Eose))),
+    "got {outcome:?}"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_ok_reaches_the_publisher() {
+  let (socket, driver) = socket(Duration::ZERO);
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
+  assert!(publish.next().now_or_never().is_none());
+  assert_eq!(observed_reply(&mut observer).await[0], "OK");
+  let outcome = publish.next().await;
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(
+    matches!(&outcome, Some(Ok(ack)) if ack.accepted),
+    "got {outcome:?}"
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_event_and_closed_reach_the_request() {
+  for reply in [Reply::Event, Reply::Closed] {
+    let (socket, driver) = socket_with_reply(Duration::ZERO, reply);
+    let driver = tokio::spawn(driver);
+    let mut observer = socket.subscribe();
+    observer.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let mut request = relay
+      .request_with_timeout(vec![Filter::default()], LIMIT)
+      .activate();
+    assert!(request.next().now_or_never().is_none());
+    observed_reply(&mut observer).await;
+    let outcome = request.next().await;
+    match reply {
+      Reply::Event => {
+        assert!(
+          matches!(outcome, Some(Ok(RequestEvent::Event(value))) if json!(value) == json!(event()))
+        )
+      }
+      Reply::Closed => {
+        assert!(
+          matches!(outcome, Some(Ok(RequestEvent::Closed { message })) if message == "scripted closure")
+        );
+        assert!(request.next().await.is_none());
+      }
+      Reply::Eose => unreachable!(),
+    }
+    drop(request);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_replies_reach_the_live_subscription() {
+  for reply in [Reply::Eose, Reply::Event, Reply::Closed] {
+    let (socket, driver) = socket_with_reply(Duration::ZERO, reply);
+    let driver = tokio::spawn(driver);
+    let mut observer = socket.subscribe();
+    observer.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+    assert!(subscription.next().now_or_never().is_none());
+    observed_reply(&mut observer).await;
+    let outcome = timeout(LIMIT, subscription.next()).await.unwrap();
+    match reply {
+      Reply::Event => {
+        assert!(
+          matches!(outcome, Some(Ok(SubscriptionEvent::Event(value))) if json!(value) == json!(event()))
+        )
+      }
+      Reply::Closed => {
+        assert!(
+          matches!(outcome, Some(Ok(SubscriptionEvent::Closed { message })) if message == "scripted closure")
+        );
+        assert!(subscription.next().await.is_none());
+      }
+      Reply::Eose => {
+        assert!(matches!(outcome, Some(Ok(SubscriptionEvent::Eose))));
+        assert!(subscription.next().now_or_never().is_none());
+      }
+    }
+    drop(subscription);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_deferred_eose_reaches_a_finite_request() {
+  let (socket, driver) = socket(Duration::from_millis(50));
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut request = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+  assert!(request.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_one_subscription_preserves_another_subscriptions_buffered_reply() {
+  let (socket, driver) = socket(Duration::ZERO);
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut first = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(first.next().now_or_never().is_none());
+  let first_reply = observed_reply(&mut observer).await;
+  assert!(matches!(
+    first.next().await,
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+
+  let mut second = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(second.next().now_or_never().is_none());
+  let second_reply = observed_reply(&mut observer).await;
+  assert_ne!(first_reply[1], second_reply[1]);
+  drop(first);
+  assert!(matches!(
+    second.next().await,
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+  assert!(second.next().now_or_never().is_none());
+
+  // The same socket still admits unrelated work after the first CLOSE.
+  let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
+  assert!(matches!(publish.next().await, Some(Ok(ack)) if ack.accepted));
+  drop(second);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
