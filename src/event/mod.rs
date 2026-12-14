@@ -4,7 +4,7 @@
 
 mod verified;
 
-pub use verified::{VerifiedEvent, VerifyError};
+pub use verified::{VerifiedEvent, VerifyError, VerifyErrorKind};
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;

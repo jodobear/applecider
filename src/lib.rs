@@ -21,7 +21,7 @@ pub mod streams;
 pub mod transport;
 
 pub use event::{
-  Event, Filter, ReplaceKey, VerifiedEvent, VerifyError, candidate_wins,
+  Event, Filter, ReplaceKey, VerifiedEvent, VerifyError, VerifyErrorKind, candidate_wins,
   compare_events_newest_first,
 };
 pub use streams::{Driver, Source, StreamError};

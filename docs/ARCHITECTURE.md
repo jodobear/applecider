@@ -7,7 +7,7 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 | Component | Responsibility and source |
 |---|---|
 | Domain values | [event/mod.rs](../src/event/mod.rs): `Event`, `Filter`, replacement keys, newest-first ordering with lower-ID tie-break. `Filter::matches` ignores history limit. |
-| Verification | [verified.rs](../src/event/verified.rs): `VerifiedEvent::try_from(Event)` rejects non-lowercase or wrong-length hex, off-curve keys, kinds above 65535 and empty tags, then recomputes the ID and verifies the signature. Fields stay private and unchanged; no unchecked constructor or deserialization. Request filters remain the caller's check. |
+| Verification | [verified.rs](../src/event/verified.rs): `VerifiedEvent::try_from(Event)` rejects non-lowercase or wrong-length hex, off-curve keys, kinds above 65535 and empty tags, then recomputes the ID and verifies the signature. Fields stay private and unchanged; no unchecked constructor or deserialization. `VerifyError` returns the rejected event with the failed check. Request filters remain the caller's check. |
 | Streams | [streams/](../src/streams/mod.rs): `Source`, `Sender`, `Duplex`, lazy `OperationSpec`/`Operation`, bounded views, sharing, operators, driver/shutdown contracts. |
 | Transport | [connection.rs](../src/transport/connection.rs): demand, lifecycle, command admission, cooldown, teardown. [websocket.rs](../src/transport/websocket.rs): finite WebSocket sessions. |
 | Relay protocol | [protocol.rs](../src/relay/protocol.rs): NIP-01 codecs, capabilities, live subscriptions, finite requests, publication acknowledgments, parent events. |

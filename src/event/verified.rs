@@ -15,9 +15,9 @@ use std::fmt;
 ///
 /// The checked [`TryFrom<Event>`] conversion is the only constructor, and the
 /// wrapped event cannot be mutated. Read it with [`VerifiedEvent::as_event`]
-/// or take it back with [`VerifiedEvent::into_event`]. Signed fields stay
-/// exactly as received, including tag order, duplicate tags, empty tag values,
-/// unknown tag names, unknown kinds and content.
+/// or take it back with [`VerifiedEvent::into_event`]. Its fields are
+/// unchanged from the input [`Event`], including tag order, duplicate tags,
+/// empty tag values, unknown tag names, unknown kinds and content.
 ///
 /// There is no unchecked deserialization into this type:
 ///
@@ -47,55 +47,102 @@ impl TryFrom<Event> for VerifiedEvent {
   type Error = VerifyError;
 
   /// Checks `event` and wraps it when its ID and signature are valid.
+  ///
+  /// On failure, the error returns `event` unchanged.
   fn try_from(event: Event) -> Result<Self, Self::Error> {
-    let checked = to_nostr(&event)?;
-    if !checked.verify_id() {
-      return Err(VerifyError::IdMismatch);
+    let header = match Header::parse(&event) {
+      Ok(header) => header,
+      Err(kind) => return Err(VerifyError { kind, event }),
+    };
+    let (outcome, event) = header.verify(event);
+    match outcome {
+      Ok(()) => Ok(Self { event }),
+      Err(kind) => Err(VerifyError { kind, event }),
     }
-    if !checked.verify_signature() {
-      return Err(VerifyError::InvalidSignature);
-    }
-    Ok(Self { event })
   }
 }
 
-/// Copies `event` into rust-nostr's representation after checking encodings
-/// and ranges that the wire type cannot express.
-fn to_nostr(event: &Event) -> Result<nostr::event::Event, VerifyError> {
-  // One accepted spelling per ID and key keeps string comparisons in filters
-  // and deduplication consistent with the verified bytes.
-  let id = Some(&event.id)
-    .filter(|id| is_lower_hex(id, 64))
-    .and_then(|id| EventId::from_hex(id).ok())
-    .ok_or(VerifyError::MalformedId)?;
-  let pubkey = Some(&event.pubkey)
-    .filter(|pubkey| is_lower_hex(pubkey, 64))
-    .and_then(|pubkey| PublicKey::from_hex(pubkey).ok())
-    .filter(|pubkey| pubkey.xonly().is_ok())
-    .ok_or(VerifyError::MalformedPubkey)?;
-  let sig = Some(&event.sig)
-    .filter(|sig| is_lower_hex(sig, 128))
-    .and_then(|sig| Signature::from_hex(sig).ok())
-    .ok_or(VerifyError::MalformedSig)?;
-  let kind = u16::try_from(event.kind).map_err(|_| VerifyError::KindOutOfRange)?;
-  let tags = event
-    .tags
-    .iter()
-    .enumerate()
-    .map(|(index, tag)| {
-      // rust-nostr rejects only tags without a name.
-      Tag::parse(tag.iter().cloned()).map_err(|_| VerifyError::EmptyTag { index })
+/// Typed fields whose encodings and ranges the wire type cannot express.
+struct Header {
+  id: EventId,
+  pubkey: PublicKey,
+  kind: Kind,
+  sig: Signature,
+}
+
+impl Header {
+  fn parse(event: &Event) -> Result<Self, VerifyErrorKind> {
+    // One accepted spelling per ID and key keeps string comparisons in filters
+    // and deduplication consistent with the verified bytes.
+    let id = Some(&event.id)
+      .filter(|id| is_lower_hex(id, 64))
+      .and_then(|id| EventId::from_hex(id).ok())
+      .ok_or(VerifyErrorKind::MalformedId)?;
+    let pubkey = Some(&event.pubkey)
+      .filter(|pubkey| is_lower_hex(pubkey, 64))
+      .and_then(|pubkey| PublicKey::from_hex(pubkey).ok())
+      .filter(|pubkey| pubkey.xonly().is_ok())
+      .ok_or(VerifyErrorKind::MalformedPubkey)?;
+    let sig = Some(&event.sig)
+      .filter(|sig| is_lower_hex(sig, 128))
+      .and_then(|sig| Signature::from_hex(sig).ok())
+      .ok_or(VerifyErrorKind::MalformedSig)?;
+    let kind = u16::try_from(event.kind).map_err(|_| VerifyErrorKind::KindOutOfRange)?;
+    if let Some(index) = event.tags.iter().position(Vec::is_empty) {
+      return Err(VerifyErrorKind::EmptyTag { index });
+    }
+    Ok(Self {
+      id,
+      pubkey,
+      kind: Kind::from_u16(kind),
+      sig,
     })
-    .collect::<Result<Vec<_>, _>>()?;
-  Ok(nostr::event::Event::new(
-    id,
-    pubkey,
-    Timestamp::from(event.created_at),
-    Kind::from_u16(kind),
-    tags,
-    event.content.clone(),
-    sig,
-  ))
+  }
+
+  /// Recomputes the ID and checks the signature, returning `event` unchanged.
+  ///
+  /// Tags and content move into rust-nostr's event and back out, so large
+  /// events are not copied.
+  fn verify(self, event: Event) -> (Result<(), VerifyErrorKind>, Event) {
+    let Event {
+      id,
+      pubkey,
+      created_at,
+      kind,
+      tags,
+      content,
+      sig,
+    } = event;
+    let tags = tags
+      .into_iter()
+      .map(|tag| Tag::parse(tag).expect("Header::parse rejects empty tags"));
+    let checked = nostr::event::Event::new(
+      self.id,
+      self.pubkey,
+      Timestamp::from(created_at),
+      self.kind,
+      tags,
+      content,
+      self.sig,
+    );
+    let outcome = if !checked.verify_id() {
+      Err(VerifyErrorKind::IdMismatch)
+    } else if !checked.verify_signature() {
+      Err(VerifyErrorKind::InvalidSignature)
+    } else {
+      Ok(())
+    };
+    let event = Event {
+      id,
+      pubkey,
+      created_at,
+      kind,
+      tags: checked.tags.into_iter().map(Tag::to_vec).collect(),
+      content: checked.content,
+      sig,
+    };
+    (outcome, event)
+  }
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -105,10 +152,42 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
       .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Why an [`Event`] failed verification.
+/// A failed [`VerifiedEvent`] conversion, holding the rejected event.
+#[derive(Debug, Clone)]
+pub struct VerifyError {
+  kind: VerifyErrorKind,
+  event: Event,
+}
+
+impl VerifyError {
+  /// Returns the check that failed.
+  pub fn kind(&self) -> VerifyErrorKind {
+    self.kind
+  }
+
+  /// Returns the rejected event, unchanged from the conversion input.
+  pub fn event(&self) -> &Event {
+    &self.event
+  }
+
+  /// Returns the rejected event, unchanged from the conversion input.
+  pub fn into_event(self) -> Event {
+    self.event
+  }
+}
+
+impl fmt::Display for VerifyError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.kind.fmt(f)
+  }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// The check an [`Event`] failed during verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum VerifyError {
+pub enum VerifyErrorKind {
   /// `id` is not 64 lowercase hexadecimal characters.
   MalformedId,
   /// `pubkey` is not 64 lowercase hexadecimal characters naming a valid
@@ -129,7 +208,7 @@ pub enum VerifyError {
   InvalidSignature,
 }
 
-impl fmt::Display for VerifyError {
+impl fmt::Display for VerifyErrorKind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::MalformedId => f.write_str("event id is not 64 lowercase hex characters"),
@@ -143,11 +222,9 @@ impl fmt::Display for VerifyError {
   }
 }
 
-impl std::error::Error for VerifyError {}
-
 #[cfg(test)]
 mod tests {
-  use super::{VerifiedEvent, VerifyError};
+  use super::{VerifiedEvent, VerifyErrorKind};
   use crate::event::Event;
 
   /// Signed by a third party. Copied from rust-nostr's test suite.
@@ -192,11 +269,11 @@ mod tests {
 
   type Tamper = fn(&mut Event);
 
-  /// Applies `tamper` to a valid event and returns the verification error.
-  fn rejection(tamper: Tamper) -> VerifyError {
+  /// Applies `tamper` to a valid event and returns the failed check.
+  fn rejection(tamper: Tamper) -> VerifyErrorKind {
     let mut event = parse(UNUSUAL_TAGS);
     tamper(&mut event);
-    VerifiedEvent::try_from(event).unwrap_err()
+    VerifiedEvent::try_from(event).unwrap_err().kind()
   }
 
   #[test]
@@ -211,7 +288,7 @@ mod tests {
       ("tag order", |e| e.tags.swap(0, 1)),
     ];
     for (name, tamper) in cases {
-      assert_eq!(rejection(tamper), VerifyError::IdMismatch, "{name}");
+      assert_eq!(rejection(tamper), VerifyErrorKind::IdMismatch, "{name}");
     }
   }
 
@@ -232,59 +309,101 @@ mod tests {
       }),
     ];
     for (name, tamper) in cases {
-      assert_eq!(rejection(tamper), VerifyError::InvalidSignature, "{name}");
+      assert_eq!(
+        rejection(tamper),
+        VerifyErrorKind::InvalidSignature,
+        "{name}"
+      );
     }
   }
 
   #[test]
   fn malformed_encodings_and_ranges_are_rejected() {
-    let cases: [(&str, Tamper, VerifyError); 9] = [
+    let cases: [(&str, Tamper, VerifyErrorKind); 12] = [
       (
         "uppercase id",
         |e| e.id.make_ascii_uppercase(),
-        VerifyError::MalformedId,
+        VerifyErrorKind::MalformedId,
       ),
-      ("short id", |e| e.id.truncate(62), VerifyError::MalformedId),
+      (
+        "short id",
+        |e| e.id.truncate(62),
+        VerifyErrorKind::MalformedId,
+      ),
+      (
+        "non-hex id",
+        |e| e.id.replace_range(..1, "g"),
+        VerifyErrorKind::MalformedId,
+      ),
+      (
+        "non-hex pubkey",
+        |e| e.pubkey.replace_range(..1, "g"),
+        VerifyErrorKind::MalformedPubkey,
+      ),
+      (
+        "non-hex sig",
+        |e| e.sig.replace_range(..1, "g"),
+        VerifyErrorKind::MalformedSig,
+      ),
       (
         "uppercase pubkey",
         |e| e.pubkey.make_ascii_uppercase(),
-        VerifyError::MalformedPubkey,
+        VerifyErrorKind::MalformedPubkey,
       ),
       // No curve point has this x-coordinate, which exceeds the field size.
       (
         "pubkey off curve",
         |e| e.pubkey = "f".repeat(64),
-        VerifyError::MalformedPubkey,
+        VerifyErrorKind::MalformedPubkey,
       ),
       (
         "uppercase sig",
         |e| e.sig.make_ascii_uppercase(),
-        VerifyError::MalformedSig,
+        VerifyErrorKind::MalformedSig,
       ),
       (
         "long sig",
         |e| e.sig.push_str("00"),
-        VerifyError::MalformedSig,
+        VerifyErrorKind::MalformedSig,
       ),
       // Truncating this kind to 16 bits would yield the signed kind 1.
       (
         "kind wraps to 1",
         |e| e.kind = 65_537,
-        VerifyError::KindOutOfRange,
+        VerifyErrorKind::KindOutOfRange,
       ),
       (
         "largest kind",
         |e| e.kind = u64::MAX,
-        VerifyError::KindOutOfRange,
+        VerifyErrorKind::KindOutOfRange,
       ),
       (
         "empty tag",
         |e| e.tags.insert(2, Vec::new()),
-        VerifyError::EmptyTag { index: 2 },
+        VerifyErrorKind::EmptyTag { index: 2 },
       ),
     ];
     for (name, tamper, expected) in cases {
       assert_eq!(rejection(tamper), expected, "{name}");
+    }
+  }
+
+  #[test]
+  fn rejected_event_is_returned_unchanged() {
+    let cases: [Tamper; 3] = [
+      |e| e.tags.push(Vec::new()),
+      |e| e.content.push('!'),
+      |e| e.sig.replace_range(..1, "f"),
+    ];
+    for tamper in cases {
+      let mut event = parse(UNUSUAL_TAGS);
+      tamper(&mut event);
+      let expected = serde_json::to_string(&event).unwrap();
+      let error = VerifiedEvent::try_from(event).unwrap_err();
+      assert_eq!(
+        serde_json::to_string(&error.into_event()).unwrap(),
+        expected
+      );
     }
   }
 }
