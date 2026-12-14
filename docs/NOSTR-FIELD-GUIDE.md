@@ -10,7 +10,7 @@ Historical probes ran selected TypeScript helper bodies, not full suite. Reporte
 
 | Work | Lessons |
 |---|---|
-| First profile / trusted ingress | 1-6, 30, 33, 39 |
+| First profile / trusted ingress | 1-6, 30, 33, 39, 47 |
 | Filters, routing, history | 7-12, 21-25, 42-43 |
 | Lifecycle / concurrency | 10, 18-19, 26-29, 40-41 |
 | Stores / models / content | 6, 13-16, 30-32, 37-39 |
@@ -311,6 +311,16 @@ Optional optimistic TypeScript verifier can admit event after ID check while ski
 Test changed signature for known ID, changed body retaining claimed ID. Skipped result never becomes `VerifiedEvent`; sampling outside trusted-ingress agreement.
 
 Sources: [optional optimistic verifier](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/event-store/optimistic-verifier.ts#L296-L353).
+
+### 47. ID serialization follows the verifier's escaping
+
+NIP-01 lists the content escapes and says every other character goes in verbatim. rust-nostr writes other control characters as `\u00XX`, as JavaScript `JSON.stringify` does. A signer that follows the NIP-01 text literally gets a different ID for content containing such a character, and `VerifiedEvent` reports `IdMismatch`. The failure rejects a valid event; it cannot admit a forged one.
+
+A JSON-escaped lone surrogate such as `"\ud800"` is valid JSON but not a Rust `String`, so `Event` decoding fails before verification. Current `JSON.stringify` writes the escape text back, so the signed ID covers `\ud800` itself. Lossy decoding to U+FFFD would not reproduce that ID.
+
+During relay ingestion, count `IdMismatch` by content shape and decode failures by relay. Add a second ID serialization or a different decoder only with that evidence. Either must still verify the signature over the claimed ID.
+
+Sources: [NIP-01 serialization rules](https://github.com/nostr-protocol/nips/blob/8efedb126340e6e04fe23f79ce733ad525e3e9dc/01.md#L45-L55), [rust-nostr 0.45.8 ID computation](https://docs.rs/nostr/0.45.8/src/nostr/event/id.rs.html), [verified conversion](../src/event/verified.rs).
 
 ## Drafts, accounts, content
 
