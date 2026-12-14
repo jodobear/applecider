@@ -2,7 +2,9 @@
 use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
 use rustic_applesauce::{
   Event, Filter,
-  relay::{Nip01Codec, Relay, RequestEvent, SubscriptionEvent},
+  relay::{
+    Nip01Codec, PublishError, PublishIndeterminateCause, Relay, RequestEvent, SubscriptionEvent,
+  },
   transport::{
     BoxTransport, ConnectionConfig, ConnectionError, ConnectionEvent, ManagedSocket, SocketDriver,
     SocketEvents, SocketFrame, TransportConnector, managed_socket_with_connector,
@@ -30,6 +32,8 @@ enum Reply {
   Eose,
   Event,
   Closed,
+  EoseThenEof,
+  DropPublish,
 }
 
 impl TransportConnector for Script {
@@ -39,6 +43,7 @@ impl TransportConnector for Script {
       delay: self.delay,
       timer: None,
       kind: self.reply,
+      ended: false,
     };
     Box::pin(async move { Ok(Box::pin(peer) as BoxTransport) })
   }
@@ -49,12 +54,16 @@ struct Peer {
   delay: Duration,
   timer: Option<Pin<Box<Sleep>>>,
   kind: Reply,
+  ended: bool,
 }
 
 impl Stream for Peer {
   type Item = Result<SocketFrame, ConnectionError>;
 
   fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    if self.ended {
+      return Poll::Ready(None);
+    }
     if let Some(timer) = self.timer.as_mut() {
       if timer.as_mut().poll(cx).is_pending() {
         return Poll::Pending;
@@ -62,7 +71,10 @@ impl Stream for Peer {
       self.timer = None;
     }
     match self.replies.pop_front() {
-      Some(frame) => Poll::Ready(Some(Ok(frame))),
+      Some(frame) => {
+        self.ended = matches!(self.kind, Reply::EoseThenEof);
+        Poll::Ready(Some(Ok(frame)))
+      }
       None => Poll::Pending,
     }
   }
@@ -82,11 +94,18 @@ impl Sink<SocketFrame> for Peer {
     let message: Value = serde_json::from_str(&raw).unwrap();
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
-        Reply::Eose => json!(["EOSE", message[1]]),
+        Reply::Eose | Reply::EoseThenEof => json!(["EOSE", message[1]]),
         Reply::Event => json!(["EVENT", message[1], event()]),
         Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
+        Reply::DropPublish => panic!("expected publication"),
       },
-      "EVENT" => json!(["OK", message[1]["id"], true, ""]),
+      "EVENT" => {
+        if matches!(self.kind, Reply::DropPublish) {
+          self.ended = true;
+          return Ok(());
+        }
+        json!(["OK", message[1]["id"], true, ""])
+      }
       "CLOSE" => return Ok(()),
       other => panic!("unexpected command {other}"),
     };
@@ -213,7 +232,7 @@ async fn immediate_event_and_closed_reach_the_request() {
         );
         assert!(request.next().await.is_none());
       }
-      Reply::Eose => unreachable!(),
+      Reply::Eose | Reply::EoseThenEof | Reply::DropPublish => unreachable!(),
     }
     drop(request);
     socket.shutdown();
@@ -249,6 +268,7 @@ async fn immediate_replies_reach_the_live_subscription() {
         assert!(matches!(outcome, Some(Ok(SubscriptionEvent::Eose))));
         assert!(subscription.next().now_or_never().is_none());
       }
+      Reply::EoseThenEof | Reply::DropPublish => unreachable!(),
     }
     drop(subscription);
     socket.shutdown();
@@ -302,4 +322,71 @@ async fn dropping_one_subscription_preserves_another_subscriptions_buffered_repl
   drop(second);
   socket.shutdown();
   driver.await.unwrap().unwrap();
+}
+
+struct RefusedConnector;
+
+impl TransportConnector for RefusedConnector {
+  fn connect(&self, _: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+    Box::pin(async { Err(ConnectionError::Connect("scripted refusal".into())) })
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_subscription_reports_an_immediate_connect_failure() {
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(RefusedConnector),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+  let outcome = timeout(LIMIT, subscription.next()).await;
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(matches!(outcome, Ok(Some(Err(_)))), "got {outcome:?}");
+  assert!(subscription.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_watch_terminates_or_reports_a_clean_peer_end() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::EoseThenEof);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(matches!(
+    timeout(LIMIT, subscription.next()).await,
+    Ok(Some(Ok(SubscriptionEvent::Eose)))
+  ));
+  let outcome = timeout(LIMIT, subscription.next()).await;
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(
+    matches!(outcome, Ok(None | Some(Err(_)))),
+    "got {outcome:?}"
+  );
+  assert!(subscription.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn admitted_publication_stays_indeterminate_after_clean_peer_end() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::DropPublish);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut publish = relay.publish_attempt(event()).activate();
+  let outcome = timeout(LIMIT, publish.next()).await;
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(
+    matches!(
+      outcome,
+      Ok(Some(Err(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::Transport(_)
+      })))
+    ),
+    "got {outcome:?}"
+  );
+  assert!(publish.next().await.is_none());
 }
