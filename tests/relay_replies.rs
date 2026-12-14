@@ -3,7 +3,8 @@ use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
 use rustic_applesauce::{
   Event, Filter,
   relay::{
-    Nip01Codec, PublishError, PublishIndeterminateCause, Relay, RequestEvent, SubscriptionEvent,
+    Nip01Codec, PublishError, PublishIndeterminateCause, Relay, RelayMessage, RelayMessageMetadata,
+    RequestEvent, SubscriptionEvent, decode_relay_message_with_metadata,
   },
   transport::{
     BoxTransport, ConnectionConfig, ConnectionError, ConnectionEvent, ManagedSocket, SocketDriver,
@@ -30,8 +31,11 @@ struct Script {
 #[derive(Clone, Copy, Debug)]
 enum Reply {
   Eose,
+  EoseHints,
   Event,
   Closed,
+  ClosedParams,
+  RejectedPublish,
   EoseThenEof,
   DropPublish,
 }
@@ -95,21 +99,32 @@ impl Sink<SocketFrame> for Peer {
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
         Reply::Eose | Reply::EoseThenEof => json!(["EOSE", message[1]]),
+        Reply::EoseHints => json!(["EOSE", message[1], ["finish", "future-hint"]]),
         Reply::Event => json!(["EVENT", message[1], event()]),
         Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
-        Reply::DropPublish => panic!("expected publication"),
+        Reply::ClosedParams => json!(["CLOSED", message[1], "rate-limited: later", "2500"]),
+        Reply::DropPublish | Reply::RejectedPublish => panic!("expected publication"),
       },
       "EVENT" => {
         if matches!(self.kind, Reply::DropPublish) {
           self.ended = true;
           return Ok(());
         }
-        json!(["OK", message[1]["id"], true, ""])
+        if matches!(self.kind, Reply::RejectedPublish) {
+          json!(["OK", message[1]["id"], false, "rate-limited: later", "1000"])
+        } else {
+          json!(["OK", message[1]["id"], true, ""])
+        }
       }
       "CLOSE" => return Ok(()),
       other => panic!("unexpected command {other}"),
     };
     self.replies.push_back(SocketFrame::Text(reply.to_string()));
+    if message[0] == "REQ" && matches!(self.kind, Reply::EoseHints) {
+      self.replies.push_back(SocketFrame::Text(
+        json!(["EVENT", message[1], event()]).to_string(),
+      ));
+    }
     if !self.delay.is_zero() {
       self.timer = Some(Box::pin(tokio::time::sleep(self.delay)));
     }
@@ -232,7 +247,7 @@ async fn immediate_event_and_closed_reach_the_request() {
         );
         assert!(request.next().await.is_none());
       }
-      Reply::Eose | Reply::EoseThenEof | Reply::DropPublish => unreachable!(),
+      _ => unreachable!(),
     }
     drop(request);
     socket.shutdown();
@@ -268,7 +283,7 @@ async fn immediate_replies_reach_the_live_subscription() {
         assert!(matches!(outcome, Some(Ok(SubscriptionEvent::Eose))));
         assert!(subscription.next().now_or_never().is_none());
       }
-      Reply::EoseThenEof | Reply::DropPublish => unreachable!(),
+      _ => unreachable!(),
     }
     drop(subscription);
     socket.shutdown();
@@ -320,6 +335,86 @@ async fn dropping_one_subscription_preserves_another_subscriptions_buffered_repl
   let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
   assert!(matches!(publish.next().await, Some(Ok(ack)) if ack.accepted));
   drop(second);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn extended_eose_completes_request_and_retains_scoped_hints() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::EoseHints);
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut request = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(request.next().now_or_never().is_none());
+  let reply = observed_reply(&mut observer).await;
+  let decoded = decode_relay_message_with_metadata(&reply.to_string()).unwrap();
+  assert!(matches!(decoded.message, RelayMessage::Eose { id } if id == reply[1]));
+  assert_eq!(
+    decoded.metadata,
+    Some(RelayMessageMetadata::EoseHints(vec![
+      "finish".into(),
+      "future-hint".into()
+    ]))
+  );
+  assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
+  assert!(request.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_hint_does_not_stop_live_events() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::EoseHints);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(matches!(
+    timeout(LIMIT, subscription.next()).await.unwrap(),
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+  assert!(
+    matches!(timeout(LIMIT, subscription.next()).await.unwrap(), Some(Ok(SubscriptionEvent::Event(value))) if value.id == event().id)
+  );
+  drop(subscription);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn extended_closed_ends_finite_and_live_operations() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::ClosedParams);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut request = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(
+    matches!(request.next().await, Some(Ok(RequestEvent::Closed { message })) if message == "rate-limited: later")
+  );
+  assert!(request.next().await.is_none());
+  let mut subscription = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(
+    matches!(timeout(LIMIT, subscription.next()).await.unwrap(), Some(Ok(SubscriptionEvent::Closed { message })) if message == "rate-limited: later")
+  );
+  assert!(subscription.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn extended_ok_reports_publish_rejection() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::RejectedPublish);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
+  assert!(
+    matches!(publish.next().await, Some(Ok(ack)) if !ack.accepted && ack.message == "rate-limited: later")
+  );
+  assert!(publish.next().await.is_none());
   socket.shutdown();
   driver.await.unwrap().unwrap();
 }

@@ -366,7 +366,9 @@ Sources: [event admission](https://github.com/hzrd149/applesauce/blob/6642bf3925
 
 ### 40. Supported reply suffixes need explicit policy
 
-Pinned Rust decoder rejects `["EOSE","req",["finish"]]`, extended CLOSED/negative OK with retry delay. Pinned NIP-01 documents retry parameters; draft optional NIP-67 documents EOSE hints. Current operation may timeout after decoder rejects reply.
+Pinned Rust decoder rejects `["EOSE","req",["finish"]]`, extended CLOSED/negative OK with retry delay. Pinned NIP-01 documents retry parameters; draft optional NIP-67 documents EOSE hints. At that revision, an operation could time out after the decoder rejected its reply.
+
+Current Rust decoding accepts these suffix shapes. `decode_relay_message_with_metadata` retains optional data beside its correlated message; the existing decoder and operations return core messages without metadata. Unknown hint strings remain available without interpretation. A `finish` hint does not stop live events, and a retry parameter does not schedule a resend.
 
 Test ordinary/supported extended frames, missing required field, unknown hint, actual waiting operation. Check extension status before API change. Retry hint grants no resend authority.
 

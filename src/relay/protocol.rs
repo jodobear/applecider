@@ -254,6 +254,28 @@ pub enum RelayMessage {
   Notice(String),
 }
 
+/// Optional relay reply data, interpreted only in the context of its message.
+///
+/// Metadata grants no authority to retry, authenticate, or contact another relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayMessageMetadata {
+  /// Draft NIP-67 hints for this subscription's stored-event response.
+  /// Unknown strings are retained; callers must ignore their meaning.
+  EoseHints(Vec<String>),
+  /// NIP-01 OK/CLOSED parameters, kept verbatim for the message prefix to interpret.
+  /// A rate-limit delay is advisory; this codec never schedules retries.
+  Params(String),
+}
+
+/// A core reply plus its optional metadata, with correlation in [`Self::message`].
+#[derive(Clone, Debug)]
+pub struct DecodedRelayMessage {
+  /// The existing NIP-01 message, without optional suffix fields.
+  pub message: RelayMessage,
+  /// `None` when absent. An explicit empty hint array or parameter stays present.
+  pub metadata: Option<RelayMessageMetadata>,
+}
+
 impl RelayMessage {
   /// Serializes this message as a compact NIP-01 JSON array.
   pub fn to_json(&self) -> Result<String, Nip01EncodeError> {
@@ -308,7 +330,32 @@ impl fmt::Display for Nip01DecodeError {
 impl std::error::Error for Nip01DecodeError {}
 
 /// Parses one relay-to-client NIP-01 JSON message.
+///
+/// Validates supported suffixes, then discards their metadata. Use
+/// [`decode_relay_message_with_metadata`] when the optional data is needed.
 pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError> {
+  decode_relay_message_with_metadata(raw).map(|decoded| decoded.message)
+}
+
+/// Decodes one JSON relay message while retaining supported optional suffixes.
+///
+/// Accepts NIP-01 string parameters on OK/CLOSED and draft NIP-67 string-array
+/// hints on EOSE. Unknown hints and parameter values are retained without
+/// interpretation. Required fields and suffix types remain checked; additional
+/// fields beyond these supported forms return [`Nip01DecodeError`].
+///
+/// ```
+/// use rustic_applesauce::relay::{RelayMessageMetadata, decode_relay_message_with_metadata};
+///
+/// let reply = decode_relay_message_with_metadata(
+///   r#"["CLOSED","req","rate-limited: later","2500"]"#,
+/// )?;
+/// assert_eq!(reply.metadata, Some(RelayMessageMetadata::Params("2500".into())));
+/// # Ok::<(), rustic_applesauce::relay::Nip01DecodeError>(())
+/// ```
+pub fn decode_relay_message_with_metadata(
+  raw: &str,
+) -> Result<DecodedRelayMessage, Nip01DecodeError> {
   fn failure(raw: &str, error: impl Into<String>) -> Nip01DecodeError {
     Nip01DecodeError {
       raw: raw.to_owned(),
@@ -342,7 +389,14 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
     Ok(id)
   };
 
-  match label {
+  let params_at = |index| {
+    values
+      .get(index)
+      .map(|_| string_at(index).map(RelayMessageMetadata::Params))
+      .transpose()
+  };
+  let mut metadata = None;
+  let message = match label {
     "EVENT" => {
       if values.len() != 3 {
         return Err(failure(
@@ -358,28 +412,52 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
       let event = serde_json::from_value(event).map_err(|error| failure(raw, error.to_string()))?;
       Ok(RelayMessage::Event { id, event })
     }
-    "OK" if values.len() == 4 => Ok(RelayMessage::Ok {
-      event_id: string_at(1)?,
-      accepted: values
-        .get(2)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| failure(raw, "OK field 2 is not a boolean"))?,
-      message: string_at(3)?,
-    }),
-    "EOSE" if values.len() == 2 => Ok(RelayMessage::Eose {
-      id: subscription_id_at(1)?,
-    }),
-    "CLOSED" if values.len() == 3 => Ok(RelayMessage::Closed {
-      id: subscription_id_at(1)?,
-      message: string_at(2)?,
-    }),
+    "OK" if matches!(values.len(), 4 | 5) => {
+      let message = RelayMessage::Ok {
+        event_id: string_at(1)?,
+        accepted: values
+          .get(2)
+          .and_then(Value::as_bool)
+          .ok_or_else(|| failure(raw, "OK field 2 is not a boolean"))?,
+        message: string_at(3)?,
+      };
+      metadata = params_at(4)?;
+      Ok(message)
+    }
+    "EOSE" if matches!(values.len(), 2 | 3) => {
+      let id = subscription_id_at(1)?;
+      if let Some(value) = values.get(2) {
+        let hints = value
+          .as_array()
+          .ok_or_else(|| failure(raw, "EOSE hints must be an array of strings"))?
+          .iter()
+          .map(|hint| {
+            hint
+              .as_str()
+              .map(str::to_owned)
+              .ok_or_else(|| failure(raw, "EOSE hints must be an array of strings"))
+          })
+          .collect::<Result<_, _>>()?;
+        metadata = Some(RelayMessageMetadata::EoseHints(hints));
+      }
+      Ok(RelayMessage::Eose { id })
+    }
+    "CLOSED" if matches!(values.len(), 3 | 4) => {
+      let message = RelayMessage::Closed {
+        id: subscription_id_at(1)?,
+        message: string_at(2)?,
+      };
+      metadata = params_at(3)?;
+      Ok(message)
+    }
     "NOTICE" if values.len() == 2 => Ok(RelayMessage::Notice(string_at(1)?)),
     "OK" | "EOSE" | "CLOSED" | "NOTICE" => Err(failure(
       raw,
       format!("{label} has an invalid number of fields"),
     )),
     other => Err(failure(raw, format!("unsupported relay message {other}"))),
-  }
+  }?;
+  Ok(DecodedRelayMessage { message, metadata })
 }
 
 #[derive(Clone, Debug)]
@@ -585,6 +663,9 @@ impl std::error::Error for ReqAdmissionError {}
 
 #[derive(Clone)]
 /// Client-side NIP-01 codec layered over a raw frame socket.
+///
+/// Typed replies and operations use the core-message projection, without optional
+/// metadata. Frame-level callers can use [`decode_relay_message_with_metadata`].
 pub struct Nip01Codec<S> {
   inner: S,
 }
@@ -2192,6 +2273,116 @@ mod tests {
       acknowledgement,
       RelayMessage::Ok { event_id, accepted: true, .. } if event_id == "event-id"
     ));
+  }
+
+  #[test]
+  fn supported_reply_suffixes_preserve_core_messages() {
+    for (raw, expected) in [
+      (
+        r#"["EOSE","req",["finish","future-hint"]]"#,
+        json!(["EOSE", "req"]),
+      ),
+      (
+        r#"["OK","event-id",false,"rate-limited: later","1000"]"#,
+        json!(["OK", "event-id", false, "rate-limited: later"]),
+      ),
+      (
+        r#"["CLOSED","req","rate-limited: later","2500"]"#,
+        json!(["CLOSED", "req", "rate-limited: later"]),
+      ),
+    ] {
+      let message = decode_relay_message(raw).unwrap();
+      assert_eq!(
+        serde_json::from_str::<Value>(&message.to_json().unwrap()).unwrap(),
+        expected
+      );
+    }
+  }
+
+  #[test]
+  fn malformed_reply_suffixes_remain_diagnostic() {
+    for raw in [
+      r#"["EOSE","req",null]"#,
+      r#"["EOSE","req","finish"]"#,
+      r#"["EOSE","req",["finish",1]]"#,
+      r#"["EOSE","req",[],"extra"]"#,
+      r#"["EOSE","",["finish"]]"#,
+      r#"["OK","event-id",false,"rate-limited: later",1000]"#,
+      r#"["OK","event-id",false,"rate-limited: later",null]"#,
+      r#"["OK","event-id",1,"rate-limited: later","1000"]"#,
+      r#"["OK","event-id",false,"rate-limited: later","1000","extra"]"#,
+      r#"["CLOSED","req","rate-limited: later",{}]"#,
+      r#"["CLOSED","req",false,"2500"]"#,
+      r#"["CLOSED","req","rate-limited: later","2500","extra"]"#,
+    ] {
+      let error = decode_relay_message(raw).unwrap_err();
+      assert_eq!(error.raw, raw);
+      assert!(!error.error.is_empty());
+    }
+  }
+
+  #[test]
+  fn reply_metadata_stays_attached_to_its_message() {
+    let decoded =
+      decode_relay_message_with_metadata(r#"["EOSE","req",["finish","auth","future-hint"]]"#)
+        .unwrap();
+    assert!(matches!(decoded.message, RelayMessage::Eose { id } if id == "req"));
+    assert_eq!(
+      decoded.metadata,
+      Some(RelayMessageMetadata::EoseHints(vec![
+        "finish".into(),
+        "auth".into(),
+        "future-hint".into()
+      ]))
+    );
+
+    for (raw, expected) in [
+      (
+        r#"["OK","event-id",false,"rate-limited: later","1000"]"#,
+        "1000",
+      ),
+      (r#"["CLOSED","req","rate-limited: later","2500"]"#, "2500"),
+      (
+        r#"["OK","event-id",true,"future: accepted","opaque-value"]"#,
+        "opaque-value",
+      ),
+    ] {
+      let decoded = decode_relay_message_with_metadata(raw).unwrap();
+      assert_eq!(
+        decoded.metadata,
+        Some(RelayMessageMetadata::Params(expected.into()))
+      );
+      assert_eq!(
+        decoded.message.to_json().unwrap(),
+        decode_relay_message(raw).unwrap().to_json().unwrap()
+      );
+    }
+  }
+
+  #[test]
+  fn absent_reply_metadata_differs_from_explicit_empty_metadata() {
+    for raw in [
+      r#"["EOSE","req"]"#,
+      r#"["OK","event-id",true,""]"#,
+      r#"["CLOSED","req","error: stopped"]"#,
+    ] {
+      assert_eq!(
+        decode_relay_message_with_metadata(raw).unwrap().metadata,
+        None
+      );
+    }
+    assert_eq!(
+      decode_relay_message_with_metadata(r#"["EOSE","req",[]]"#)
+        .unwrap()
+        .metadata,
+      Some(RelayMessageMetadata::EoseHints(vec![]))
+    );
+    assert_eq!(
+      decode_relay_message_with_metadata(r#"["OK","event-id",true,"",""]"#)
+        .unwrap()
+        .metadata,
+      Some(RelayMessageMetadata::Params(String::new()))
+    );
   }
 
   #[test]
