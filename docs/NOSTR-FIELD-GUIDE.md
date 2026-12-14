@@ -80,7 +80,7 @@ Sources: [timeline startup](https://github.com/hzrd149/applesauce/blob/6642bf392
 
 ### 7. Matching differs from page selection
 
-NIP-01 expected cases: absent selector unrestricted; present empty `#e` matches nothing; `until=0` real bound; equal since/until inclusive. `limit=0` selects zero history rows but does not reject live matches. OR within selector, AND across fields, OR across filters. Current Rust empty-tag handling differs; see architecture.
+NIP-01 expected cases: absent selector unrestricted; present empty `#e` matches nothing; `until=0` real bound; equal since/until inclusive. `limit=0` selects zero history rows but does not reject live matches. OR within selector, AND across fields, OR across filters.
 
 Historical TypeScript probes found simple/compiled matchers agreed on nine cases, both wrong on empty tag and zero upper bound. For local multi-filter query, select each branch then union IDs; global minimum limit loses rows.
 
