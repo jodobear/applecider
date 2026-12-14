@@ -245,16 +245,6 @@ where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
 {
-  /// Acquires this view's demand without waiting for the source to emit.
-  ///
-  /// This is used by duplex consumers whose outbound side needs to activate
-  /// the same finite generation as their inbound stream.
-  pub(crate) fn activate(&mut self) {
-    if matches!(self.state, ViewState::Cold) {
-      self.attach();
-    }
-  }
-
   fn attach(&mut self) {
     let mut state = self.inner.state.lock().expect("share state poisoned");
     if let Some(generation) = state.generation.as_mut() {
@@ -485,26 +475,6 @@ where
       if let Some(task) = generation.reset_task.take() {
         task.abort();
       }
-    }
-  }
-}
-
-impl<T, E> Shared<T, E>
-where
-  T: Clone + Send + 'static,
-  E: Clone + Send + 'static,
-{
-  pub(crate) fn cancel_current(&self) {
-    let id = self
-      .inner
-      .state
-      .lock()
-      .expect("share state poisoned")
-      .generation
-      .as_ref()
-      .map(|generation| generation.id);
-    if let Some(id) = id {
-      Inner::reset(&self.inner, id, None);
     }
   }
 }

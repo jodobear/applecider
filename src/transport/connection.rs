@@ -2,9 +2,8 @@
 //!
 //! [`managed_socket`] creates a cheap, cloneable [`ManagedSocket`] and an
 //! explicit [`SocketDriver`]. Construction performs no I/O. The caller spawns
-//! or awaits the driver; see its documentation for current execution limits.
+//! or awaits the driver to run connection I/O and complete shutdown.
 
-use crate::streams::share::{ShareConfig, Shared as StreamShared, SharedView};
 use crate::streams::{
   BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
 };
@@ -12,7 +11,8 @@ use crate::transport::websocket::{
   ColdWebSocket, WebSocketConfig, WebSocketError, adapt_native, bounded_close,
 };
 use futures_util::future::BoxFuture;
-use futures_util::{Future, Sink, SinkExt, Stream, StreamExt};
+use futures_util::stream::FuturesUnordered;
+use futures_util::{Future, FutureExt, Sink, SinkExt, Stream, StreamExt};
 use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
@@ -556,45 +556,17 @@ struct Session {
   events: Multicast<ConnectionEvent>,
   demand: AtomicUsize,
   idle_timeout: Duration,
-  run: StreamShared<(), ConnectionError>,
+  started: AtomicBool,
 }
 
 impl Session {
-  fn new(
-    manager: std::sync::Weak<ManagerState>,
-    url: Arc<str>,
-    config: ConnectionConfig,
-    connector: Arc<dyn TransportConnector>,
-    backoff: ConstructionBackoff,
-  ) -> Arc<Self> {
-    Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
-      let weak = weak.clone();
-      let capacity = config.event_capacity;
-      let idle_timeout = config.idle_timeout;
-      let run = StreamShared::new(
-        move || {
-          managed_session_stream(
-            manager.clone(),
-            weak.upgrade().expect("session owns its source"),
-            url.clone(),
-            config.clone(),
-            connector.clone(),
-            backoff.clone(),
-          )
-        },
-        ShareConfig::new(capacity)
-          .with_error_reset(crate::streams::share::ResetPolicy::Never)
-          .with_complete_reset(crate::streams::share::ResetPolicy::Never)
-          .with_ref_count_reset(crate::streams::share::ResetPolicy::Never),
-      )
-      .expect("validated event capacity");
-      Self {
-        state: watch::channel(SessionState::Pending).0,
-        events: Multicast::new(capacity),
-        demand: AtomicUsize::new(0),
-        idle_timeout,
-        run,
-      }
+  fn new(config: &ConnectionConfig) -> Arc<Self> {
+    Arc::new(Self {
+      state: watch::channel(SessionState::Pending).0,
+      events: Multicast::new(config.event_capacity),
+      demand: AtomicUsize::new(0),
+      idle_timeout: config.idle_timeout,
+      started: AtomicBool::new(false),
     })
   }
 
@@ -655,39 +627,16 @@ struct ManagerState {
   demand: AtomicUsize,
   demand_sequence: AtomicU64,
   active_demands: Mutex<HashSet<u64>>,
-  running: AtomicUsize,
   handles: AtomicUsize,
   shutdown: AtomicBool,
   changed: Notify,
-}
-
-struct SessionRun(Arc<ManagerState>);
-
-impl SessionRun {
-  fn new(shared: Arc<ManagerState>) -> Self {
-    shared.running.fetch_add(1, Ordering::AcqRel);
-    Self(shared)
-  }
-}
-
-impl Drop for SessionRun {
-  fn drop(&mut self) {
-    self.0.running.fetch_sub(1, Ordering::AcqRel);
-    self.0.changed.notify_waiters();
-  }
 }
 
 impl ManagerState {
   fn scope(self: &Arc<Self>) -> Arc<Session> {
     let mut snapshot = self.session.lock().unwrap();
     if snapshot.scope.ended() && !self.should_stop() {
-      snapshot.scope = Session::new(
-        Arc::downgrade(self),
-        self.url.clone(),
-        self.config.clone(),
-        self.connector.clone(),
-        self.construction_backoff.clone(),
-      );
+      snapshot.scope = Session::new(&self.config);
     }
     snapshot.scope.clone()
   }
@@ -939,7 +888,6 @@ fn map_send_error(error: LeaseSendError) -> SendError {
 pub struct ConnectionLease {
   shared: Arc<ManagerState>,
   id: u64,
-  finite_session: Mutex<SharedView<(), ConnectionError>>,
   scope: Arc<Session>,
   commands: Mutex<Option<SessionSender>>,
 }
@@ -952,29 +900,17 @@ impl ConnectionLease {
     scope.demand.fetch_add(1, Ordering::AcqRel);
     shared.refresh_demand(&scope);
     shared.changed.notify_waiters();
-    let mut finite_session = scope.run.events();
-    if !shared.should_stop() && !scope.ended() {
-      finite_session.activate();
-    }
     Self {
       shared,
       id,
-      finite_session: Mutex::new(finite_session),
       scope,
       commands: Mutex::new(None),
-    }
-  }
-
-  fn activate(&self) {
-    if !self.shared.should_stop() && !self.scope.ended() {
-      self.finite_session.lock().unwrap().activate();
     }
   }
 
   /// Waits until this lease's session opens or returns its retained terminal error.
   /// Repeated calls never bind the lease to a replacement session.
   pub async fn wait_open(&self) -> Result<(), LeaseSendError> {
-    self.activate();
     let mut state = self.scope.state.subscribe();
     loop {
       match state.borrow_and_update().clone() {
@@ -1051,7 +987,6 @@ impl Stream for SocketEvents {
     if self.done {
       return Poll::Ready(None);
     }
-    self.lease.activate();
     let result = self.inner.as_mut().poll_next(cx);
     match &result {
       Poll::Ready(Some(Ok(ConnectionEvent::Disconnected { .. } | ConnectionEvent::Cancelled)))
@@ -1069,11 +1004,12 @@ impl Stream for SocketEvents {
   }
 }
 
-/// Explicit future that supervises the socket lifecycle and completes shutdown.
+/// Owns session execution, socket I/O and bounded shutdown.
 ///
-/// Session construction and I/O currently run in a task spawned when demand
-/// first activates a session, which can happen before this future is polled.
-#[must_use = "spawn or await SocketDriver to supervise the connection and complete shutdown"]
+/// Demand wakes this future but performs no I/O until the host polls it.
+/// Request shutdown and await the driver for graceful teardown. Dropping the
+/// driver cancels its work immediately without awaiting a close handshake.
+#[must_use = "spawn or await SocketDriver to run connections and complete shutdown"]
 pub struct SocketDriver {
   future: Pin<Box<dyn Future<Output = Result<(), ConnectionDriverError>> + Send>>,
 }
@@ -1109,17 +1045,11 @@ pub fn managed_socket_with_connector(
 
   let construction_backoff =
     ConstructionBackoff::new(config.backoff.clone(), config.stable_interval);
-  let shared = Arc::new_cyclic(|weak: &std::sync::Weak<ManagerState>| ManagerState {
+  let shared = Arc::new(ManagerState {
     session: Mutex::new(SessionSnapshot {
       state: ConnectionState::Dormant,
       commands: None,
-      scope: Session::new(
-        weak.clone(),
-        url.clone(),
-        config.clone(),
-        connector.clone(),
-        construction_backoff.clone(),
-      ),
+      scope: Session::new(&config),
     }),
     url,
     config,
@@ -1130,7 +1060,6 @@ pub fn managed_socket_with_connector(
     demand: AtomicUsize::new(0),
     demand_sequence: AtomicU64::new(0),
     active_demands: Mutex::new(HashSet::new()),
-    running: AtomicUsize::new(0),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
     changed: Notify::new(),
@@ -1152,200 +1081,206 @@ struct DriverRunner {
 
 impl DriverRunner {
   async fn run(self) -> Result<(), ConnectionDriverError> {
+    let mut sessions: FuturesUnordered<BoxFuture<'static, ()>> = FuturesUnordered::new();
+    let mut stopping = false;
     loop {
       let changed = self.shared.changed.notified();
+      let scope = self.shared.session.lock().unwrap().scope.clone();
       if self.shared.should_stop() {
-        break;
+        if !stopping {
+          stopping = true;
+          self.shared.shutdown.store(true, Ordering::Release);
+          self.shared.set_state(ConnectionState::ShuttingDown);
+          self.shared.changed.notify_waiters();
+        }
+        if sessions.is_empty() {
+          return Ok(());
+        }
+      } else if scope.demand.load(Ordering::Acquire) > 0
+        && !scope.ended()
+        && !scope.started.swap(true, Ordering::AcqRel)
+      {
+        sessions.push(run_session(self.shared.clone(), scope).boxed());
       }
-      changed.await;
-    }
-    self.shared.set_state(ConnectionState::ShuttingDown);
-    self.shared.changed.notify_waiters();
-    while self.shared.session.lock().unwrap().commands.is_some() {
-      self
-        .shared
-        .state
-        .wait_for(|state| matches!(state, ConnectionState::Dormant | ConnectionState::Stopped))
-        .await;
-    }
-    loop {
-      let changed = self.shared.changed.notified();
-      if self.shared.running.load(Ordering::Acquire) == 0 {
-        break;
+      tokio::select! {
+        _ = changed => {},
+        _ = sessions.next(), if !sessions.is_empty() => {},
       }
-      changed.await;
     }
-    let scope = self.shared.session.lock().unwrap().scope.clone();
-    scope.run.cancel_current();
-    self.shared.finish(&scope, LeaseSendError::DriverStopped);
-    self.shared.set_state(ConnectionState::Stopped);
-    Ok(())
   }
 }
 
-fn managed_session_stream(
-  weak: std::sync::Weak<ManagerState>,
-  scope: Arc<Session>,
-  url: Arc<str>,
-  config: ConnectionConfig,
-  connector: Arc<dyn TransportConnector>,
-  backoff: ConstructionBackoff,
-) -> BoxStream<Result<(), ConnectionError>> {
-  // Claim execution before Shared spawns the source task. A connector may
-  // complete concurrently with shutdown, before an open sender is published.
-  let run = weak.upgrade().map(SessionRun::new);
-  Box::pin(async_stream::stream! {
-    let Some(run) = run else { return };
-    let shared = &run.0;
-    let ready = backoff.wait();
-    tokio::pin!(ready);
-    loop {
-      let changed = shared.changed.notified();
-      tokio::pin!(changed);
-      if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
-        let error = if shared.should_stop() { LeaseSendError::DriverStopped } else { LeaseSendError::NotOpen };
-        shared.finish(&scope, error);
-        return;
-      }
-      tokio::select! {
-        () = &mut ready => break,
-        _ = &mut changed => {}
-      }
-    }
-    shared.set_state(ConnectionState::Connecting { attempt: backoff.failed_attempts() + 1 });
-    let connection = timeout(
-      config.connect_timeout,
-      connector.connect_with_config(url, config.websocket.clone()),
-    );
-    tokio::pin!(connection);
-    let connected = loop {
-      let changed = shared.changed.notified();
-      tokio::pin!(changed);
-      if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
-        let error = if shared.should_stop() { LeaseSendError::DriverStopped } else { LeaseSendError::NotOpen };
-        shared.finish(&scope, error);
-        return;
-      }
-      tokio::select! {
-        result = &mut connection => break result,
-        _ = &mut changed => {}
-      }
-    };
-    let mut transport = match connected {
-      Ok(Ok(transport)) => transport,
-      Ok(Err(error)) => {
-        backoff.record_failure(ConnectionFailure::Setup);
-        let cause = Arc::new(error.clone());
-        shared.set_state(ConnectionState::BackingOff {
-          attempt: backoff.failed_attempts(),
-          retry_at: Instant::now() + backoff.remaining_cooldown(),
-          error: cause,
-        });
-        shared.finish(&scope, LeaseSendError::Write(error.clone()));
-        yield Err(error);
-        return;
-      }
-      Err(_) => {
-        let error = ConnectionError::ConnectTimeout;
-        backoff.record_failure(ConnectionFailure::Setup);
-        let cause = Arc::new(error.clone());
-        shared.set_state(ConnectionState::BackingOff {
-          attempt: backoff.failed_attempts(),
-          retry_at: Instant::now() + backoff.remaining_cooldown(),
-          error: cause,
-        });
-        shared.finish(&scope, LeaseSendError::Write(error.clone()));
-        yield Err(error);
-        return;
-      }
-    };
+impl Drop for DriverRunner {
+  fn drop(&mut self) {
+    self.shared.shutdown.store(true, Ordering::Release);
+    let scope = self.shared.session.lock().unwrap().scope.clone();
+    self.shared.finish(&scope, LeaseSendError::DriverStopped);
+    self.shared.set_state(ConnectionState::Stopped);
+    self.shared.changed.notify_waiters();
+  }
+}
 
-    let (command_tx, mut command_rx) = mpsc::channel(config.command_capacity);
-    let commands = SessionSender {
-      commands: command_tx,
-      terminal: Arc::new(Mutex::new(None)),
-    };
-    if !shared.publish_open(&scope, commands.clone()) {
-      shared.finish(&scope, LeaseSendError::DriverStopped);
-      let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
+async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
+  let config = shared.config.clone();
+  let backoff = shared.construction_backoff.clone();
+  let url = shared.url.clone();
+  let connector = shared.connector.clone();
+  let ready = backoff.wait();
+  tokio::pin!(ready);
+  loop {
+    let changed = shared.changed.notified();
+    tokio::pin!(changed);
+    if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
+      let error = if shared.should_stop() {
+        LeaseSendError::DriverStopped
+      } else {
+        LeaseSendError::NotOpen
+      };
+      shared.finish(&scope, error);
       return;
     }
-    backoff.record_open();
-    scope.events.send(ConnectionEvent::Opened);
-    let stable_at = Instant::now() + config.stable_interval;
-    let mut stability_recorded = false;
-    let mut idle_until = None;
-    let terminal = loop {
-      let changed = shared.changed.notified();
-      if shared.should_stop() {
-        break LeaseSendError::DriverStopped;
-      }
-      match (scope.demand.load(Ordering::Acquire) > 0, idle_until) {
-        (true, Some(_)) => {
-          idle_until = None;
-          shared.set_state(ConnectionState::Open);
-        }
-        (false, previous) => {
-          let until = match shared.state.get() {
-            ConnectionState::KeepingAlive { until } => until,
-            _ => Instant::now() + config.idle_timeout,
-          };
-          idle_until = Some(until);
-          if previous != idle_until {
-            shared.set_state(ConnectionState::KeepingAlive { until });
-          }
-        }
-        _ => {}
-      }
-      tokio::select! {
-        incoming = transport.next() => match incoming {
-          Some(Ok(frame)) => { scope.events.send(ConnectionEvent::Frame { frame: Arc::new(frame) }); }
-          Some(Err(error)) => break LeaseSendError::Write(error),
-          None => break LeaseSendError::NotOpen,
-        },
-        command = command_rx.recv() => match command {
-          Some(Command::Send { frame, result }) => {
-            let write = transport.send(frame);
-            tokio::pin!(write);
-            let outcome = loop {
-              let changed = shared.changed.notified();
-              if shared.should_stop() { break Err(LeaseSendError::DriverStopped); }
-              tokio::select! {
-                result = &mut write => break result.map_err(LeaseSendError::Write),
-                _ = changed => {}
-              }
-            };
-            let _ = result.send(outcome.clone());
-            if let Err(error) = outcome { break error; }
-          },
-          None => break LeaseSendError::DriverStopped,
-        },
-        _ = changed => {}
-        _ = wait_for_session_idle(idle_until) => break LeaseSendError::NotOpen,
-        _ = tokio::time::sleep_until(stable_at), if !stability_recorded => {
-          backoff.refresh_stability();
-          stability_recorded = true;
-        }
-      }
-    };
-    // Publish the retained outcome before teardown can block on peer I/O.
-    // The execution guard keeps teardown owned after session replacement.
-    if let LeaseSendError::Write(error) = &terminal {
-      backoff.record_failure(ConnectionFailure::Transport);
+    tokio::select! {
+      () = &mut ready => break,
+      _ = &mut changed => {}
+    }
+  }
+  shared.set_state(ConnectionState::Connecting {
+    attempt: backoff.failed_attempts() + 1,
+  });
+  let connection = timeout(
+    config.connect_timeout,
+    connector.connect_with_config(url, config.websocket.clone()),
+  );
+  tokio::pin!(connection);
+  let connected = loop {
+    let changed = shared.changed.notified();
+    tokio::pin!(changed);
+    if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
+      let error = if shared.should_stop() {
+        LeaseSendError::DriverStopped
+      } else {
+        LeaseSendError::NotOpen
+      };
+      shared.finish(&scope, error);
+      return;
+    }
+    tokio::select! {
+      result = &mut connection => break result,
+      _ = &mut changed => {}
+    }
+  };
+  let mut transport = match connected {
+    Ok(Ok(transport)) => transport,
+    Ok(Err(error)) => {
+      backoff.record_failure(ConnectionFailure::Setup);
+      let cause = Arc::new(error.clone());
       shared.set_state(ConnectionState::BackingOff {
         attempt: backoff.failed_attempts(),
         retry_at: Instant::now() + backoff.remaining_cooldown(),
-        error: Arc::new(error.clone()),
+        error: cause,
       });
+      shared.finish(&scope, LeaseSendError::Write(error.clone()));
+      return;
     }
-    shared.finish(&scope, terminal.clone());
-    command_rx.close();
-    while let Ok(command) = command_rx.try_recv() {
-      let Command::Send { result, .. } = command;
-      let _ = result.send(Err(terminal.clone()));
+    Err(_) => {
+      let error = ConnectionError::ConnectTimeout;
+      backoff.record_failure(ConnectionFailure::Setup);
+      let cause = Arc::new(error.clone());
+      shared.set_state(ConnectionState::BackingOff {
+        attempt: backoff.failed_attempts(),
+        retry_at: Instant::now() + backoff.remaining_cooldown(),
+        error: cause,
+      });
+      shared.finish(&scope, LeaseSendError::Write(error.clone()));
+      return;
     }
+  };
+
+  let (command_tx, mut command_rx) = mpsc::channel(config.command_capacity);
+  let commands = SessionSender {
+    commands: command_tx,
+    terminal: Arc::new(Mutex::new(None)),
+  };
+  if !shared.publish_open(&scope, commands.clone()) {
+    shared.finish(&scope, LeaseSendError::DriverStopped);
     let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
-  })
+    return;
+  }
+  backoff.record_open();
+  scope.events.send(ConnectionEvent::Opened);
+  let stable_at = Instant::now() + config.stable_interval;
+  let mut stability_recorded = false;
+  let mut idle_until = None;
+  let terminal = loop {
+    let changed = shared.changed.notified();
+    if shared.should_stop() {
+      break LeaseSendError::DriverStopped;
+    }
+    match (scope.demand.load(Ordering::Acquire) > 0, idle_until) {
+      (true, Some(_)) => {
+        idle_until = None;
+        shared.set_state(ConnectionState::Open);
+      }
+      (false, previous) => {
+        let until = match shared.state.get() {
+          ConnectionState::KeepingAlive { until } => until,
+          _ => Instant::now() + config.idle_timeout,
+        };
+        idle_until = Some(until);
+        if previous != idle_until {
+          shared.set_state(ConnectionState::KeepingAlive { until });
+        }
+      }
+      _ => {}
+    }
+    tokio::select! {
+      incoming = transport.next() => match incoming {
+        Some(Ok(frame)) => { scope.events.send(ConnectionEvent::Frame { frame: Arc::new(frame) }); }
+        Some(Err(error)) => break LeaseSendError::Write(error),
+        None => break LeaseSendError::NotOpen,
+      },
+      command = command_rx.recv() => match command {
+        Some(Command::Send { frame, result }) => {
+          let write = transport.send(frame);
+          tokio::pin!(write);
+          let outcome = loop {
+            let changed = shared.changed.notified();
+            if shared.should_stop() { break Err(LeaseSendError::DriverStopped); }
+            tokio::select! {
+              result = &mut write => break result.map_err(LeaseSendError::Write),
+              _ = changed => {}
+            }
+          };
+          let _ = result.send(outcome.clone());
+          if let Err(error) = outcome { break error; }
+        },
+        None => break LeaseSendError::DriverStopped,
+      },
+      _ = changed => {}
+      _ = wait_for_session_idle(idle_until) => break LeaseSendError::NotOpen,
+      _ = tokio::time::sleep_until(stable_at), if !stability_recorded => {
+        backoff.refresh_stability();
+        stability_recorded = true;
+      }
+    }
+  };
+  // Publish the retained outcome before teardown can block on peer I/O.
+  // The driver retains this future through teardown after session replacement.
+  if let LeaseSendError::Write(error) = &terminal {
+    backoff.record_failure(ConnectionFailure::Transport);
+    shared.set_state(ConnectionState::BackingOff {
+      attempt: backoff.failed_attempts(),
+      retry_at: Instant::now() + backoff.remaining_cooldown(),
+      error: Arc::new(error.clone()),
+    });
+  }
+  shared.finish(&scope, terminal.clone());
+  command_rx.close();
+  while let Ok(command) = command_rx.try_recv() {
+    let Command::Send { result, .. } = command;
+    let _ = result.send(Err(terminal.clone()));
+  }
+  let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
 }
 
 async fn wait_for_session_idle(deadline: Option<Instant>) {
@@ -2093,7 +2028,166 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn exported_managed_shared_factory_owns_finite_session() {
+  async fn no_io_before_the_host_runs_socket_driver() {
+    use futures_util::FutureExt;
+
+    let (transport, _peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let lease = socket.lease();
+    let subscription = socket.subscribe();
+    let mut view = socket.events();
+    assert!(view.next().now_or_never().is_none());
+    yield_driver().await;
+    let pre_driver_calls = connector.attempts.load(Ordering::SeqCst);
+    let driver = tokio::spawn(driver);
+    lease.wait_open().await.unwrap();
+    subscription.wait_open().await.unwrap();
+    assert!(matches!(
+      view.next().await,
+      Some(ManagedSocketEvent::Connection(ConnectionEvent::Opened))
+    ));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+    assert_eq!(
+      pre_driver_calls, 0,
+      "demand performed I/O without host polling driver"
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn late_demand_cannot_reopen_a_stopped_lifecycle() {
+    use futures_util::FutureExt;
+
+    let connector = FakeConnector::new(Vec::new());
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    socket.shutdown();
+    driver.await.unwrap();
+    let lease = socket.lease();
+    assert_eq!(lease.wait_open().await, Err(LeaseSendError::DriverStopped));
+    let mut late = socket.events();
+    assert!(matches!(
+      late.next().now_or_never(),
+      Some(Some(ManagedSocketEvent::Connection(
+        ConnectionEvent::Cancelled
+      )))
+    ));
+    assert!(late.next().await.is_none());
+    yield_driver().await;
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+  }
+
+  async fn poll_driver_until<F: Future>(driver: &mut SocketDriver, waiting: F) -> F::Output {
+    tokio::pin!(waiting);
+    futures_util::future::poll_fn(|cx| {
+      assert!(Pin::new(&mut *driver).poll(cx).is_pending());
+      waiting.as_mut().poll(cx)
+    })
+    .await
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn pausing_driver_polling_pauses_socket_reads_and_writes() {
+    use futures_util::FutureExt;
+
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, mut driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let lease = socket.lease();
+    poll_driver_until(&mut driver, lease.wait_open())
+      .await
+      .unwrap();
+    let sending = lease.send(SocketFrame::Text("outbound".into()));
+    tokio::pin!(sending);
+    assert!(sending.as_mut().now_or_never().is_none());
+    yield_driver().await;
+    assert!(
+      peer.outgoing.try_recv().is_err(),
+      "write progressed while driver was paused"
+    );
+    poll_driver_until(&mut driver, sending).await.unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("outbound".into()))
+    );
+
+    let mut events = socket.subscribe();
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("inbound".into())))
+      .unwrap();
+    yield_driver().await;
+    assert!(
+      events.next().now_or_never().is_none(),
+      "read progressed while driver was paused"
+    );
+    let incoming = poll_driver_until(&mut driver, events.next()).await;
+    assert!(
+      matches!(incoming, Some(Ok(ConnectionEvent::Frame { frame })) if *frame == SocketFrame::Text("inbound".into()))
+    );
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    socket.shutdown();
+    driver.await.unwrap();
+  }
+
+  #[test]
+  fn demand_before_driver_poll_does_not_require_a_tokio_runtime() {
+    use futures_util::FutureExt;
+
+    let connector = FakeConnector::new(Vec::new());
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let lease = socket.lease();
+    let mut view = socket.events();
+    assert!(view.next().now_or_never().is_none());
+    assert!(lease.wait_open().now_or_never().is_none());
+    drop(driver);
+    assert_eq!(
+      lease.wait_open().now_or_never(),
+      Some(Err(LeaseSendError::DriverStopped))
+    );
+    assert!(matches!(
+      view.next().now_or_never(),
+      Some(Some(ManagedSocketEvent::Connection(
+        ConnectionEvent::Cancelled
+      )))
+    ));
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn dropping_a_polled_driver_releases_io_and_ends_active_views() {
+    let (transport, peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, mut driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
+    let lease = socket.lease();
+    poll_driver_until(&mut driver, lease.wait_open())
+      .await
+      .unwrap();
+    let mut events = socket.subscribe();
+    drop(driver);
+    assert!(
+      peer.incoming.is_closed(),
+      "driver left transport receiver alive"
+    );
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+    assert_eq!(lease.wait_open().await, Err(LeaseSendError::DriverStopped));
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Cancelled))
+    ));
+    assert!(events.next().await.is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn driver_owns_finite_session_and_keepalive() {
     let (transport, _peer) = fake_transport();
     let connector = FakeConnector::new(vec![Ok(transport)]);
     let (socket, driver) = managed_socket_with_connector(

@@ -12,7 +12,7 @@ Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/d
 - `Relay`: typed NIP-01 live subscriptions, finite requests, publication attempts. Single-relay EOSE ends finite request; live subscription continues.
 - `RelayPool`: reuse relay handles and adopt their drivers. `RelayGroup` and `DynamicRelayGroup`: fan-out, tagged outcomes, bounded claimed-ID deduplication.
 
-App retains returned driver, requests shutdown, awaits completion. [Architecture](docs/ARCHITECTURE.md#current-contract-limits) describes current execution-ownership gap and delivery/trust limits. Constructing decoded `Event` proves no signature validity. Group deduplication can discard later copies before verification. Use individual relay operations when every candidate/source matters.
+App polls the returned driver to run socket I/O, requests shutdown, then awaits completion. [Architecture](docs/ARCHITECTURE.md#current-contract-limits) describes delivery/trust limits. Constructing decoded `Event` proves no signature validity. Group deduplication can discard later copies before verification. Use individual relay operations when every candidate/source matters.
 
 Default group request policy allows five-second grace after first EOSE. Drain stream to completion for remaining replies; source exhaustion or whole-request timeout can also end it. `Ok(PublishAck { accepted: false, .. })` means relay rejection. Acceptance proves no recipient delivery.
 
