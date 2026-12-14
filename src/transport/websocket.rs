@@ -35,7 +35,7 @@ pub enum WebSocketError {
   ZeroMaxFrameSize,
   /// The write buffer is zero.
   ZeroWriteBufferSize,
-  /// The maximum write buffer is smaller than the write buffer.
+  /// The maximum write buffer is less than or equal to the write buffer.
   MaxWriteBufferBelowWriteBuffer,
   /// The bounded local close deadline is zero.
   ZeroCloseTimeout,
@@ -61,7 +61,7 @@ impl fmt::Display for WebSocketError {
       Self::ZeroMaxFrameSize => f.write_str("maximum WebSocket frame size must be non-zero"),
       Self::ZeroWriteBufferSize => f.write_str("WebSocket write buffer size must be non-zero"),
       Self::MaxWriteBufferBelowWriteBuffer => {
-        f.write_str("maximum WebSocket write buffer must not be below the write buffer")
+        f.write_str("maximum WebSocket write buffer must be greater than the write buffer")
       }
       Self::ZeroCloseTimeout => f.write_str("WebSocket close timeout must be non-zero"),
       Self::InvalidEndpoint(error) => write!(f, "invalid WebSocket endpoint: {error}"),
@@ -85,7 +85,7 @@ pub struct WebSocketConfig {
   pub max_frame_size: usize,
   /// Bytes buffered before tungstenite starts writing.
   pub write_buffer_size: usize,
-  /// Maximum queued write bytes.
+  /// Maximum queued write bytes. Must be greater than [`Self::write_buffer_size`].
   pub max_write_buffer_size: usize,
   /// Maximum time allowed for a peer close response during local teardown.
   pub close_timeout: Duration,
@@ -105,6 +105,8 @@ impl Default for WebSocketConfig {
 
 impl WebSocketConfig {
   /// Rejects zero and internally inconsistent resource limits.
+  ///
+  /// `max_write_buffer_size` must be strictly greater than `write_buffer_size`.
   pub fn validate(&self) -> Result<(), WebSocketError> {
     if self.max_message_size == 0 {
       return Err(WebSocketError::ZeroMaxMessageSize);
@@ -115,7 +117,7 @@ impl WebSocketConfig {
     if self.write_buffer_size == 0 {
       return Err(WebSocketError::ZeroWriteBufferSize);
     }
-    if self.max_write_buffer_size < self.write_buffer_size {
+    if self.max_write_buffer_size <= self.write_buffer_size {
       return Err(WebSocketError::MaxWriteBufferBelowWriteBuffer);
     }
     if self.close_timeout.is_zero() {
@@ -419,6 +421,38 @@ mod tests {
     let mut invalid = config;
     invalid.max_message_size = 0;
     assert!(invalid.validate().is_err());
+  }
+
+  #[test]
+  fn equal_websocket_write_limits_must_fail_preflight() {
+    let config = WebSocketConfig {
+      write_buffer_size: 1024,
+      max_write_buffer_size: 1024,
+      ..WebSocketConfig::default()
+    };
+    assert_eq!(
+      config.validate(),
+      Err(WebSocketError::MaxWriteBufferBelowWriteBuffer)
+    );
+    assert!(matches!(
+      ColdWebSocket::with_config("wss://example.test", config),
+      Err(WebSocketError::MaxWriteBufferBelowWriteBuffer)
+    ));
+  }
+
+  #[test]
+  fn websocket_write_buffer_boundaries() {
+    for (maximum, expected) in [
+      (1023, Err(WebSocketError::MaxWriteBufferBelowWriteBuffer)),
+      (1025, Ok(())),
+    ] {
+      let config = WebSocketConfig {
+        write_buffer_size: 1024,
+        max_write_buffer_size: maximum,
+        ..WebSocketConfig::default()
+      };
+      assert_eq!(config.validate(), expected);
+    }
   }
 
   #[test]
