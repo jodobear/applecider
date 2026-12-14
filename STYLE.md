@@ -6,7 +6,7 @@ Follow owning module, edition in [Cargo.toml](Cargo.toml), two-space indentation
 
 | Question | Owner |
 |---|---|
-| Which event wins or matches? | [src/event.rs](src/event.rs): `candidate_wins`, `compare_events_newest_first`, `Filter::matches`. History limit belongs to selection after matching. |
+| Which event wins or matches? | [src/event/mod.rs](src/event/mod.rs): `candidate_wins`, `compare_events_newest_first`, `Filter::matches`. History limit belongs to selection after matching. |
 | Activation, bounds, cancellation? | [src/streams/](src/streams/mod.rs): `OperationSpec`, `Operation`, `Capacity`, lag outcomes. |
 | Demand, cooldown, shutdown? | [src/transport/](src/transport/mod.rs): socket lifecycle. |
 | Meaning of relay reply? | [src/relay/protocol.rs](src/relay/protocol.rs): wire decoding, relay ops. Single-relay EOSE ends finite request; live subscription continues. |
