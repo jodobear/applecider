@@ -136,6 +136,7 @@ impl<T: Clone + Send + Sync + 'static> Latest<T> {
   ///
   /// The current value is checked first. Rapid replacements can cause the
   /// receiver to skip intermediate values, including a brief match.
+  #[cfg(test)]
   pub async fn wait_for(&self, predicate: impl FnMut(&T) -> bool) -> T {
     self
       .sender

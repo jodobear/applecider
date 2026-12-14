@@ -24,7 +24,7 @@ Goal: answer question from file of events, keep same answer current over live re
 |---|---|---|
 | 10 | Immutable generic events, fallible typed views. Preserve unknown kinds/tags. | Interpretation evolves without changing signed data. |
 | 11 | Client independent of identity; explicit scoped account handles. | Concurrent users and anonymous reads coexist. |
-| 12 | App owns driver startup, execution, shutdown. Supply setup helpers. | Host controls exit/suspension. Current execution gap documented in architecture. |
+| 12 | App owns driver startup, execution, shutdown. Supply setup helpers. | Host controls exit/suspension. Native `SocketDriver` owns session execution; see architecture for current contracts. |
 | 13 | Store semantics independent of persistence. Start in memory; backend abstraction when second implementation needs it. | Avoid guessed database contracts. |
 | 14 | Complete snapshots, ordered changes, gap-free start, observable bounded-history lag. | Current-state recovery and missed-change detection. |
 | 15 | Retain per-relay results, sightings, uncertainty. App defines sufficient success. | Partial success remains useful. |
