@@ -225,7 +225,7 @@ mod tests {
 
   #[test]
   fn relay_identity_collapses_repeated_path_slashes() {
-    for (path, expected) in [
+    for (suffix, expected_suffix) in [
       ("//feed", "/feed"),
       ("///feed/", "/feed/"),
       ("/a//feed", "/a/feed"),
@@ -233,10 +233,10 @@ mod tests {
       ("//feed?x=1&x=2&next=//a", "/feed?x=1&x=2&next=//a"),
       ("//a%2F%2Fb", "/a%2F%2Fb"),
     ] {
-      let identity = RelayIdentity::try_new(format!("wss://relay.example{path}")).unwrap();
-      let canonical = format!("wss://relay.example{expected}");
-      assert_eq!(identity.as_str(), canonical);
-      assert_eq!(identity, RelayIdentity::try_new(&canonical).unwrap());
+      let identity = RelayIdentity::try_new(format!("wss://relay.example{suffix}")).unwrap();
+      let expected_url = format!("wss://relay.example{expected_suffix}");
+      assert_eq!(identity.as_str(), expected_url);
+      assert_eq!(identity, RelayIdentity::try_new(&expected_url).unwrap());
       let serialized = serde_json::to_string(&identity).unwrap();
       assert_eq!(
         serde_json::from_str::<RelayIdentity>(&serialized).unwrap(),
@@ -247,14 +247,16 @@ mod tests {
 
   #[test]
   fn literal_dot_segments_resolve_before_slashes_collapse() {
-    for (path, expected) in [
-      ("//a/./b/../feed", "/a/feed"),
-      ("/a//../feed", "/a/feed"),
-      ("//%2e/%2F", "/%2e/%2F"),
-    ] {
+    for (path, expected) in [("//a/./b/../feed", "/a/feed"), ("/a//../feed", "/a/feed")] {
       let identity = RelayIdentity::try_new(format!("wss://relay.example{path}")).unwrap();
       assert_eq!(identity.as_str(), format!("wss://relay.example{expected}"));
     }
+  }
+
+  #[test]
+  fn encoded_dot_segments_are_preserved() {
+    let identity = RelayIdentity::try_new("wss://relay.example//%2e/%2F").unwrap();
+    assert_eq!(identity.as_str(), "wss://relay.example/%2e/%2F");
   }
 
   #[test]
