@@ -77,6 +77,10 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
 }
 
 /// Frame-bearing client socket accepted by the NIP-01 codec.
+///
+/// [`Source::events`] must register its receiver before returning, so replies
+/// to subsequent writes can arrive before the view is polled. Connection
+/// demand may remain lazy.
 pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
@@ -627,6 +631,9 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
   /// Opens a new view over typed replies and parent values.
+  ///
+  /// Register its receiver before returning. Subsequent writes may produce
+  /// replies before the view is first polled.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
   /// Starts a subscription or finite request under an explicit operation ID.
   fn send_req(
@@ -916,8 +923,6 @@ impl<S: TypedRelaySocket> Relay<S> {
         "rust-streams:{}",
         NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
       );
-      // Known gap: this view installs its socket receiver only when first
-      // polled, after admission below, so an immediate reply can still escape.
       let mut events = socket.relay_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
@@ -1207,8 +1212,6 @@ impl<S: TypedRelaySocket> Relay<S> {
       }
       let event = event.clone();
       let event_id = event.id.clone();
-      // Known gap: this view installs its socket receiver only when first
-      // polled, after admission below, so an immediate OK can still escape.
       let mut events = socket.relay_events();
       let operation_socket = socket.clone();
       let values = stream! {

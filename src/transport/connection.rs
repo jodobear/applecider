@@ -713,10 +713,14 @@ impl ManagedSocket {
 impl Source for ManagedSocket {
   type Event = ManagedSocketEvent;
 
+  /// Registers a bounded receiver now, acquiring connection demand on first poll.
   fn events(&self) -> BoxStream<Self::Event> {
+    // Outbound admission may finish before this view is polled. Register first
+    // so an immediate reply has a receiver, without starting connection demand.
+    let mut events = self.shared.events.subscribe();
     let socket = self.clone();
     Box::pin(async_stream::stream! {
-      let mut events = socket.subscribe();
+      let _lease = socket.lease();
       while let Some(event) = events.next().await {
         yield match event {
           Ok(event) => ManagedSocketEvent::Connection(event),
@@ -2072,6 +2076,98 @@ mod tests {
     drop(retry);
     socket.shutdown();
     task.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn event_view_registers_before_poll_and_releases_its_demand_on_drop() {
+    use futures_util::FutureExt;
+
+    let connector = Arc::new(PendingConnector {
+      attempts: AtomicUsize::new(0),
+    });
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut events = socket.events();
+    assert_eq!(socket.shared.demand.load(Ordering::Acquire), 0);
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(socket.shared.events.send(ConnectionEvent::Opened), 1);
+    assert!(matches!(
+      events.next().now_or_never(),
+      Some(Some(ManagedSocketEvent::Connection(
+        ConnectionEvent::Opened
+      )))
+    ));
+    assert_eq!(socket.shared.demand.load(Ordering::Acquire), 1);
+    drop(events);
+    assert_eq!(socket.shared.demand.load(Ordering::Acquire), 0);
+    assert_eq!(socket.shared.events.send(ConnectionEvent::Opened), 0);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn relay_operations_stay_inert_and_drop_demand_during_admission() {
+    use crate::relay::{Nip01Codec, Relay};
+    use futures_util::FutureExt;
+
+    for operation_kind in 0..3 {
+      let connector = Arc::new(PendingConnector {
+        attempts: AtomicUsize::new(0),
+      });
+      let (socket, driver) =
+        managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+      let driver = tokio::spawn(driver);
+      let relay = Relay::new(Nip01Codec::new(socket.clone()));
+      let operation = || -> BoxStream<()> {
+        match operation_kind {
+          0 => Box::pin(
+            relay
+              .subscribe(vec![crate::Filter::default()])
+              .activate()
+              .map(|_| ()),
+          ),
+          1 => Box::pin(
+            relay
+              .request(vec![crate::Filter::default()])
+              .activate()
+              .map(|_| ()),
+          ),
+          _ => Box::pin(
+            relay
+              .publish(crate::Event {
+                id: "fixture".into(),
+                pubkey: "author".into(),
+                created_at: 1,
+                kind: 1,
+                tags: vec![],
+                content: String::new(),
+                sig: "unverified".into(),
+              })
+              .activate()
+              .map(|_| ()),
+          ),
+        }
+      };
+      drop(operation());
+      assert_eq!(socket.shared.demand.load(Ordering::Acquire), 0);
+      assert_eq!(socket.shared.events.send(ConnectionEvent::Opened), 0);
+      assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+
+      let mut operation = operation();
+      assert!(operation.next().now_or_never().is_none());
+      wait_for_state(&socket, |state| {
+        matches!(state, ConnectionState::Connecting { .. })
+      })
+      .await;
+      assert!(socket.shared.demand.load(Ordering::Acquire) > 0);
+      drop(operation);
+      assert_eq!(socket.shared.demand.load(Ordering::Acquire), 0);
+      assert_eq!(socket.shared.events.send(ConnectionEvent::Opened), 0);
+      assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+      socket.shutdown();
+      driver.await.unwrap().unwrap();
+    }
   }
 }
 
