@@ -84,6 +84,13 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
 pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
+  /// Returns a handle whose sends and event views share one finite session.
+  /// Called on first operation poll after validation; must not perform I/O.
+  /// Backends without connection sessions may keep the default clone.
+  fn operation_socket(&self) -> Self {
+    self.clone()
+  }
+
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
 }
 
@@ -113,6 +120,10 @@ impl ParentSignal for ManagedSocketEvent {
 
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
+
+  fn operation_socket(&self) -> Self {
+    self.for_operation()
+  }
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
     match event {
@@ -630,6 +641,13 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   /// Backend-specific values retained beside decoded relay replies.
   type ParentEvent: Clone + Send + ParentSignal + 'static;
 
+  /// Binds one operation's sends and reply views to the same finite session.
+  /// Called on first operation poll after validation; must not perform I/O.
+  /// Backends without connection sessions may keep the default clone.
+  fn operation_socket(&self) -> Self {
+    self.clone()
+  }
+
   /// Opens a new view over typed replies and parent values.
   ///
   /// Register its receiver before returning. Subsequent writes may produce
@@ -654,6 +672,10 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
 
 impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
+
+  fn operation_socket(&self) -> Self {
+    Self::new(self.inner.operation_socket())
+  }
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     Box::pin(
@@ -734,6 +756,10 @@ fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
 
 impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
+
+  fn operation_socket(&self) -> Self {
+    Self::new(self.inner().operation_socket())
+  }
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
     Box::pin(self.inner().relay_events().map(|event| match event {
@@ -923,6 +949,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         "rust-streams:{}",
         NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
       );
+      let socket = socket.operation_socket();
       let mut events = socket.relay_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
@@ -1026,6 +1053,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         "rust-streams:{}",
         NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
       );
+      let socket = socket.operation_socket();
       let mut events = socket.relay_events();
       let close = CloseReqOnDrop::new(socket.clone(), id.clone());
       let cleanup = close.state.clone();
@@ -1102,6 +1130,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         yield ReqEvent::CapabilityMissing(RelayCapability::MultipleFilters);
         return;
       }
+      let socket = socket.operation_socket();
       let mut close = CloseReqOnDrop::new(socket.clone(), id.clone());
       if !capabilities.eose {
         yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
@@ -1212,6 +1241,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       }
       let event = event.clone();
       let event_id = event.id.clone();
+      let socket = socket.operation_socket();
       let mut events = socket.relay_events();
       let operation_socket = socket.clone();
       let values = stream! {
@@ -1275,6 +1305,7 @@ impl<S: TypedRelaySocket> Relay<S> {
       if !capabilities.publish_ack {
         yield PublishEvent::CapabilityMissing(RelayCapability::PublishAck);
       }
+      let socket = socket.operation_socket();
       let mut events = socket.relay_events();
       match socket.send_event(event.clone()).await {
         Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },

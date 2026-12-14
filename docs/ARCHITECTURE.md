@@ -17,13 +17,13 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 ### Operation flow
 
 1. Construct spec. No activation. `.activate()` creates unpolled operation.
-2. First poll runs activator, acquires demand. Dropping operation releases its lease.
+2. First poll runs activator, binds sends and reply views to one finite session, then acquires demand. Dropping operation releases its lease.
 3. On first active poll, relay operation opens its decoded event view and registers the socket receiver before admitting REQ/EVENT. It then polls replies, routed by subscription ID or published event ID.
 4. Finite single-relay request emits EOSE and ends with best-effort CLOSE. Live subscription emits EOSE and keeps listening. CLOSED, errors, cancellation, timeout have distinct outcomes.
 5. Group adds source identity, merges member work, suppresses repeated claimed event IDs within bounded activation cache. Finite default is first EOSE plus grace. Drain until stream ends; other members can still reply during grace. Source exhaustion can finish sooner.
 6. App drops views, requests shutdown, awaits returned driver. Retry requires explicit caller policy. [Live demo](../examples/demo/demos/relay_websocket.rs) reactivates subscription after terminal sessions.
 
-`ManagedSocket::events()` registers a bounded receiver immediately and acquires connection demand on first poll. `ManagedSocket::subscribe()` acquires lease immediately and yields `Result<ConnectionEvent, StreamError>`. `state()`, `current_state()`, `backoff_state()` remain passive.
+`ManagedSocket::events()` registers a bounded receiver immediately and acquires connection demand on first poll. `ManagedSocket::subscribe()` acquires a lease immediately and yields `Result<ConnectionEvent, StreamError>`. Both views report one terminal event and end with their selected session. `ConnectionLease::wait_open()` returns that session's retained setup, EOF, I/O or shutdown error; fresh demand is required for a replacement. `state()`, `current_state()`, `backoff_state()` remain passive.
 
 ### Relay capabilities
 
@@ -40,7 +40,7 @@ These describe existing code, not fixes delivered by documentation. Prior contro
 | Boundary | Current behavior / limitation | Source |
 |---|---|---|
 | Receiver registration | Raw socket view registers its bounded receiver before operation admits write. Immediate replies remain available before first receive poll; slow consumers can still lag. | [socket source](../src/transport/connection.rs), [request/publish setup](../src/relay/protocol.rs), [regression tests](../tests/relay_replies.rs) |
-| Driver ownership | Shared-view activation can spawn internal session task. Returned `SocketDriver` mainly supervises shutdown. Exclusive host-owned execution remains intended contract. Terminal-session notification also has gaps after failed open/clean EOF. | [lease/session/driver](../src/transport/connection.rs), [sharing activation](../src/streams/share.rs) |
+| Driver ownership | Shared-view activation can spawn internal session task. Returned `SocketDriver` mainly supervises shutdown. Exclusive host-owned execution remains intended contract. Session terminal outcomes are retained separately from bounded event delivery; shutdown waits for bounded teardown of replaced sessions too. | [lease/session/driver](../src/transport/connection.rs), [sharing activation](../src/streams/share.rs) |
 | Trust/provenance | Decode does not verify ID/signature or recheck original request filter. Groups keep first claimed ID before verification, lose later candidates/sightings. Individual relay requests preserve candidates for caller validation. | [wire operations](../src/relay/protocol.rs), [group dedup](../src/relay/group.rs), field-guide lesson 2 |
 | Delivery | Bounded event paths expose lag. Latest-value state can coalesce. `messages()`/`diagnostics()` discard parent events, including lag. No universal loss-reporting guarantee for derived views. Replay/terminal ordering needs care before store watches reuse sharing. | [read contracts](../src/streams/read.rs), [sharing](../src/streams/share.rs), [filtered sources](../src/relay/protocol.rs) |
 | Matching/compatibility | Empty `#` selector currently skips constraint. Decoder requires exact EOSE/OK/CLOSED array lengths, rejecting documented extension suffixes. Extension policy needs separate review. | [matcher](../src/event.rs), [decoder](../src/relay/protocol.rs), field-guide lessons 7, 40 |
