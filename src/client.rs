@@ -1,5 +1,5 @@
 //! Network ingestion: fetch events from explicit relays into an
-//! [`EventStore`](crate::store::EventStore).
+//! [`EventStore`].
 //!
 //! Each relay runs its own finite request, so one relay's copy of an ID never
 //! hides another's. A candidate must match the request filters and pass
@@ -73,9 +73,18 @@ impl<E> RelayFetch<E> {
 /// Requests `filters` from each relay in `relays` and inserts what they return
 /// into `store`.
 ///
-/// Requests run concurrently, each with its own `timeout`. Returns one report
-/// per relay, in the order given, once every request has ended. Watches on
-/// `store` see each accepted event as it arrives.
+/// Requests run concurrently, each once with its own `timeout`; the pool's
+/// retry setting does not apply. Returns one report per relay, in the order
+/// given, once every request has ended. Watches on `store` see each accepted
+/// event as it arrives.
+///
+/// The store does not evict, so a relay can insert every valid event that
+/// matches until the timeout. Pin `authors` or `ids` in `filters` when the
+/// relay is untrusted.
+///
+/// # Panics
+///
+/// Panics if `timeout` is zero.
 pub async fn fetch_into<S: TypedRelaySocket>(
   store: &mut EventStore,
   relays: &[PooledRelay<S>],
@@ -93,6 +102,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
     })
     .collect();
   let requests = relays.iter().enumerate().map(|(index, relay)| {
+    let relay = relay.clone().with_retry_attempts(0);
     let request = relay.request_with_timeout(filters.to_vec(), timeout);
     Box::pin(request.activate().map(move |item| (index, item)))
   });

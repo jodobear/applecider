@@ -139,7 +139,9 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
     (r2.to_owned(), script(&[event(HIGH_42)], false)),
     (r3.to_owned(), script(&[event(LOW_42)], true)),
   ]);
-  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  // Pool retries must not resend the timed-out request.
+  let config = PoolConfig::default().with_retry_attempts(2);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), config).unwrap();
   let relays: Vec<_> = [r1, r2, r3]
     .into_iter()
     .map(|url| pool.relay(url).unwrap())
@@ -153,7 +155,9 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
   .unwrap();
 
   let timeout = Duration::from_secs(5);
+  let started = tokio::time::Instant::now();
   let reports = fetch_into(&mut store, &relays, &[filter], timeout).await;
+  assert_eq!(started.elapsed(), timeout);
 
   let counts: Vec<_> = reports
     .iter()
