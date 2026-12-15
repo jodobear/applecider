@@ -6,7 +6,7 @@
 //! signed event with unreadable content stays current and reports
 //! [`ProfileError`] rather than a verification failure.
 
-use crate::event::{ReplaceKey, VerifiedEvent, candidate_wins};
+use crate::event::{ReplaceKey, VerifiedEvent, candidate_wins, is_lower_hex};
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -106,11 +106,18 @@ pub struct ProfileSlot {
 
 impl ProfileSlot {
   /// Creates an empty slot for the author with lowercase hex key `pubkey`.
-  pub fn new(pubkey: impl Into<String>) -> Self {
-    Self {
-      key: (0, pubkey.into(), String::new()),
-      current: None,
+  ///
+  /// Returns [`PubkeyError`] for any other spelling, which no verified event
+  /// could match.
+  pub fn new(pubkey: impl Into<String>) -> Result<Self, PubkeyError> {
+    let pubkey = pubkey.into();
+    if !is_lower_hex(&pubkey, 64) {
+      return Err(PubkeyError);
     }
+    Ok(Self {
+      key: (0, pubkey, String::new()),
+      current: None,
+    })
   }
 
   /// Returns the author's public key.
@@ -132,9 +139,10 @@ impl ProfileSlot {
   }
 
   /// Offers `event` as this author's profile.
+  #[must_use = "a NotThisSlot outcome returns the event"]
   pub fn offer(&mut self, event: VerifiedEvent) -> ProfileUpdate {
     if event.as_event().replace_key().as_ref() != Some(&self.key) {
-      return ProfileUpdate::OtherSlot(event);
+      return ProfileUpdate::NotThisSlot(event);
     }
     match &self.current {
       Some(current) if !candidate_wins(event.as_event(), current.as_event()) => {
@@ -158,12 +166,24 @@ pub enum ProfileUpdate {
   /// The current event is newer, wins the ID tie-break, or is the same event.
   Unchanged,
   /// The offered event is not a kind-0 event by this author; it is returned.
-  OtherSlot(VerifiedEvent),
+  NotThisSlot(VerifiedEvent),
 }
+
+/// A slot pubkey that is not 64 lowercase hex characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PubkeyError;
+
+impl fmt::Display for PubkeyError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("profile pubkey is not 64 lowercase hex characters")
+  }
+}
+
+impl std::error::Error for PubkeyError {}
 
 #[cfg(test)]
 mod tests {
-  use super::{ProfileContent, ProfileError, ProfileSlot, ProfileUpdate};
+  use super::{ProfileContent, ProfileError, ProfileSlot, ProfileUpdate, PubkeyError};
   use crate::event::{Event, VerifiedEvent, VerifyErrorKind};
   use serde_json::json;
 
@@ -251,7 +271,7 @@ mod tests {
       let events: Vec<_> = fixtures.into_iter().map(verified).collect();
       for order in permutations(&events) {
         let ids: Vec<_> = order.iter().map(|e| e.as_event().id.clone()).collect();
-        let mut slot = ProfileSlot::new(ALICE);
+        let mut slot = ProfileSlot::new(ALICE).unwrap();
         for event in order {
           let _ = slot.offer(event);
         }
@@ -262,7 +282,7 @@ mod tests {
 
   #[test]
   fn offer_reports_displaced_and_ignored_events() {
-    let mut slot = ProfileSlot::new(ALICE);
+    let mut slot = ProfileSlot::new(ALICE).unwrap();
     let previous_id = |update: ProfileUpdate| match update {
       ProfileUpdate::Replaced { previous } => previous.map(|event| event.into_event().id),
       other => panic!("expected replacement, got {other:?}"),
@@ -281,13 +301,25 @@ mod tests {
   }
 
   #[test]
+  fn slot_rejects_pubkeys_no_verified_event_can_match() {
+    for pubkey in [&ALICE.to_uppercase(), &ALICE[1..], "npub1alice", ""] {
+      assert_eq!(
+        ProfileSlot::new(pubkey).unwrap_err(),
+        PubkeyError,
+        "{pubkey}"
+      );
+    }
+    assert_eq!(ProfileSlot::new(ALICE).unwrap().pubkey(), ALICE);
+  }
+
+  #[test]
   fn other_authors_and_kinds_cannot_enter_the_slot() {
-    let mut slot = ProfileSlot::new(ALICE);
+    let mut slot = ProfileSlot::new(ALICE).unwrap();
     let _ = slot.offer(verified(OLD_41));
     for json in [BOB_50, NOTE_60] {
       match slot.offer(verified(json)) {
-        ProfileUpdate::OtherSlot(returned) => assert_eq!(returned.as_event().id, id(json)),
-        other => panic!("expected OtherSlot, got {other:?}"),
+        ProfileUpdate::NotThisSlot(returned) => assert_eq!(returned.as_event().id, id(json)),
+        other => panic!("expected NotThisSlot, got {other:?}"),
       }
     }
     assert_eq!(current_id(&slot), id(OLD_41));
@@ -295,7 +327,7 @@ mod tests {
 
   #[test]
   fn unreadable_winner_stays_current_and_differs_from_failed_verification() {
-    let mut slot = ProfileSlot::new(ALICE);
+    let mut slot = ProfileSlot::new(ALICE).unwrap();
     let _ = slot.offer(verified(OLD_41));
     let ProfileUpdate::Replaced {
       previous: Some(stale),

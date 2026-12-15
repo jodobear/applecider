@@ -145,7 +145,7 @@ impl Header {
   }
 }
 
-fn is_lower_hex(value: &str, len: usize) -> bool {
+pub(crate) fn is_lower_hex(value: &str, len: usize) -> bool {
   value.len() == len
     && value
       .bytes()
