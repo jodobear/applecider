@@ -488,9 +488,10 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
-  /// A frame on this request's connection failed to decode. It names no
-  /// subscription, so it may belong to another request on the same relay.
-  Undecodable(Nip01DecodeError),
+  /// An `EVENT` frame on this request's connection failed to decode after
+  /// the request started. It names no subscription, so it may belong to
+  /// another request on the same relay.
+  UndecodableEvent(Nip01DecodeError),
 }
 
 /// The relay's acknowledgement for one immutable event identifier.
@@ -570,6 +571,14 @@ pub enum RelayOperationError<P> {
   Timeout { duration: Duration },
   /// The admitted operation's bounded reply source ended unexpectedly.
   ReplyViewExhausted,
+}
+
+/// Returns whether a frame that failed to decode is labeled `EVENT`. Reads the
+/// text, so a frame that is not valid JSON for this decoder, such as one with
+/// a lone surrogate escape, still counts.
+fn labeled_event(raw: &str) -> bool {
+  let rest = raw.trim_start().strip_prefix('[');
+  rest.is_some_and(|rest| rest.trim_start().starts_with("\"EVENT\""))
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -1184,8 +1193,10 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Closed { message });
               return;
             }
-            RelayEvent::DecodeError(error) => yield Ok(RequestEvent::Undecodable(error)),
-            RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+            RelayEvent::DecodeError(error) if labeled_event(&error.raw) => {
+              yield Ok(RequestEvent::UndecodableEvent(error));
+            }
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
         attempt_close(&operation_socket, &operation_id, &cleanup);
@@ -1489,6 +1500,26 @@ mod tests {
   use std::sync::atomic::AtomicBool;
   use std::sync::{Arc, Mutex};
   use tokio::sync::mpsc;
+
+  #[test]
+  fn only_frames_labeled_event_count_as_undecodable_events() {
+    for raw in [
+      r#"["EVENT","s",{"content":"\ud800"}]"#,
+      " [ \"EVENT\" ,",
+      "[\n\"EVENT\"]",
+    ] {
+      assert!(labeled_event(raw), "{raw}");
+    }
+    for raw in [
+      r#"["AUTH","c"]"#,
+      r#"["EVENTS","s"]"#,
+      "EVENT",
+      "not json",
+      "",
+    ] {
+      assert!(!labeled_event(raw), "{raw}");
+    }
+  }
 
   #[derive(Clone, Debug)]
   enum TreeEvent {

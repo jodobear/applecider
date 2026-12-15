@@ -43,10 +43,10 @@ pub struct RelayFetch<E> {
   /// differently, so such an event may have been signed correctly (field
   /// guide lesson 47).
   pub id_mismatch_control: usize,
-  /// Frames from this relay that failed to decode during the request, such as
-  /// an event with a lone surrogate escape. Such a frame names no
-  /// subscription, so this also counts frames meant for the relay's other
-  /// requests.
+  /// `EVENT` frames from this relay that failed to decode after the request
+  /// started, such as an event with a lone surrogate escape. Such a frame
+  /// names no subscription, so this also counts frames meant for the relay's
+  /// other requests.
   pub undecodable: usize,
 }
 
@@ -152,7 +152,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
     let report = &mut reports[index];
     match item {
       Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
-      Ok(RequestEvent::Undecodable(_)) => report.undecodable += 1,
+      Ok(RequestEvent::UndecodableEvent(_)) => report.undecodable += 1,
       Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
       Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
       Err(error) => report.end = Some(FetchEnd::Failed(error)),

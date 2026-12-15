@@ -3,9 +3,9 @@
 use futures_util::{StreamExt, future::BoxFuture};
 use rustic_applesauce::client::{FetchEnd, fetch_into};
 use rustic_applesauce::relay::{
-  Nip01DecodeError, PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent,
-  RelayFactory, RelayIdentity, RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError,
-  ReqMode, TypedRelaySocket,
+  PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
+  RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
+  decode_relay_message,
 };
 use rustic_applesauce::store::EventStore;
 use rustic_applesauce::streams::{BoxStream, Driver, SendError};
@@ -29,8 +29,8 @@ use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verif
 struct Parent;
 impl rustic_applesauce::relay::ParentSignal for Parent {}
 
-/// Replies to every REQ with a notice, `undecodable` broken frames and its
-/// events, then EOSE unless `silent`.
+/// Replies to every REQ with a notice, an unsupported AUTH frame, `undecodable`
+/// broken EVENT frames and its events, then EOSE unless `silent`.
 #[derive(Clone)]
 struct Script {
   undecodable: usize,
@@ -62,11 +62,11 @@ impl TypedRelaySocket for ScriptedSocket {
     Box::pin(async move {
       tokio::task::yield_now().await;
       let _ = replies.send(RelayEvent::Message(RelayMessage::Notice("slow".into())));
+      let auth = decode_relay_message(r#"["AUTH","challenge"]"#).unwrap_err();
+      let _ = replies.send(RelayEvent::DecodeError(auth));
       for _ in 0..script.undecodable {
-        let error = Nip01DecodeError {
-          raw: r#"["EVENT","x",{"content":"\ud800"}]"#.into(),
-          error: "lone surrogate".into(),
-        };
+        let raw = format!(r#"["EVENT","{id}",{{"content":"\ud800"}}]"#);
+        let error = decode_relay_message(&raw).unwrap_err();
         let _ = replies.send(RelayEvent::DecodeError(error));
       }
       for event in script.events {
