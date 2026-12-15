@@ -139,6 +139,10 @@ fn has_unlisted_control(event: &Event) -> bool {
 /// profile from becoming current again. Pin `authors` or `ids` in `filters`
 /// when the relay is untrusted.
 ///
+/// `now` is the caller's Unix time in seconds, read once for the whole fetch.
+/// Profiles dated more than 15 minutes after it are refused and counted in
+/// [`RelayFetch::future_dated`].
+///
 /// # Panics
 ///
 /// Panics if `timeout` is zero.

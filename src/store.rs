@@ -113,7 +113,8 @@ impl EvictedProfiles {
 /// What one [`EventStore::insert`] changed.
 ///
 /// Nothing changed and the revision stayed when `stored`, `sighted` and
-/// `profile_changed` are all `false`, including when `dropped` is `true`.
+/// `profile_changed` are all `false`, including when `dropped` or
+/// `future_dated` is `true`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InsertOutcome {
@@ -208,7 +209,8 @@ impl EventStore {
   ///
   /// `now` is the caller's current Unix time in seconds. A profile dated more
   /// than 15 minutes after it is refused, sighting included, so a far-future
-  /// profile cannot stay current over later real updates (decision 29).
+  /// profile cannot stay current over later real updates (decision 29). A
+  /// profile already stored can still record a sighting.
   pub fn insert(
     &mut self,
     event: VerifiedEvent,
@@ -216,7 +218,8 @@ impl EventStore {
     now: u64,
   ) -> InsertOutcome {
     let raw = event.as_event();
-    if raw.kind == 0 && raw.created_at > now.saturating_add(FUTURE_SLACK) {
+    let future = raw.kind == 0 && raw.created_at > now.saturating_add(FUTURE_SLACK);
+    if future && !self.events.contains_key(&raw.id) {
       return InsertOutcome {
         future_dated: true,
         ..InsertOutcome::default()
@@ -925,6 +928,11 @@ mod tests {
     assert_eq!(
       store.insert(verified(CAROL_2100), None, limit),
       outcome(true, false, true)
+    );
+    // Once stored, a copy from a relay still counts even if `now` went back.
+    assert_eq!(
+      store.insert(verified(CAROL_2100), Some(relay("r1")), limit - 1),
+      outcome(false, true, false)
     );
   }
 
