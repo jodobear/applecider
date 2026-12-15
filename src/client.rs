@@ -6,12 +6,14 @@
 //! verification before the store sees it; only then is its relay credited.
 //! The caller chooses every destination; nothing here routes or retries.
 
-use crate::event::{Event, Filter, VerifiedEvent};
+use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
-  PooledRelay, PooledRelayError, RelayIdentity, RelayOperationError, RequestEvent, TypedRelaySocket,
+  PooledRelay, PooledRelayError, RelayDiagnostic, RelayIdentity, RelayOperationError, RequestEvent,
+  TypedRelaySocket,
 };
 use crate::store::EventStore;
-use futures_util::{StreamExt, stream};
+use crate::streams::Source;
+use futures_util::{StreamExt, future, stream};
 use std::time::Duration;
 
 /// The error a pooled finite request ends with.
@@ -35,6 +37,18 @@ pub struct RelayFetch<E> {
   pub unmatched: usize,
   /// Events matching the filters that failed verification.
   pub invalid: usize,
+  /// Of `invalid`, events whose ID differs from the hash of their signed
+  /// fields.
+  pub id_mismatch: usize,
+  /// Of `id_mismatch`, events whose content or tags hold a control character
+  /// that NIP-01 does not list as an escape. Signers serialize these
+  /// differently, so such an event may have been signed correctly (field
+  /// guide lesson 47).
+  pub id_mismatch_control: usize,
+  /// Frames from this relay that failed to decode while the fetch ran, such as
+  /// an event with a lone surrogate escape. Such a frame names no
+  /// subscription, so this also counts frames for the relay's other requests.
+  pub undecodable: usize,
 }
 
 /// How one relay's finite request ended.
@@ -71,9 +85,32 @@ impl<E> RelayFetch<E> {
           self.accepted += 1;
         }
       }
-      Err(_) => self.invalid += 1,
+      Err(error) => {
+        self.invalid += 1;
+        if error.kind() == VerifyErrorKind::IdMismatch {
+          self.id_mismatch += 1;
+          if has_unlisted_control(error.event()) {
+            self.id_mismatch_control += 1;
+          }
+        }
+      }
     }
   }
+}
+
+/// Returns `true` when `event`'s content or tags hold a control character
+/// outside NIP-01's escape list (`\n`, `\r`, `\t`, `\b`, `\f`).
+fn has_unlisted_control(event: &Event) -> bool {
+  let unlisted = |c: char| c < ' ' && !matches!(c, '\n' | '\r' | '\t' | '\u{8}' | '\u{c}');
+  let mut texts = std::iter::once(&event.content).chain(event.tags.iter().flatten());
+  texts.any(|text| text.chars().any(unlisted))
+}
+
+/// One item from the merged relay feeds of a fetch.
+enum Feed<T> {
+  Reply(usize, T),
+  Ended,
+  Undecodable(usize),
 }
 
 /// Requests `filters` from each relay in `relays` and inserts what they return
@@ -108,21 +145,43 @@ pub async fn fetch_into<S: TypedRelaySocket>(
       dropped: 0,
       unmatched: 0,
       invalid: 0,
+      id_mismatch: 0,
+      id_mismatch_control: 0,
+      undecodable: 0,
     })
     .collect();
+  // Diagnostics subscribe before any request activates, so none is missed.
+  let faults = relays.iter().enumerate().map(|(index, relay)| {
+    let decode = move |diagnostic| {
+      let undecodable = matches!(diagnostic, RelayDiagnostic::Decode(_));
+      future::ready(undecodable.then_some(Feed::Undecodable(index)))
+    };
+    relay.diagnostics().events().filter_map(decode).boxed()
+  });
   let requests = relays.iter().enumerate().map(|(index, relay)| {
     let relay = relay.clone().with_retry_attempts(0);
     let request = relay.request_with_timeout(filters.to_vec(), timeout);
-    Box::pin(request.activate().map(move |item| (index, item)))
+    let replies = request.activate().map(move |item| Feed::Reply(index, item));
+    replies
+      .chain(stream::once(future::ready(Feed::Ended)))
+      .boxed()
   });
-  let mut replies = stream::select_all(requests);
-  while let Some((index, item)) = replies.next().await {
-    let report = &mut reports[index];
-    match item {
-      Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
-      Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
-      Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
-      Err(error) => report.end = Some(FetchEnd::Failed(error)),
+  let mut feed = stream::select_all(faults.chain(requests));
+  let mut open = relays.len();
+  while open > 0 {
+    match feed.next().await {
+      Some(Feed::Reply(index, item)) => {
+        let report = &mut reports[index];
+        match item {
+          Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
+          Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
+          Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
+          Err(error) => report.end = Some(FetchEnd::Failed(error)),
+        }
+      }
+      Some(Feed::Ended) => open -= 1,
+      Some(Feed::Undecodable(index)) => reports[index].undecodable += 1,
+      None => break,
     }
   }
   reports
@@ -130,12 +189,26 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 
 #[cfg(test)]
 mod tests {
-  use super::RelayFetch;
+  use super::{RelayFetch, has_unlisted_control};
   use crate::event::Filter;
   use crate::fixtures::{ALICE, NOTE_60, OLD_41, event, verified};
   use crate::relay::RelayIdentity;
   use crate::store::EventStore;
   use crate::streams::Capacity;
+
+  #[test]
+  fn only_control_characters_nip01_does_not_escape_count() {
+    let shaped = |content: &str, tag: &str| {
+      let mut note = event(NOTE_60);
+      note.content = content.into();
+      note.tags = vec![vec!["t".into(), tag.into()]];
+      has_unlisted_control(&note)
+    };
+    assert!(!shaped("a\n\r\t\u{8}\u{c}\"\\ \u{7f}", "t"));
+    assert!(shaped("a\u{0}", "t"));
+    assert!(shaped("a\u{1f}", "t"));
+    assert!(shaped("a", "t\u{b}"));
+  }
 
   #[test]
   fn events_the_full_store_drops_are_not_accepted() {
@@ -151,6 +224,9 @@ mod tests {
       dropped: 0,
       unmatched: 0,
       invalid: 0,
+      id_mismatch: 0,
+      id_mismatch_control: 0,
+      undecodable: 0,
     };
 
     for json in [OLD_41, NOTE_60] {

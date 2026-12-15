@@ -3,8 +3,8 @@
 use crate::event::Filter;
 use crate::relay::identity::{RelayIdentity, RelayIdentityError};
 use crate::relay::protocol::{
-  Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayOperationError, RequestEvent,
-  SubscriptionEvent, TypedRelaySocket,
+  Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayDiagnosticSource,
+  RelayOperationError, RequestEvent, SubscriptionEvent, TypedRelaySocket,
 };
 use crate::streams::{
   BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
@@ -553,6 +553,12 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   /// Returns this entry's unique generation, useful for lifecycle diagnostics.
   pub fn generation(&self) -> u64 {
     self.entry.generation
+  }
+
+  /// Returns an inert, cloneable source of this relay's notices and decode
+  /// failures.
+  pub fn diagnostics(&self) -> RelayDiagnosticSource<S> {
+    self.entry.relay.diagnostics()
   }
 
   /// Returns the additional retry attempts applied to this derived handle.
