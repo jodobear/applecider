@@ -52,7 +52,9 @@ impl EventStore {
 
   /// Inserts `event`, crediting `relay` when it came from one.
   ///
-  /// Pass `None` for a local import; it records no sighting. A repeated ID
+  /// Pass `None` for a local import; it records no sighting. Pass a relay
+  /// only for an event that answered a request to that relay and matched its
+  /// filter: the store credits whatever relay it is given. A repeated ID
   /// keeps the stored event and can only add a relay. The revision advances
   /// once when anything changed.
   pub fn insert(&mut self, event: VerifiedEvent, relay: Option<RelayIdentity>) -> InsertOutcome {
