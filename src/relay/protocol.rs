@@ -481,6 +481,7 @@ pub enum SubscriptionEvent {
 
 /// Values emitted by one finite request activation.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum RequestEvent {
   /// An event correlated to this activation's subscription identifier.
   Event(Event),
@@ -489,7 +490,7 @@ pub enum RequestEvent {
   /// The relay closed the request with its reason.
   Closed { message: String },
   /// An `EVENT` frame on this request's connection failed to decode after
-  /// the request started. It names no subscription, so it may belong to
+  /// the request activated, possibly before its REQ was sent. It names no subscription, so it may belong to
   /// another request on the same relay.
   UndecodableEvent(Nip01DecodeError),
 }

@@ -65,7 +65,7 @@ impl TypedRelaySocket for ScriptedSocket {
       let auth = decode_relay_message(r#"["AUTH","challenge"]"#).unwrap_err();
       let _ = replies.send(RelayEvent::DecodeError(auth));
       for _ in 0..script.undecodable {
-        let raw = format!(r#"["EVENT","{id}",{{"content":"\ud800"}}]"#);
+        let raw = format!(r#"["EVENT","{id}",{}]"#, lone_surrogate_note());
         let error = decode_relay_message(&raw).unwrap_err();
         let _ = replies.send(RelayEvent::DecodeError(error));
       }
@@ -111,6 +111,20 @@ impl RelayFactory for ScriptedFactory {
     let socket = ScriptedSocket { replies, script };
     Ok((Relay::new(socket), Box::pin(async { Ok(()) })))
   }
+}
+
+/// NOTE_60's JSON with its content replaced by a lone surrogate escape.
+fn lone_surrogate_note() -> String {
+  let note = NOTE_60.replace(r#""content":"not a profile""#, r#""content":"\ud800""#);
+  assert_ne!(note, NOTE_60);
+  note
+}
+
+#[test]
+fn only_the_lone_surrogate_breaks_the_test_frame() {
+  let frame = |note: &str| format!(r#"["EVENT","s",{note}]"#);
+  assert!(decode_relay_message(&frame(NOTE_60)).is_ok());
+  assert!(decode_relay_message(&frame(&lone_surrogate_note())).is_err());
 }
 
 /// HIGH_42's ID with altered content.
