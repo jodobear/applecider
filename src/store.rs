@@ -27,6 +27,9 @@ const CHANGE_CAPACITY: usize = 256;
 /// Events an [`EventStore`] holds by default.
 const EVENT_CAPACITY: usize = 65_536;
 
+/// Seconds a profile may be dated after the caller's `now` (decision 29).
+const FUTURE_SLACK: u64 = 15 * 60;
+
 /// Verified events by ID, the relays each was seen on, and each author's
 /// current profile.
 ///
@@ -110,7 +113,8 @@ impl EvictedProfiles {
 /// What one [`EventStore::insert`] changed.
 ///
 /// Nothing changed and the revision stayed when `stored`, `sighted` and
-/// `profile_changed` are all `false`, including when `dropped` is `true`.
+/// `profile_changed` are all `false`, including when `dropped` or
+/// `future_dated` is `true`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InsertOutcome {
@@ -123,6 +127,9 @@ pub struct InsertOutcome {
   /// The store was full of watched current profiles, so the new event was not
   /// kept and nothing changed.
   pub dropped: bool,
+  /// The event is a profile dated more than 15 minutes after `now`, so it was
+  /// refused and nothing changed.
+  pub future_dated: bool,
 }
 
 /// One insert that changed the store, as delivered by [`EventStore::changes`].
@@ -199,8 +206,26 @@ impl EventStore {
   /// keeps the stored event and can only add a relay. A new event past the
   /// capacity evicts as described on [`EventStore`]. The revision advances
   /// once when anything changed, and watchers then see the change.
-  pub fn insert(&mut self, event: VerifiedEvent, relay: Option<RelayIdentity>) -> InsertOutcome {
-    let id = event.as_event().id.clone();
+  ///
+  /// `now` is the caller's current Unix time in seconds. A profile dated more
+  /// than 15 minutes after it is refused, sighting included, so a far-future
+  /// profile cannot stay current over later real updates (decision 29). A
+  /// profile already stored can still record a sighting.
+  pub fn insert(
+    &mut self,
+    event: VerifiedEvent,
+    relay: Option<RelayIdentity>,
+    now: u64,
+  ) -> InsertOutcome {
+    let raw = event.as_event();
+    let future = raw.kind == 0 && raw.created_at > now.saturating_add(FUTURE_SLACK);
+    if future && !self.events.contains_key(&raw.id) {
+      return InsertOutcome {
+        future_dated: true,
+        ..InsertOutcome::default()
+      };
+    }
+    let id = raw.id.clone();
     let revision = self.revision + 1;
     let mut outcome = InsertOutcome::default();
     let stored = match self.events.entry(id.clone()) {
@@ -436,7 +461,8 @@ mod tests {
   use super::{EventStore, InsertOutcome, ProfileView, StoreChange};
   use crate::event::{Event, VerifiedEvent};
   use crate::fixtures::{
-    ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOTE_60, OLD_41, STRAY_D_44, event, id, verified,
+    ALICE, BOB_50, BROKEN_43, CAROL_50, CAROL_2100, CAROL_NOTE_2100, HIGH_42, LOW_42, NOTE_60, NOW,
+    OLD_41, STRAY_D_44, event, id, verified,
   };
   use crate::relay::RelayIdentity;
   use crate::streams::{BoxStream, Capacity, StreamError};
@@ -454,6 +480,7 @@ mod tests {
       sighted,
       profile_changed,
       dropped: false,
+      future_dated: false,
     }
   }
 
@@ -483,7 +510,7 @@ mod tests {
     for line in file.lines() {
       match serde_json::from_str::<Event>(line).map(VerifiedEvent::try_from) {
         Ok(Ok(event)) => {
-          store.insert(event, None);
+          store.insert(event, None, NOW);
         }
         _ => rejected += 1,
       }
@@ -521,7 +548,7 @@ mod tests {
 
     assert!(VerifiedEvent::try_from(forged_high()).is_err());
     for (json, source, expected, current) in steps {
-      let actual = store.insert(verified(json), source.cloned());
+      let actual = store.insert(verified(json), source.cloned(), NOW);
       assert_eq!(actual, expected, "{json} from {source:?}");
       assert_eq!(current_profile(&store), current, "{json} from {source:?}");
       revision += u64::from(actual != InsertOutcome::default());
@@ -549,15 +576,15 @@ mod tests {
   #[test]
   fn relay_copy_of_a_local_import_adds_only_the_sighting() {
     let mut store = EventStore::new();
-    store.insert(verified(OLD_41), None);
+    store.insert(verified(OLD_41), None, NOW);
     let r1 = relay("r1");
 
     assert_eq!(
-      store.insert(verified(OLD_41), Some(r1.clone())),
+      store.insert(verified(OLD_41), Some(r1.clone()), NOW),
       outcome(false, true, false)
     );
     assert_eq!(
-      store.insert(verified(OLD_41), None),
+      store.insert(verified(OLD_41), None, NOW),
       InsertOutcome::default()
     );
     assert_eq!((store.len(), store.revision()), (1, 2));
@@ -587,26 +614,26 @@ mod tests {
     let mut early = store.watch_profile(ALICE).unwrap();
     assert_eq!(view_id(&ready(&mut early).unwrap()), (0, None));
 
-    store.insert(verified(OLD_41), None);
+    store.insert(verified(OLD_41), None, NOW);
     let mut late = store.watch_profile(ALICE).unwrap();
     for view in [&mut early, &mut late] {
       assert_eq!(view_id(&ready(view).unwrap()), (1, Some(id(OLD_41))));
     }
 
-    store.insert(verified(OLD_41), Some(relay("r1")));
-    store.insert(verified(NOTE_60), None);
-    store.insert(verified(BOB_50), None);
+    store.insert(verified(OLD_41), Some(relay("r1")), NOW);
+    store.insert(verified(NOTE_60), None, NOW);
+    store.insert(verified(BOB_50), None, NOW);
     assert!(ready(&mut early).is_none());
     assert!(ready(&mut late).is_none());
 
     drop(early);
-    store.insert(verified(HIGH_42), None);
-    store.insert(verified(LOW_42), Some(relay("r2")));
+    store.insert(verified(HIGH_42), None, NOW);
+    store.insert(verified(LOW_42), Some(relay("r2")), NOW);
     assert_eq!(view_id(&ready(&mut late).unwrap()), (6, Some(id(LOW_42))));
     assert!(ready(&mut late).is_none());
 
     drop(late);
-    store.insert(verified(BROKEN_43), None);
+    store.insert(verified(BROKEN_43), None, NOW);
     assert!(store.profile_watches.is_empty());
   }
 
@@ -616,7 +643,7 @@ mod tests {
     let (start, mut changes) = store.changes();
     assert_eq!(start, 0);
     for json in [OLD_41, HIGH_42, LOW_42] {
-      store.insert(verified(json), None);
+      store.insert(verified(json), None, NOW);
     }
     assert_eq!(
       ready(&mut changes).unwrap(),
@@ -625,7 +652,7 @@ mod tests {
 
     let (start, mut changes) = store.changes();
     assert_eq!(start, 3);
-    store.insert(verified(LOW_42), Some(relay("r1")));
+    store.insert(verified(LOW_42), Some(relay("r1")), NOW);
     let expected = StoreChange {
       revision: 4,
       id: id(LOW_42),
@@ -646,7 +673,10 @@ mod tests {
         scope.spawn(|| {
           for (index, event) in profiles.iter().cycle().take(30).enumerate() {
             let relay = relay(&format!("r{index}"));
-            store.lock().unwrap().insert(event.clone(), Some(relay));
+            store
+              .lock()
+              .unwrap()
+              .insert(event.clone(), Some(relay), NOW);
           }
         });
         loop {
@@ -695,7 +725,7 @@ mod tests {
     let bob_view = store.watch_profile(&bob).unwrap();
     let (start, mut changes) = store.changes();
     for json in [OLD_41, NOTE_60, BOB_50] {
-      store.insert(verified(json), None);
+      store.insert(verified(json), None, NOW);
     }
     // Each insert displaces Alice's profile, so the oldest unwatched event
     // goes: OLD_41, then NOTE_60, then HIGH_42. Bob's watched profile stays.
@@ -706,7 +736,7 @@ mod tests {
     ];
     for (json, source, gone) in steps {
       assert_eq!(
-        store.insert(verified(json), Some(relay(source))),
+        store.insert(verified(json), Some(relay(source)), NOW),
         outcome(true, true, true)
       );
       assert!(store.get(&id(gone)).is_none(), "{gone}");
@@ -724,7 +754,7 @@ mod tests {
     // Unwatched, Bob's profile is the oldest event and goes with his slot.
     drop(bob_view);
     assert_eq!(
-      store.insert(verified(BROKEN_43), None),
+      store.insert(verified(BROKEN_43), None, NOW),
       outcome(true, false, false)
     );
     assert_eq!(evicted(&mut changes), [id(BOB_50)]);
@@ -740,7 +770,7 @@ mod tests {
     let _alice_view = store.watch_profile(ALICE).unwrap();
     let (_, mut changes) = store.changes();
     for json in [OLD_41, NOTE_60, BOB_50, HIGH_42] {
-      store.insert(verified(json), None);
+      store.insert(verified(json), None, NOW);
     }
 
     // OLD_41 outlived NOTE_60 while watched, then went first once displaced.
@@ -752,10 +782,10 @@ mod tests {
   fn store_full_of_watched_profiles_drops_new_events_but_takes_updates() {
     let mut store = bounded(1);
     let _alice_view = store.watch_profile(ALICE).unwrap();
-    store.insert(verified(OLD_41), None);
+    store.insert(verified(OLD_41), None, NOW);
 
     for json in [BOB_50, NOTE_60] {
-      let dropped = store.insert(verified(json), Some(relay("r1")));
+      let dropped = store.insert(verified(json), Some(relay("r1")), NOW);
       assert!(dropped.dropped && !dropped.stored && !dropped.sighted);
       assert!(store.get(&id(json)).is_none());
     }
@@ -763,7 +793,7 @@ mod tests {
     assert_eq!((store.len(), store.revision()), (1, 1));
 
     assert_eq!(
-      store.insert(verified(HIGH_42), None),
+      store.insert(verified(HIGH_42), None, NOW),
       outcome(true, false, true)
     );
     assert_eq!(current_profile(&store), id(HIGH_42));
@@ -777,19 +807,19 @@ mod tests {
     let bob = event(BOB_50).pubkey;
     let _views = [ALICE, &bob].map(|key| store.watch_profile(key).unwrap());
     for json in [OLD_41, BOB_50, NOTE_60, LOW_42] {
-      store.insert(verified(json), None);
+      store.insert(verified(json), None, NOW);
     }
     let mut store = store.with_event_capacity(Capacity::new(1).unwrap());
     let (_, mut changes) = store.changes();
 
     // Each insert evicts everything unwatched but itself.
     assert_eq!(
-      store.insert(verified(HIGH_42), None),
+      store.insert(verified(HIGH_42), None, NOW),
       outcome(true, false, false)
     );
     assert_eq!(evicted(&mut changes), [id(OLD_41), id(NOTE_60)]);
     assert_eq!(
-      store.insert(verified(STRAY_D_44), None),
+      store.insert(verified(STRAY_D_44), None, NOW),
       outcome(true, false, true)
     );
     assert_eq!(evicted(&mut changes), [id(LOW_42), id(HIGH_42)]);
@@ -798,7 +828,7 @@ mod tests {
 
     // Only watched profiles remain: a new event changes nothing.
     let revision = store.revision();
-    assert!(store.insert(verified(BROKEN_43), None).dropped);
+    assert!(store.insert(verified(BROKEN_43), None, NOW).dropped);
     assert!(ready(&mut changes).is_none());
     assert_eq!((store.len(), store.revision()), (2, revision));
     assert_eq!(current_profile(&store), id(STRAY_D_44));
@@ -807,18 +837,18 @@ mod tests {
   #[test]
   fn evicted_profile_cannot_come_back_as_an_older_one() {
     let mut store = bounded(1);
-    store.insert(verified(HIGH_42), None);
-    store.insert(verified(NOTE_60), None);
+    store.insert(verified(HIGH_42), None, NOW);
+    store.insert(verified(NOTE_60), None, NOW);
     assert!(store.profile(ALICE).is_none());
 
     // OLD_41 is stored but loses to the evicted HIGH_42, which can return.
     assert_eq!(
-      store.insert(verified(OLD_41), None),
+      store.insert(verified(OLD_41), None, NOW),
       outcome(true, false, false)
     );
     assert!(store.profile(ALICE).is_none());
     assert_eq!(
-      store.insert(verified(HIGH_42), None),
+      store.insert(verified(HIGH_42), None, NOW),
       outcome(true, false, true)
     );
     assert_eq!(current_profile(&store), id(HIGH_42));
@@ -829,12 +859,12 @@ mod tests {
     let mut store = bounded(1);
     let bob = event(BOB_50).pubkey;
     let bob_view = store.watch_profile(&bob).unwrap();
-    store.insert(verified(BOB_50), None);
-    assert!(store.insert(verified(HIGH_42), None).dropped);
+    store.insert(verified(BOB_50), None, NOW);
+    assert!(store.insert(verified(HIGH_42), None, NOW).dropped);
 
     drop(bob_view);
     assert_eq!(
-      store.insert(verified(OLD_41), None),
+      store.insert(verified(OLD_41), None, NOW),
       outcome(true, false, false)
     );
     assert!(store.profile(ALICE).is_none());
@@ -844,12 +874,12 @@ mod tests {
   fn evicted_profile_ranks_are_bounded_by_capacity() {
     let mut store = bounded(1);
     for json in [HIGH_42, BOB_50, NOTE_60] {
-      store.insert(verified(json), None);
+      store.insert(verified(json), None, NOW);
     }
 
     // Bob's eviction pushed out Alice's rank, so her older profile returns.
     assert_eq!(
-      store.insert(verified(OLD_41), None),
+      store.insert(verified(OLD_41), None, NOW),
       outcome(true, false, true)
     );
     assert_eq!(current_profile(&store), id(OLD_41));
@@ -865,5 +895,53 @@ mod tests {
 
     assert_eq!(store.evicted_profiles.by_author.len(), 1);
     assert!(store.evicted_profiles.admit(&event(OLD_41)));
+  }
+
+  #[test]
+  fn far_future_profile_cannot_block_a_later_real_update() {
+    let mut store = EventStore::new();
+    let (_, mut changes) = store.changes();
+
+    let refused = store.insert(verified(CAROL_2100), Some(relay("r1")), NOW);
+    assert!(refused.future_dated && !refused.stored && !refused.sighted);
+    assert!(store.get(&id(CAROL_2100)).is_none());
+    assert_eq!(store.revision(), 0);
+    assert!(ready(&mut changes).is_none());
+
+    assert_eq!(
+      store.insert(verified(CAROL_50), None, NOW),
+      outcome(true, false, true)
+    );
+    assert_eq!(current_of(&store, CAROL_50), Some(id(CAROL_50)));
+  }
+
+  #[test]
+  fn profiles_may_be_dated_up_to_fifteen_minutes_ahead() {
+    let limit = event(CAROL_2100).created_at - 15 * 60;
+    let mut store = EventStore::new();
+
+    assert!(
+      store
+        .insert(verified(CAROL_2100), None, limit - 1)
+        .future_dated
+    );
+    assert_eq!(
+      store.insert(verified(CAROL_2100), None, limit),
+      outcome(true, false, true)
+    );
+    // Once stored, a copy from a relay still counts even if `now` went back.
+    assert_eq!(
+      store.insert(verified(CAROL_2100), Some(relay("r1")), limit - 1),
+      outcome(false, true, false)
+    );
+  }
+
+  #[test]
+  fn far_future_notes_are_not_refused() {
+    let mut store = EventStore::new();
+    assert_eq!(
+      store.insert(verified(CAROL_NOTE_2100), None, NOW),
+      outcome(true, false, false)
+    );
   }
 }

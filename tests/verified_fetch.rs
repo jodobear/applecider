@@ -23,7 +23,7 @@ mod fixtures;
 mod event {
   pub use rustic_applesauce::event::{Event, VerifiedEvent};
 }
-use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified};
+use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, event, id, verified};
 
 #[derive(Clone, Debug)]
 struct Parent;
@@ -197,7 +197,7 @@ async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_part
     .map(|url| pool.relay(url).unwrap())
     .collect();
   let mut store = EventStore::new();
-  store.insert(verified(OLD_41), None);
+  store.insert(verified(OLD_41), None, NOW);
   let filter: Filter = serde_json::from_value(serde_json::json!({
     "authors": [ALICE],
     "kinds": [0],
@@ -206,7 +206,7 @@ async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_part
 
   let timeout = Duration::from_secs(5);
   let started = tokio::time::Instant::now();
-  let reports = fetch_into(&mut store, &relays, &[filter], timeout).await;
+  let reports = fetch_into(&mut store, &relays, &[filter], timeout, NOW).await;
   assert_eq!(started.elapsed(), timeout);
 
   let counts: Vec<_> = reports

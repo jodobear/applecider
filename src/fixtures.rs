@@ -14,6 +14,17 @@ pub(crate) const NOTE_60: &str = r#"{"id":"e70d4db4b3711c26dbed7b7c10dd2710c490b
 /// Signed with a second fixed test key.
 pub(crate) const BOB_50: &str = r#"{"id":"ff336987f2aa5ebe231ca27552fe8eacc17d0f5fac7968601694a77ebf061095","pubkey":"17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917","created_at":50,"kind":0,"tags":[],"content":"{\"name\":\"bob\"}","sig":"1676ddf33b27fba6caaf37f1c9d5d1227800dcc191fef0898a224dd26dfff24eec8ef8803c9a5262958452e00f2ef8f0015d4c28b68f2974bedd126d3854b3dd"}"#;
 
+// Carol's events are signed with secret key 3, a published test key.
+pub(crate) const CAROL_50: &str = r#"{"id":"c06a8879f875193b9e6d6dba7714161db58b6004e10af868eca63aca59957cc9","pubkey":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","created_at":50,"kind":0,"tags":[],"content":"{\"name\":\"carol\"}","sig":"d3f50671d2fceeb9664ee7d67fc31b3420641133ee97174a7e0e190b44fbb4219be5ed2f9274d2c1f6300582f8bdbdddaaec42cd34b0081b0837505a08b7f7ba"}"#;
+/// Dated 2100-01-01.
+pub(crate) const CAROL_2100: &str = r#"{"id":"d228547acbca74b2d41201385cab26d59d005757cac63e260e076064a198a7de","pubkey":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","created_at":4102444800,"kind":0,"tags":[],"content":"{\"name\":\"carol-2100\"}","sig":"8d8f5cefb55e30ee8b70e23fb468aad25e5a754ae9900b385cbfc3b6cb783f5d572fd7d7f9760d3b5910f6435c33ba062a794678607df982bf5422185e25b924"}"#;
+
+/// A note dated 2100-01-01.
+pub(crate) const CAROL_NOTE_2100: &str = r#"{"id":"aa220ffe8d1f42c5e6ad010d297d4edea8a25e42d4679a91e06696eadc49604d","pubkey":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","created_at":4102444800,"kind":1,"tags":[],"content":"dated 2100","sig":"d3ea1f784920b17431aa74047cf4063e16a16dab66ee62857a36a97f2569e312218e52dce61ac71a9860cd5f8822508c73514416ae4589a1b5c2976ea13274aa"}"#;
+
+/// A Unix time after every fixture except the ones dated 2100.
+pub(crate) const NOW: u64 = 1_000;
+
 pub(crate) fn event(json: &str) -> Event {
   serde_json::from_str(json).unwrap()
 }
