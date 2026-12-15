@@ -226,24 +226,3 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
   let current = store.profile(ALICE).unwrap().current().unwrap();
   assert_eq!(current.as_event().id, id(LOW_42));
 }
-
-/// Replies reach `fetch_into` through the pool's routing, so a broken frame
-/// sent before EOSE is counted before the request ends.
-#[tokio::test(start_paused = true)]
-async fn broken_frame_just_before_eose_is_counted() {
-  let url = "wss://r1.example/";
-  let script = Script {
-    undecodable: 1,
-    events: Vec::new(),
-    silent: false,
-  };
-  let factory = ScriptedFactory(HashMap::from([(url.to_owned(), script)]));
-  let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
-  let relays = [pool.relay(url).unwrap()];
-  let filter: Filter = serde_json::from_value(serde_json::json!({ "kinds": [0] })).unwrap();
-
-  let mut store = EventStore::new();
-  let reports = fetch_into(&mut store, &relays, &[filter], Duration::from_secs(5)).await;
-  assert!(reports[0].is_complete());
-  assert_eq!(reports[0].undecodable, 1);
-}

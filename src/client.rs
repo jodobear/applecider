@@ -8,12 +8,10 @@
 
 use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
-  PooledRelay, PooledRelayError, RelayDiagnostic, RelayIdentity, RelayOperationError, RequestEvent,
-  TypedRelaySocket,
+  PooledRelay, PooledRelayError, RelayIdentity, RelayOperationError, RequestEvent, TypedRelaySocket,
 };
 use crate::store::EventStore;
-use crate::streams::Source;
-use futures_util::{StreamExt, future, stream};
+use futures_util::{StreamExt, stream};
 use std::time::Duration;
 
 /// The error a pooled finite request ends with.
@@ -45,9 +43,10 @@ pub struct RelayFetch<E> {
   /// differently, so such an event may have been signed correctly (field
   /// guide lesson 47).
   pub id_mismatch_control: usize,
-  /// Frames from this relay that failed to decode while the fetch ran, such as
+  /// Frames from this relay that failed to decode during the request, such as
   /// an event with a lone surrogate escape. Such a frame names no
-  /// subscription, so this also counts frames for the relay's other requests.
+  /// subscription, so this also counts frames meant for the relay's other
+  /// requests.
   pub undecodable: usize,
 }
 
@@ -106,13 +105,6 @@ fn has_unlisted_control(event: &Event) -> bool {
   texts.any(|text| text.chars().any(unlisted))
 }
 
-/// One item from the merged relay feeds of a fetch.
-enum Feed<T> {
-  Reply(usize, T),
-  Ended,
-  Undecodable(usize),
-}
-
 /// Requests `filters` from each relay in `relays` and inserts what they return
 /// into `store`.
 ///
@@ -150,38 +142,20 @@ pub async fn fetch_into<S: TypedRelaySocket>(
       undecodable: 0,
     })
     .collect();
-  // Diagnostics subscribe before any request activates, so none is missed.
-  let faults = relays.iter().enumerate().map(|(index, relay)| {
-    let decode = move |diagnostic| {
-      let undecodable = matches!(diagnostic, RelayDiagnostic::Decode(_));
-      future::ready(undecodable.then_some(Feed::Undecodable(index)))
-    };
-    relay.diagnostics().events().filter_map(decode).boxed()
-  });
   let requests = relays.iter().enumerate().map(|(index, relay)| {
     let relay = relay.clone().with_retry_attempts(0);
     let request = relay.request_with_timeout(filters.to_vec(), timeout);
-    let replies = request.activate().map(move |item| Feed::Reply(index, item));
-    replies
-      .chain(stream::once(future::ready(Feed::Ended)))
-      .boxed()
+    Box::pin(request.activate().map(move |item| (index, item)))
   });
-  let mut feed = stream::select_all(faults.chain(requests));
-  let mut open = relays.len();
-  while open > 0 {
-    match feed.next().await {
-      Some(Feed::Reply(index, item)) => {
-        let report = &mut reports[index];
-        match item {
-          Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
-          Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
-          Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
-          Err(error) => report.end = Some(FetchEnd::Failed(error)),
-        }
-      }
-      Some(Feed::Ended) => open -= 1,
-      Some(Feed::Undecodable(index)) => reports[index].undecodable += 1,
-      None => break,
+  let mut replies = stream::select_all(requests);
+  while let Some((index, item)) = replies.next().await {
+    let report = &mut reports[index];
+    match item {
+      Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
+      Ok(RequestEvent::Undecodable(_)) => report.undecodable += 1,
+      Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
+      Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
+      Err(error) => report.end = Some(FetchEnd::Failed(error)),
     }
   }
   reports

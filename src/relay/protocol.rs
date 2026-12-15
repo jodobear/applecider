@@ -488,6 +488,9 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
+  /// A frame on this request's connection failed to decode. It names no
+  /// subscription, so it may belong to another request on the same relay.
+  Undecodable(Nip01DecodeError),
 }
 
 /// The relay's acknowledgement for one immutable event identifier.
@@ -1181,7 +1184,8 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Closed { message });
               return;
             }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
+            RelayEvent::DecodeError(error) => yield Ok(RequestEvent::Undecodable(error)),
+            RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
         attempt_close(&operation_socket, &operation_id, &cleanup);
