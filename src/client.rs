@@ -26,8 +26,8 @@ pub struct RelayFetch<E> {
   pub relay: RelayIdentity,
   /// How the request ended, or `None` if its view ended without a terminal.
   pub end: Option<FetchEnd<E>>,
-  /// Verified events matching the filters that the store kept, including
-  /// ones already stored.
+  /// Verified events matching the filters that the store took, including ones
+  /// already stored. Later inserts may evict them.
   pub accepted: usize,
   /// Verified events matching the filters that the full store dropped.
   pub dropped: usize,
@@ -48,7 +48,7 @@ pub enum FetchEnd<E> {
     message: String,
   },
   /// The request failed, for example by timeout. The relay may hold events
-  /// it did not send; events accepted before the failure stay in the store.
+  /// it did not send; events accepted before the failure are not taken back.
   Failed(E),
 }
 

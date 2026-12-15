@@ -12,10 +12,11 @@
 //! taken under the same borrow, so no change falls between snapshot and view.
 //! Inserts publish without blocking or calling back into caller code.
 
-use crate::event::VerifiedEvent;
+use crate::event::{Event, VerifiedEvent, replacement_rank};
 use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
 use crate::streams::{BoxStream, Capacity, Latest, Multicast, StreamError};
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -33,14 +34,18 @@ const EVENT_CAPACITY: usize = 65_536;
 /// the oldest stored events, with their sightings, until it fits. The current
 /// profile of an author with an open [`watch_profile`](Self::watch_profile)
 /// view is never evicted. Evicting any other current profile clears that
-/// author's slot. When every stored event is a watched current profile, the new
-/// event is dropped and the store is unchanged.
+/// author's slot but remembers its place in replacement order, so an older
+/// profile cannot become current again. The store remembers as many such
+/// authors as its event capacity, forgetting the oldest first. When every
+/// stored event is a watched current profile, the new event is dropped and the
+/// store is unchanged.
 pub struct EventStore {
   events: HashMap<String, Stored>,
   /// Stored IDs by the revision that stored them, oldest first, for eviction.
   order: BTreeMap<u64, String>,
   capacity: usize,
   profiles: HashMap<String, ProfileSlot>,
+  evicted_profiles: EvictedProfiles,
   revision: u64,
   changes: Multicast<StoreChange>,
   profile_watches: HashMap<String, Latest<ProfileView>>,
@@ -54,9 +59,53 @@ struct Stored {
   revision: u64,
 }
 
+/// Replacement ranks of profiles that left the store as current, for authors
+/// with no slot.
+#[derive(Debug, Default)]
+struct EvictedProfiles {
+  /// When each profile was recorded, its created_at and its ID.
+  by_author: HashMap<String, (u64, Reverse<u64>, String)>,
+  /// Authors by when their profile was recorded, oldest first.
+  order: BTreeMap<u64, String>,
+  recorded: u64,
+}
+
+impl EvictedProfiles {
+  /// Remembers `event`, the current profile that just left its author's slot,
+  /// forgetting the oldest authors past `capacity`.
+  fn record(&mut self, event: &Event, capacity: usize) {
+    self.recorded += 1;
+    let (created_at, id) = replacement_rank(event);
+    let rank = (self.recorded, created_at, id.to_owned());
+    self.by_author.insert(event.pubkey.clone(), rank);
+    self.order.insert(self.recorded, event.pubkey.clone());
+    while self.order.len() > capacity {
+      let Some((_, pubkey)) = self.order.pop_first() else {
+        break;
+      };
+      self.by_author.remove(&pubkey);
+    }
+  }
+
+  /// Returns whether profile `event` is the one its author last lost or
+  /// outranks it, forgetting that one when it is.
+  fn admit(&mut self, event: &Event) -> bool {
+    let Some((recorded, created_at, id)) = self.by_author.get(&event.pubkey) else {
+      return true;
+    };
+    if replacement_rank(event) > (*created_at, id.as_str()) {
+      return false;
+    }
+    self.order.remove(recorded);
+    self.by_author.remove(&event.pubkey);
+    true
+  }
+}
+
 /// What one [`EventStore::insert`] changed.
 ///
-/// All fields `false` means nothing changed and the revision stayed.
+/// Nothing changed and the revision stayed when `stored`, `sighted` and
+/// `profile_changed` are all `false`, including when `dropped` is `true`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InsertOutcome {
@@ -109,6 +158,7 @@ impl EventStore {
       order: BTreeMap::new(),
       capacity: EVENT_CAPACITY,
       profiles: HashMap::new(),
+      evicted_profiles: EvictedProfiles::default(),
       revision: 0,
       changes: Multicast::new(CHANGE_CAPACITY),
       profile_watches: HashMap::new(),
@@ -151,7 +201,8 @@ impl EventStore {
       Entry::Occupied(entry) => entry.into_mut(),
       Entry::Vacant(entry) => {
         outcome.stored = true;
-        outcome.profile_changed = offer_profile(&mut self.profiles, &event);
+        outcome.profile_changed =
+          offer_profile(&mut self.profiles, &mut self.evicted_profiles, &event);
         self.order.insert(revision, id.clone());
         entry.insert(Stored {
           event,
@@ -224,6 +275,9 @@ impl EventStore {
         // Unprotected, so no view is open on this author's watch.
         self.profiles.remove(pubkey);
         self.profile_watches.remove(pubkey);
+        self
+          .evicted_profiles
+          .record(stored.event.as_event(), self.capacity);
       }
     }
     Some(evicted)
@@ -237,6 +291,9 @@ impl EventStore {
       // It became current in a new slot: a profile it displaced would have
       // been evictable, so the insert would not drop.
       self.profiles.remove(&stored.event.as_event().pubkey);
+      self
+        .evicted_profiles
+        .record(stored.event.as_event(), self.capacity);
     }
   }
 
@@ -296,6 +353,9 @@ impl EventStore {
 
   /// Returns the profile slot for lowercase hex `pubkey` while that author's
   /// current profile is stored.
+  ///
+  /// After that profile is evicted this returns `None` until a newer one
+  /// arrives, even while older profiles from the author remain stored.
   pub fn profile(&self, pubkey: &str) -> Option<&ProfileSlot> {
     self.profiles.get(pubkey)
   }
@@ -345,15 +405,23 @@ fn profile_view(
 }
 
 /// Offers a newly stored kind-0 event to its author's slot and reports whether
-/// it became current.
-fn offer_profile(profiles: &mut HashMap<String, ProfileSlot>, event: &VerifiedEvent) -> bool {
+/// it became current. A new slot opens only for a profile that outranks the
+/// author's evicted one.
+fn offer_profile(
+  profiles: &mut HashMap<String, ProfileSlot>,
+  evicted: &mut EvictedProfiles,
+  event: &VerifiedEvent,
+) -> bool {
   let raw = event.as_event();
   if raw.kind != 0 {
     return false;
   }
-  let slot = profiles.entry(raw.pubkey.clone()).or_insert_with(|| {
-    ProfileSlot::new(raw.pubkey.clone()).expect("verified pubkeys are lowercase hex")
-  });
+  let slot = match profiles.entry(raw.pubkey.clone()) {
+    Entry::Occupied(entry) => entry.into_mut(),
+    Entry::Vacant(entry) if evicted.admit(raw) => entry
+      .insert(ProfileSlot::new(raw.pubkey.clone()).expect("verified pubkeys are lowercase hex")),
+    Entry::Vacant(_) => return false,
+  };
   matches!(slot.offer(event.clone()), ProfileUpdate::Replaced { .. })
 }
 
@@ -728,5 +796,56 @@ mod tests {
     assert!(ready(&mut changes).is_none());
     assert_eq!((store.len(), store.revision()), (2, revision));
     assert_eq!(current_profile(&store), id(STRAY_D_44));
+  }
+
+  #[test]
+  fn evicted_profile_cannot_come_back_as_an_older_one() {
+    let mut store = bounded(1);
+    store.insert(verified(HIGH_42), None);
+    store.insert(verified(NOTE_60), None);
+    assert!(store.profile(ALICE).is_none());
+
+    // OLD_41 is stored but loses to the evicted HIGH_42, which can return.
+    assert_eq!(
+      store.insert(verified(OLD_41), None),
+      outcome(true, false, false)
+    );
+    assert!(store.profile(ALICE).is_none());
+    assert_eq!(
+      store.insert(verified(HIGH_42), None),
+      outcome(true, false, true)
+    );
+    assert_eq!(current_profile(&store), id(HIGH_42));
+  }
+
+  #[test]
+  fn dropped_profile_still_sets_the_cutoff() {
+    let mut store = bounded(1);
+    let bob = event(BOB_50).pubkey;
+    let bob_view = store.watch_profile(&bob).unwrap();
+    store.insert(verified(BOB_50), None);
+    assert!(store.insert(verified(HIGH_42), None).dropped);
+
+    drop(bob_view);
+    assert_eq!(
+      store.insert(verified(OLD_41), None),
+      outcome(true, false, false)
+    );
+    assert!(store.profile(ALICE).is_none());
+  }
+
+  #[test]
+  fn evicted_profile_ranks_are_bounded_by_capacity() {
+    let mut store = bounded(1);
+    for json in [HIGH_42, BOB_50, NOTE_60] {
+      store.insert(verified(json), None);
+    }
+
+    // Bob's eviction pushed out Alice's rank, so her older profile returns.
+    assert_eq!(
+      store.insert(verified(OLD_41), None),
+      outcome(true, false, true)
+    );
+    assert_eq!(current_profile(&store), id(OLD_41));
   }
 }

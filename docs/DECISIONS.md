@@ -50,7 +50,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | ID | Agreement | Reason |
 |---|---|---|
 | 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
-| 28 | The store holds a bounded number of events (65,536 by default). Past it, the oldest events are evicted with their sightings. A current profile someone is watching is never evicted; evicting an unwatched one clears its author's slot. When only watched profiles remain, the new event is dropped and reported. | Relay input cannot exhaust memory or fill the store with profiles that never leave, and watched profiles stay put. |
+| 28 | The store holds a bounded number of events (65,536 by default). Past it, the oldest events are evicted with their sightings. A current profile someone is watching is never evicted; evicting an unwatched one clears its author's slot but keeps its rank, so an older profile cannot become current again (ranks are kept for as many authors as the capacity). When only watched profiles remain, the new event is dropped and reported. | Relay input cannot exhaust memory or fill the store with profiles that never leave, watched profiles stay put, and eviction cannot roll a profile back while its rank is kept. |
 
 ## Clarifications and open choices
 
