@@ -159,7 +159,7 @@ fn seen_on(store: &EventStore, json: &str) -> Vec<String> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results() {
+async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_partial_results() {
   let (r1, r2, r3) = (
     "wss://r1.example/",
     "wss://r2.example/",

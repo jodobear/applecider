@@ -490,10 +490,9 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
-  /// An `EVENT` frame failed to decode while this request was active, such as
-  /// an event with a lone surrogate escape. A frame counts only for the
-  /// subscription it names; one with no readable string subscription id
-  /// reaches every request on the connection.
+  /// An `EVENT` frame naming this request's subscription failed to decode, such
+  /// as an event with a lone surrogate escape. A broken frame with no readable
+  /// string subscription id names no request and is not reported.
   UndecodableEvent(Nip01DecodeError),
 }
 
@@ -576,11 +575,11 @@ pub enum RelayOperationError<P> {
   ReplyViewExhausted,
 }
 
-/// Returns whether a frame that failed to decode is an `EVENT` frame that
-/// names subscription `id` or names none.
+/// Returns whether a frame that failed to decode is an `EVENT` frame naming
+/// subscription `id`.
 fn undecodable_event_for(raw: &str, id: &str) -> bool {
   let (label, target) = frame_head(raw);
-  label.as_deref() == Some("EVENT") && target.is_none_or(|target| target == id)
+  label.as_deref() == Some("EVENT") && target.as_deref() == Some(id)
 }
 
 /// Reads a frame's label and string subscription id. Parsing stops after
@@ -598,8 +597,7 @@ fn frame_head(raw: &str) -> (Option<String>, Option<String>) {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
       self.0.0 = seq.next_element()?;
-      let target: Option<Value> = seq.next_element()?;
-      self.0.1 = target.and_then(|target| target.as_str().map(str::to_owned));
+      self.0.1 = seq.next_element()?;
       Ok(())
     }
   }
@@ -1531,20 +1529,20 @@ mod tests {
   use tokio::sync::mpsc;
 
   #[test]
-  fn undecodable_event_frames_count_for_the_subscription_they_name() {
+  fn only_broken_event_frames_naming_the_subscription_count() {
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
-      " [ \"EVENT\" ,",
-      "[\n\"EVENT\"",
+      " [ \"EVENT\" , \"s\" ,",
       r#"["EVENT","s",{"kind":"1"}]"#,
       r#"["\u0045VENT","s",{"content":"\ud800"}]"#,
-      r#"["EVENT"]"#,
-      r#"["EVENT",5,{}]"#,
-      r#"["EVENT","\ud800",{}]"#,
     ] {
       assert!(undecodable_event_for(raw, "s"), "{raw}");
     }
     for raw in [
+      r#"["EVENT"]"#,
+      r#"["EVENT",5,{}]"#,
+      r#"["EVENT","\ud800",{}]"#,
+      "[\"EVENT\",",
       r#"["EVENT","other",{"content":"\ud800"}]"#,
       r#"["EVENT","other",{"kind":"1"}]"#,
       r#"["AUTH","c"]"#,
