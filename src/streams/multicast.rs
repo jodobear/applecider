@@ -132,6 +132,11 @@ impl<T: Clone + Send + Sync + 'static> Latest<T> {
     Box::pin(WatchStream::new(self.sender.subscribe()))
   }
 
+  /// Returns how many views are currently open.
+  pub fn subscriber_count(&self) -> usize {
+    self.sender.receiver_count()
+  }
+
   /// Resolves with the first observed value satisfying `predicate`.
   ///
   /// The current value is checked first. Rapid replacements can cause the
