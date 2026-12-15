@@ -31,7 +31,6 @@ Goal: answer question from file of events, keep same answer current over live re
 | 16 | Planning separate from execution. Optional routing strategies over time. | Explicit relays, NIP-65, later strategies share transport. |
 | 17 | Draft, sign, store, publish independently; helpers compose them. | External signer and delayed publication fit. |
 | 18 | Publishing bounded attempt. Durable retries require explicit optional outbox. | Offline attempt authorizes no post-restart send. |
-| 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
 
 ## Scope, ownership, porting
 
@@ -45,6 +44,12 @@ Goal: answer question from file of events, keep same answer current over live re
 | 24 | Custom reactive models use same public tools as built-ins. | One projection serves snapshot and watch. |
 | 25 | Preserve relevant TypeScript behavior with fixtures; document intentional deviations. | Protocol knowledge survives Rust API changes. |
 | 26 | Core-first end-to-end slices. First proposed slice fetches/watches one profile in minimal CLI. | Exercise whole path before expanding layers. |
+
+## Profiles
+
+| ID | Agreement | Reason |
+|---|---|---|
+| 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
 
 ## Clarifications and open choices
 

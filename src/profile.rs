@@ -13,8 +13,10 @@ use std::fmt;
 /// Metadata fields parsed from a kind-0 event's content.
 ///
 /// Every field is kept, including unknown ones. Accessors return `None` for a
-/// field that is absent or not a string. Names are the author's own claims: a
-/// display name grants no authority.
+/// field that is absent or not a string. They read one field and its
+/// deprecated alias only; falling back from `display_name` to `name` is the
+/// caller's presentation choice. Names are the author's own claims: a display
+/// name grants no authority.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileContent {
   fields: Map<String, Value>,
@@ -39,9 +41,12 @@ impl ProfileContent {
     self.string("name")
   }
 
-  /// Returns the NIP-24 `display_name` field.
+  /// Returns the NIP-24 `display_name` field, or its deprecated `displayName`
+  /// alias.
   pub fn display_name(&self) -> Option<&str> {
-    self.string("display_name")
+    self
+      .string("display_name")
+      .or_else(|| self.string("displayName"))
   }
 
   /// Returns the NIP-01 `about` field.
@@ -49,12 +54,16 @@ impl ProfileContent {
     self.string("about")
   }
 
-  /// Returns the NIP-01 `picture` field.
+  /// Returns the NIP-01 `picture` field, or the `image` field that
+  /// Applesauce also reads.
   pub fn picture(&self) -> Option<&str> {
-    self.string("picture")
+    self.string("picture").or_else(|| self.string("image"))
   }
 
   /// Returns every parsed field, including unknown ones.
+  ///
+  /// The map is `serde_json`'s type, so `serde_json` features enabled anywhere
+  /// in the build, such as `preserve_order`, change its iteration order.
   pub fn fields(&self) -> &Map<String, Value> {
     &self.fields
   }
@@ -64,7 +73,7 @@ impl ProfileContent {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProfileError {
-  /// The content is not valid JSON.
+  /// The content is not valid JSON. The source is `serde_json`'s error type.
   InvalidJson(serde_json::Error),
   /// The content is valid JSON but not an object.
   NotObject,
@@ -96,8 +105,8 @@ impl std::error::Error for ProfileError {
 ///
 /// An event stays current even when its content is unreadable;
 /// [`ProfileSlot::content`] then returns the error. A caller that wants to
-/// keep showing an older readable profile can retain the event returned in
-/// [`ProfileUpdate::Replaced`] and mark it stale.
+/// keep showing an older readable profile can retain the losing event that
+/// every [`ProfileUpdate`] except a first fill returns, and mark it stale.
 #[derive(Debug, Clone)]
 pub struct ProfileSlot {
   key: ReplaceKey,
@@ -131,6 +140,9 @@ impl ProfileSlot {
   }
 
   /// Parses the current event's content, or returns `None` for an empty slot.
+  ///
+  /// Each call parses the JSON again; keep the result rather than calling this
+  /// per render.
   pub fn content(&self) -> Option<Result<ProfileContent, ProfileError>> {
     self
       .current
@@ -139,14 +151,14 @@ impl ProfileSlot {
   }
 
   /// Offers `event` as this author's profile.
-  #[must_use = "a NotThisSlot outcome returns the event"]
+  #[must_use = "Unchanged and NotThisSlot return the offered event"]
   pub fn offer(&mut self, event: VerifiedEvent) -> ProfileUpdate {
     if event.as_event().replace_key().as_ref() != Some(&self.key) {
       return ProfileUpdate::NotThisSlot(event);
     }
     match &self.current {
       Some(current) if !candidate_wins(event.as_event(), current.as_event()) => {
-        ProfileUpdate::Unchanged
+        ProfileUpdate::Unchanged(event)
       }
       _ => ProfileUpdate::Replaced {
         previous: self.current.replace(event),
@@ -163,8 +175,9 @@ pub enum ProfileUpdate {
     /// The event that was current before, if any.
     previous: Option<VerifiedEvent>,
   },
-  /// The current event is newer, wins the ID tie-break, or is the same event.
-  Unchanged,
+  /// The current event is newer, wins the ID tie-break, or is the same event;
+  /// the offered event is returned.
+  Unchanged(VerifiedEvent),
   /// The offered event is not a kind-0 event by this author; it is returned.
   NotThisSlot(VerifiedEvent),
 }
@@ -248,6 +261,19 @@ mod tests {
   }
 
   #[test]
+  fn accessors_fall_back_to_aliases_only_when_the_field_is_unusable() {
+    let aliases = r#"{"displayName":"Al","image":"a.png","name":"al"}"#;
+    let content = ProfileContent::parse(aliases).unwrap();
+    assert_eq!(content.display_name(), Some("Al"));
+    assert_eq!(content.picture(), Some("a.png"));
+
+    let both = r#"{"display_name":"A","displayName":"B","picture":"p","image":"i"}"#;
+    let content = ProfileContent::parse(both).unwrap();
+    assert_eq!(content.display_name(), Some("A"));
+    assert_eq!(content.picture(), Some("p"));
+  }
+
+  #[test]
   fn unreadable_content_is_a_typed_error() {
     for text in [r#"{"name":"x""#, "", "not json"] {
       let error = ProfileContent::parse(text).unwrap_err();
@@ -292,10 +318,10 @@ mod tests {
     assert_eq!(previous_id(slot.offer(verified(HIGH_42))), Some(id(OLD_41)));
     assert_eq!(previous_id(slot.offer(verified(LOW_42))), Some(id(HIGH_42)));
     for json in [HIGH_42, OLD_41, LOW_42] {
-      assert!(
-        matches!(slot.offer(verified(json)), ProfileUpdate::Unchanged),
-        "{json}"
-      );
+      match slot.offer(verified(json)) {
+        ProfileUpdate::Unchanged(returned) => assert_eq!(returned.as_event().id, id(json)),
+        other => panic!("expected Unchanged, got {other:?}"),
+      }
     }
     assert_eq!(current_id(&slot), id(LOW_42));
   }
@@ -326,24 +352,30 @@ mod tests {
   }
 
   #[test]
-  fn unreadable_winner_stays_current_and_differs_from_failed_verification() {
-    let mut slot = ProfileSlot::new(ALICE).unwrap();
-    let _ = slot.offer(verified(OLD_41));
-    let ProfileUpdate::Replaced {
-      previous: Some(stale),
-    } = slot.offer(verified(BROKEN_43))
-    else {
-      panic!("newer unreadable profile must replace the older one");
-    };
+  fn unreadable_winner_stays_current_and_old_profile_returns_in_either_order() {
+    for order in [[OLD_41, BROKEN_43], [BROKEN_43, OLD_41]] {
+      let mut slot = ProfileSlot::new(ALICE).unwrap();
+      let _ = slot.offer(verified(order[0]));
+      let stale = match slot.offer(verified(order[1])) {
+        ProfileUpdate::Replaced {
+          previous: Some(event),
+        }
+        | ProfileUpdate::Unchanged(event) => event,
+        other => panic!("expected a returned event, got {other:?}"),
+      };
 
-    assert_eq!(current_id(&slot), id(BROKEN_43));
-    assert!(matches!(
-      slot.content(),
-      Some(Err(ProfileError::InvalidJson(_)))
-    ));
-    let stale = ProfileContent::parse(&stale.as_event().content).unwrap();
-    assert_eq!(stale.name(), Some("alice-old"));
+      assert_eq!(current_id(&slot), id(BROKEN_43));
+      assert!(matches!(
+        slot.content(),
+        Some(Err(ProfileError::InvalidJson(_)))
+      ));
+      let stale = ProfileContent::parse(&stale.as_event().content).unwrap();
+      assert_eq!(stale.name(), Some("alice-old"));
+    }
+  }
 
+  #[test]
+  fn repaired_unreadable_content_fails_verification() {
     let mut repaired = event(BROKEN_43);
     repaired.content = r#"{"name":"alice-broken"}"#.into();
     let error = VerifiedEvent::try_from(repaired).unwrap_err();
