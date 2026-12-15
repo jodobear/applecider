@@ -78,9 +78,9 @@ impl<E> RelayFetch<E> {
 /// given, once every request has ended. Watches on `store` see each accepted
 /// event as it arrives.
 ///
-/// The store does not evict, so a relay can insert every valid event that
-/// matches until the timeout. Pin `authors` or `ids` in `filters` when the
-/// relay is untrusted.
+/// The store stays within its capacity, but a relay can still insert valid
+/// matching events until the timeout and so evict older non-current ones.
+/// Pin `authors` or `ids` in `filters` when the relay is untrusted.
 ///
 /// # Panics
 ///
