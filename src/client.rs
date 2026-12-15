@@ -31,6 +31,9 @@ pub struct RelayFetch<E> {
   pub accepted: usize,
   /// Verified events matching the filters that the full store dropped.
   pub dropped: usize,
+  /// Verified profiles matching the filters that the store refused for being
+  /// dated more than 15 minutes after `now`.
+  pub future_dated: usize,
   /// Events outside the request filters. They are not verified or stored.
   pub unmatched: usize,
   /// Events matching the filters that failed verification.
@@ -65,20 +68,38 @@ pub enum FetchEnd<E> {
 }
 
 impl<E> RelayFetch<E> {
+  fn new(relay: RelayIdentity) -> Self {
+    Self {
+      relay,
+      end: None,
+      accepted: 0,
+      dropped: 0,
+      future_dated: 0,
+      unmatched: 0,
+      invalid: 0,
+      id_mismatch: 0,
+      id_mismatch_control: 0,
+      undecodable: 0,
+    }
+  }
+
   /// Returns `true` when the relay confirmed it sent every stored match.
   pub fn is_complete(&self) -> bool {
     matches!(self.end, Some(FetchEnd::Eose))
   }
 
-  fn ingest(&mut self, store: &mut EventStore, filters: &[Filter], event: Event) {
+  fn ingest(&mut self, store: &mut EventStore, filters: &[Filter], event: Event, now: u64) {
     if !filters.iter().any(|filter| filter.matches(&event)) {
       self.unmatched += 1;
       return;
     }
     match VerifiedEvent::try_from(event) {
       Ok(event) => {
-        if store.insert(event, Some(self.relay.clone())).dropped {
+        let outcome = store.insert(event, Some(self.relay.clone()), now);
+        if outcome.dropped {
           self.dropped += 1;
+        } else if outcome.future_dated {
+          self.future_dated += 1;
         } else {
           self.accepted += 1;
         }
@@ -126,20 +147,11 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   relays: &[PooledRelay<S>],
   filters: &[Filter],
   timeout: Duration,
+  now: u64,
 ) -> Vec<RelayFetch<FetchError<S>>> {
   let mut reports: Vec<_> = relays
     .iter()
-    .map(|relay| RelayFetch {
-      relay: relay.identity().clone(),
-      end: None,
-      accepted: 0,
-      dropped: 0,
-      unmatched: 0,
-      invalid: 0,
-      id_mismatch: 0,
-      id_mismatch_control: 0,
-      undecodable: 0,
-    })
+    .map(|relay| RelayFetch::new(relay.identity().clone()))
     .collect();
   let requests = relays.iter().enumerate().map(|(index, relay)| {
     let relay = relay.clone().with_retry_attempts(0);
@@ -150,7 +162,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   while let Some((index, item)) = replies.next().await {
     let report = &mut reports[index];
     match item {
-      Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event),
+      Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event, now),
       Ok(RequestEvent::UndecodableEvent(_)) => report.undecodable += 1,
       Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
       Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
@@ -164,7 +176,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 mod tests {
   use super::{RelayFetch, has_unlisted_control};
   use crate::event::Filter;
-  use crate::fixtures::{ALICE, NOTE_60, OLD_41, event, verified};
+  use crate::fixtures::{ALICE, CAROL_50, CAROL_2100, NOTE_60, NOW, OLD_41, event, verified};
   use crate::relay::RelayIdentity;
   use crate::store::EventStore;
   use crate::streams::Capacity;
@@ -183,27 +195,35 @@ mod tests {
     assert!(shaped("a", "t\u{b}"));
   }
 
+  fn report() -> RelayFetch<()> {
+    RelayFetch::new(RelayIdentity::try_new("wss://r1.example").unwrap())
+  }
+
+  #[test]
+  fn far_future_profiles_are_counted_not_accepted() {
+    let mut store = EventStore::new();
+    let filters: [Filter; 1] =
+      [serde_json::from_value(serde_json::json!({ "kinds": [0] })).unwrap()];
+    let mut report = report();
+
+    for json in [CAROL_2100, CAROL_50] {
+      report.ingest(&mut store, &filters, event(json), NOW);
+    }
+    assert_eq!((report.accepted, report.future_dated), (1, 1));
+    assert_eq!(store.len(), 1);
+  }
+
   #[test]
   fn events_the_full_store_drops_are_not_accepted() {
     let mut store = EventStore::new().with_event_capacity(Capacity::new(1).unwrap());
     let _view = store.watch_profile(ALICE).unwrap();
-    store.insert(verified(OLD_41), None);
+    store.insert(verified(OLD_41), None, NOW);
     let filters: [Filter; 1] =
       [serde_json::from_value(serde_json::json!({ "authors": [ALICE] })).unwrap()];
-    let mut report = RelayFetch::<()> {
-      relay: RelayIdentity::try_new("wss://r1.example").unwrap(),
-      end: None,
-      accepted: 0,
-      dropped: 0,
-      unmatched: 0,
-      invalid: 0,
-      id_mismatch: 0,
-      id_mismatch_control: 0,
-      undecodable: 0,
-    };
+    let mut report = report();
 
     for json in [OLD_41, NOTE_60] {
-      report.ingest(&mut store, &filters, event(json));
+      report.ingest(&mut store, &filters, event(json), NOW);
     }
     assert_eq!((report.accepted, report.dropped), (1, 1));
     assert_eq!(store.len(), 1);
