@@ -1,0 +1,191 @@
+//! Fetching from scripted relays into a store through the public API.
+
+use futures_util::{StreamExt, future::BoxFuture};
+use rustic_applesauce::client::{FetchEnd, fetch_into};
+use rustic_applesauce::relay::{
+  PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
+  RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
+};
+use rustic_applesauce::store::EventStore;
+use rustic_applesauce::streams::{BoxStream, Driver, SendError};
+use rustic_applesauce::{Event, Filter};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+
+// The unit-test fixtures, read through the public API. This file uses a subset.
+#[allow(dead_code)]
+#[path = "../src/fixtures.rs"]
+mod fixtures;
+mod event {
+  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+}
+use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified};
+
+#[derive(Clone, Debug)]
+struct Parent;
+impl rustic_applesauce::relay::ParentSignal for Parent {}
+
+/// Replies to every REQ with its events, then EOSE unless `silent`.
+#[derive(Clone)]
+struct Script {
+  events: Vec<Event>,
+  silent: bool,
+}
+
+#[derive(Clone)]
+struct ScriptedSocket {
+  replies: broadcast::Sender<RelayEvent<Parent>>,
+  script: Script,
+}
+
+impl TypedRelaySocket for ScriptedSocket {
+  type ParentEvent = Parent;
+
+  fn relay_events(&self) -> BoxStream<RelayEvent<Parent>> {
+    let replies = BroadcastStream::new(self.replies.subscribe());
+    Box::pin(replies.filter_map(|item| async move { item.ok() }))
+  }
+
+  fn send_req(
+    &self,
+    id: String,
+    _: Vec<Filter>,
+    _: ReqMode,
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    let (replies, script) = (self.replies.clone(), self.script.clone());
+    Box::pin(async move {
+      tokio::task::yield_now().await;
+      for event in script.events {
+        let id = id.clone();
+        let _ = replies.send(RelayEvent::Message(RelayMessage::Event { id, event }));
+      }
+      if !script.silent {
+        let _ = replies.send(RelayEvent::Message(RelayMessage::Eose { id }));
+      }
+      Ok(())
+    })
+  }
+
+  fn close_req(&self, _: String) -> Result<(), SendError> {
+    Ok(())
+  }
+
+  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+    Box::pin(async { Ok(()) })
+  }
+
+  fn capabilities(&self) -> RelayCapabilities {
+    RelayCapabilities::WIRE
+  }
+
+  fn shutdown(&self) {}
+}
+
+struct ScriptedFactory(HashMap<String, Script>);
+
+impl RelayFactory for ScriptedFactory {
+  type Socket = ScriptedSocket;
+  type Error = Infallible;
+
+  fn create(
+    &self,
+    identity: &RelayIdentity,
+    _: &PoolConfig,
+  ) -> Result<(Relay<ScriptedSocket>, Driver), Infallible> {
+    let (replies, _) = broadcast::channel(16);
+    let script = self.0[identity.as_str()].clone();
+    let socket = ScriptedSocket { replies, script };
+    Ok((Relay::new(socket), Box::pin(async { Ok(()) })))
+  }
+}
+
+/// HIGH_42's ID with altered content.
+fn forged_high() -> Event {
+  let mut forged = event(HIGH_42);
+  forged.content = r#"{"name":"mallory"}"#.into();
+  forged
+}
+
+fn seen_on(store: &EventStore, json: &str) -> Vec<String> {
+  let relays = store.seen_on(&id(json)).unwrap();
+  relays
+    .iter()
+    .map(|relay| relay.as_str().to_owned())
+    .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results() {
+  let (r1, r2, r3) = (
+    "wss://r1.example/",
+    "wss://r2.example/",
+    "wss://r3.example/",
+  );
+  let script = |events: &[Event], silent| Script {
+    events: events.to_vec(),
+    silent,
+  };
+  let scripts = HashMap::from([
+    (
+      r1.to_owned(),
+      script(
+        &[forged_high(), event(HIGH_42), event(BOB_50), event(NOTE_60)],
+        false,
+      ),
+    ),
+    (r2.to_owned(), script(&[event(HIGH_42)], false)),
+    (r3.to_owned(), script(&[event(LOW_42)], true)),
+  ]);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  let relays: Vec<_> = [r1, r2, r3]
+    .into_iter()
+    .map(|url| pool.relay(url).unwrap())
+    .collect();
+  let mut store = EventStore::new();
+  store.insert(verified(OLD_41), None);
+  let filter: Filter = serde_json::from_value(serde_json::json!({
+    "authors": [ALICE],
+    "kinds": [0],
+  }))
+  .unwrap();
+
+  let timeout = Duration::from_secs(5);
+  let reports = fetch_into(&mut store, &relays, &[filter], timeout).await;
+
+  let counts: Vec<_> = reports
+    .iter()
+    .map(|r| {
+      (
+        r.relay.as_str(),
+        r.accepted,
+        r.unmatched,
+        r.invalid,
+        r.is_complete(),
+      )
+    })
+    .collect();
+  assert_eq!(
+    counts,
+    [
+      (r1, 1, 2, 1, true),
+      (r2, 1, 0, 0, true),
+      (r3, 1, 0, 0, false),
+    ]
+  );
+  assert!(matches!(
+    reports[2].end,
+    Some(FetchEnd::Failed(PooledRelayError::Relay(
+      RelayOperationError::Timeout { .. }
+    )))
+  ));
+
+  assert_eq!(store.len(), 3);
+  assert_eq!(seen_on(&store, HIGH_42), [r1, r2]);
+  assert_eq!(seen_on(&store, LOW_42), [r3]);
+  assert_eq!(seen_on(&store, OLD_41), Vec::<String>::new());
+  let current = store.profile(ALICE).unwrap().current().unwrap();
+  assert_eq!(current.as_event().id, id(LOW_42));
+}

@@ -13,6 +13,7 @@
 //! retaining one operation-local child tree per consumer.
 
 /// Core Nostr event and filter value types.
+pub mod client;
 pub mod event;
 #[cfg(test)]
 mod fixtures;
