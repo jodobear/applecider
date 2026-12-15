@@ -106,7 +106,9 @@ impl std::error::Error for ProfileError {
 /// An event stays current even when its content is unreadable;
 /// [`ProfileSlot::content`] then returns the error. A caller that wants to
 /// keep showing an older readable profile can retain the losing event that
-/// every [`ProfileUpdate`] except a first fill returns, and mark it stale.
+/// every [`ProfileUpdate`] except a first fill returns, and mark it stale. An
+/// [`EventStore`](crate::store::EventStore) lists the author's profiles it
+/// still holds through [`profiles_of`](crate::store::EventStore::profiles_of).
 #[derive(Debug, Clone)]
 pub struct ProfileSlot {
   key: ReplaceKey,
