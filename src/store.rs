@@ -48,6 +48,7 @@ pub struct EventStore {
   order: BTreeMap<u64, String>,
   capacity: usize,
   profiles: HashMap<String, ProfileSlot>,
+  profile_ids: ProfileIds,
   evicted_profiles: EvictedProfiles,
   revision: u64,
   changes: Multicast<StoreChange>,
@@ -60,6 +61,34 @@ struct Stored {
   seen_on: BTreeSet<RelayIdentity>,
   /// The revision that stored this event: its key in `order`.
   revision: u64,
+}
+
+/// IDs of stored profile events per author, best first in replacement order.
+#[derive(Debug, Default)]
+struct ProfileIds(HashMap<String, BTreeSet<(Reverse<u64>, String)>>);
+
+impl ProfileIds {
+  fn add(&mut self, event: &Event) {
+    if event.kind == 0 {
+      let ids = self.0.entry(event.pubkey.clone()).or_default();
+      ids.insert(owned_rank(event));
+    }
+  }
+
+  fn remove(&mut self, event: &Event) {
+    let Some(ids) = self.0.get_mut(&event.pubkey).filter(|_| event.kind == 0) else {
+      return;
+    };
+    ids.remove(&owned_rank(event));
+    if ids.is_empty() {
+      self.0.remove(&event.pubkey);
+    }
+  }
+}
+
+fn owned_rank(event: &Event) -> (Reverse<u64>, String) {
+  let (created_at, id) = replacement_rank(event);
+  (created_at, id.to_owned())
 }
 
 /// Replacement ranks of profiles that left the store as current, for authors
@@ -170,6 +199,7 @@ impl EventStore {
       order: BTreeMap::new(),
       capacity: EVENT_CAPACITY,
       profiles: HashMap::new(),
+      profile_ids: ProfileIds::default(),
       evicted_profiles: EvictedProfiles::default(),
       revision: 0,
       changes: Multicast::new(CHANGE_CAPACITY),
@@ -234,6 +264,7 @@ impl EventStore {
         outcome.stored = true;
         outcome.profile_changed =
           offer_profile(&mut self.profiles, &mut self.evicted_profiles, &event);
+        self.profile_ids.add(event.as_event());
         self.order.insert(revision, id.clone());
         entry.insert(Stored {
           event,
@@ -301,6 +332,7 @@ impl EventStore {
     for id in &evicted {
       let stored = self.events.remove(id).expect("queued IDs are stored");
       self.order.remove(&stored.revision);
+      self.profile_ids.remove(stored.event.as_event());
       let pubkey = &stored.event.as_event().pubkey;
       if self.is_current(pubkey, id) {
         // Unprotected, so no view is open on this author's watch.
@@ -318,6 +350,7 @@ impl EventStore {
   fn drop_new(&mut self, id: &str, profile_changed: bool) {
     let stored = self.events.remove(id).expect("new event is stored");
     self.order.remove(&stored.revision);
+    self.profile_ids.remove(stored.event.as_event());
     if profile_changed {
       // It became current in a new slot: a profile it displaced would have
       // been evictable, so the insert would not drop.
@@ -389,6 +422,21 @@ impl EventStore {
   /// arrives, even while older profiles from the author remain stored.
   pub fn profile(&self, pubkey: &str) -> Option<&ProfileSlot> {
     self.profiles.get(pubkey)
+  }
+
+  /// Returns the stored profile events of lowercase hex `pubkey`, best first
+  /// in NIP-01 replacement order, so the current profile comes first while it
+  /// is stored.
+  ///
+  /// When the current profile's content is unreadable, a caller can show an
+  /// older readable one from this list, marked stale. The store never
+  /// substitutes one (decision 27).
+  pub fn profiles_of<'a>(
+    &'a self,
+    pubkey: &str,
+  ) -> impl Iterator<Item = &'a VerifiedEvent> + use<'a> {
+    let ids = self.profile_ids.0.get(pubkey).into_iter().flatten();
+    ids.map(|(_, id)| &self.events[id].event)
   }
 
   /// Returns the number of stored events.
@@ -464,6 +512,7 @@ mod tests {
     ALICE, BOB_50, BROKEN_43, CAROL_50, CAROL_2100, CAROL_NOTE_2100, HIGH_42, LOW_42, NOTE_60, NOW,
     OLD_41, STRAY_D_44, event, id, verified,
   };
+  use crate::profile::ProfileContent;
   use crate::relay::RelayIdentity;
   use crate::streams::{BoxStream, Capacity, StreamError};
   use futures_util::{FutureExt, StreamExt};
@@ -943,5 +992,51 @@ mod tests {
       store.insert(verified(CAROL_NOTE_2100), None, NOW),
       outcome(true, false, false)
     );
+  }
+
+  fn profile_ids(store: &EventStore, json: &str) -> Vec<String> {
+    let profiles = store.profiles_of(&event(json).pubkey);
+    profiles.map(|e| e.as_event().id.clone()).collect()
+  }
+
+  #[test]
+  fn broken_newest_profile_leaves_older_readable_one_reachable() {
+    let mut store = EventStore::new();
+    for json in [OLD_41, BROKEN_43, BOB_50, NOTE_60] {
+      store.insert(verified(json), None, NOW);
+    }
+    let slot = store.profile(ALICE).unwrap();
+    assert!(slot.content().unwrap().is_err());
+
+    assert_eq!(profile_ids(&store, OLD_41), [id(BROKEN_43), id(OLD_41)]);
+    let readable = store
+      .profiles_of(ALICE)
+      .find(|e| ProfileContent::parse(&e.as_event().content).is_ok());
+    assert_eq!(readable.unwrap().as_event().id, id(OLD_41));
+    assert_eq!(profile_ids(&store, BOB_50), [id(BOB_50)]);
+    assert_eq!(store.profiles_of(&"0".repeat(64)).count(), 0);
+  }
+
+  #[test]
+  fn profile_list_follows_eviction_and_drops() {
+    let mut store = bounded(2);
+    for json in [OLD_41, HIGH_42, LOW_42] {
+      store.insert(verified(json), None, NOW);
+    }
+    // OLD_41 was evicted; LOW_42 outranks HIGH_42 on the lower ID.
+    assert_eq!(profile_ids(&store, OLD_41), [id(LOW_42), id(HIGH_42)]);
+    assert_eq!(current_profile(&store), id(LOW_42));
+
+    let mut store = bounded(1);
+    let _alice_view = store.watch_profile(ALICE).unwrap();
+    store.insert(verified(OLD_41), None, NOW);
+    assert!(store.insert(verified(BOB_50), None, NOW).dropped);
+    assert_eq!(profile_ids(&store, BOB_50), Vec::<String>::new());
+
+    // Unwatched, Alice's only profile is evicted and leaves no list behind.
+    drop(_alice_view);
+    store.insert(verified(NOTE_60), None, NOW);
+    assert_eq!(profile_ids(&store, OLD_41), Vec::<String>::new());
+    assert!(store.profile_ids.0.is_empty());
   }
 }
