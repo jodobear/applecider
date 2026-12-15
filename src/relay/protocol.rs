@@ -10,7 +10,7 @@ use crate::transport::connection::{
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use serde::de::{Deserializer as _, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -575,36 +575,63 @@ pub enum RelayOperationError<P> {
   ReplyViewExhausted,
 }
 
-/// Returns whether a frame that failed to decode has the shape
-/// `["EVENT", id, event]`, so only its event was unreadable.
-fn undecodable_event_for(raw: &str, id: &str) -> bool {
-  event_frame_target(raw).as_deref() == Some(id)
-}
+/// The decode error for a binary frame that is not UTF-8.
+const NOT_UTF8: &str = "binary relay frame is not UTF-8";
 
-/// Returns the subscription id of a frame shaped `["EVENT", id, event]`. The
-/// event is skipped unread, so a frame whose event cannot be decoded, such as
-/// one with a lone surrogate escape, still yields its id.
-fn event_frame_target(raw: &str) -> Option<String> {
-  struct Frame;
+/// Returns whether `error` is for a frame shaped `["EVENT", id, {event}]`, so
+/// only its event was unreadable. The event is skipped unread, so one with a
+/// lone surrogate escape still matches. A binary frame that is not UTF-8 is an
+/// encoding fault and never matches.
+fn undecodable_event_for(error: &Nip01DecodeError, id: &str) -> bool {
+  struct Frame<'a>(&'a str);
 
-  impl<'de> Visitor<'de> for Frame {
-    type Value = Option<String>;
+  impl<'de> Visitor<'de> for Frame<'_> {
+    type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str("a relay message array")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
-      let label: Option<String> = seq.next_element()?;
-      let target: Option<String> = seq.next_element()?;
-      let event = seq.next_element::<IgnoredAny>()?.is_some();
-      let extra = seq.next_element::<IgnoredAny>()?.is_some();
-      Ok(target.filter(|_| label.as_deref() == Some("EVENT") && event && !extra))
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+      if seq.next_element::<String>()?.as_deref() != Some("EVENT")
+        || seq.next_element::<String>()?.as_deref() != Some(self.0)
+      {
+        return Ok(false);
+      }
+      // The deserializer rejects any element after the event.
+      Ok(seq.next_element_seed(Object)?.is_some())
     }
   }
 
-  let frame = serde_json::Deserializer::from_str(raw).deserialize_seq(Frame);
-  frame.ok().flatten()
+  /// Skips a JSON object without reading its contents.
+  struct Object;
+
+  impl<'de> DeserializeSeed<'de> for Object {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+      deserializer.deserialize_map(self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for Object {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("an event object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+      while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+      Ok(())
+    }
+  }
+
+  if error.error == NOT_UTF8 {
+    return false;
+  }
+  let mut frame = serde_json::Deserializer::from_str(&error.raw);
+  frame.deserialize_seq(Frame(id)).unwrap_or(false) && frame.end().is_ok()
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -813,7 +840,7 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
             },
             Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
               raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-              error: "binary relay frame is not UTF-8".into(),
+              error: NOT_UTF8.into(),
             }),
           },
           Err(parent) => RelayEvent::Parent(parent),
@@ -1219,7 +1246,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Closed { message });
               return;
             }
-            RelayEvent::DecodeError(error) if undecodable_event_for(&error.raw, &operation_id) => {
+            RelayEvent::DecodeError(error) if undecodable_event_for(&error, &operation_id) => {
               yield Ok(RequestEvent::UndecodableEvent(error));
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
@@ -1529,14 +1556,22 @@ mod tests {
 
   #[test]
   fn only_event_frames_for_the_subscription_with_a_broken_event_count() {
+    let broken = |raw: &str| Nip01DecodeError {
+      raw: raw.into(),
+      error: "invalid event".into(),
+    };
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
       r#" [ "EVENT" , "s" , {"kind":"1"} ] "#,
       r#"["\u0045VENT","s",{"content":"\ud800"}]"#,
     ] {
-      assert!(undecodable_event_for(raw, "s"), "{raw}");
+      assert!(undecodable_event_for(&broken(raw), "s"), "{raw}");
     }
     for raw in [
+      r#"["EVENT","s",{}]x"#,
+      r#"["EVENT","s",{}]["EVENT","s",{}]"#,
+      r#"["EVENT","s",null]"#,
+      r#"["EVENT","s","event"]"#,
       r#"["COUNT","s",{"count":1}]"#,
       r#"["EVENT","s"]"#,
       r#"["EVENT","s",{},{"extra":1}]"#,
@@ -1554,8 +1589,13 @@ mod tests {
       "not json",
       "",
     ] {
-      assert!(!undecodable_event_for(raw, "s"), "{raw}");
+      assert!(!undecodable_event_for(&broken(raw), "s"), "{raw}");
     }
+    let not_utf8 = Nip01DecodeError {
+      raw: "[\"EVENT\",\"s\",{\"content\":\"\u{fffd}\"}]".into(),
+      error: NOT_UTF8.into(),
+    };
+    assert!(!undecodable_event_for(&not_utf8, "s"));
   }
 
   #[derive(Clone, Debug)]
