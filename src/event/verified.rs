@@ -10,6 +10,7 @@ use nostr::event::{EventId, Kind, Signature, Tag};
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
 use std::fmt;
+use std::sync::Arc;
 
 /// A Nostr event whose encoding, ID and signature have been checked.
 ///
@@ -18,6 +19,9 @@ use std::fmt;
 /// or take it back with [`VerifiedEvent::into_event`]. Its fields are
 /// unchanged from the input [`Event`], including tag order, duplicate tags,
 /// empty tag values, unknown tag names, unknown kinds and content.
+///
+/// Clones share one allocation, so a store can index the same event in
+/// several places without copying it.
 ///
 /// There is no unchecked deserialization into this type:
 ///
@@ -28,7 +32,7 @@ use std::fmt;
 /// ```
 #[derive(Debug, Clone)]
 pub struct VerifiedEvent {
-  event: Event,
+  event: Arc<Event>,
 }
 
 impl VerifiedEvent {
@@ -38,8 +42,10 @@ impl VerifiedEvent {
   }
 
   /// Returns the verified wire event, which is no longer marked as checked.
+  ///
+  /// Copies the event only when a clone of this value still shares it.
   pub fn into_event(self) -> Event {
-    self.event
+    Arc::unwrap_or_clone(self.event)
   }
 }
 
@@ -56,7 +62,9 @@ impl TryFrom<Event> for VerifiedEvent {
     };
     let (outcome, event) = header.verify(event);
     match outcome {
-      Ok(()) => Ok(Self { event }),
+      Ok(()) => Ok(Self {
+        event: Arc::new(event),
+      }),
       Err(kind) => Err(VerifyError { kind, event }),
     }
   }
@@ -265,6 +273,17 @@ mod tests {
       let verified = VerifiedEvent::try_from(parse(json)).unwrap();
       assert_eq!(serde_json::to_string(verified.as_event()).unwrap(), json);
     }
+  }
+
+  #[test]
+  fn clones_share_the_event_until_taken_back() {
+    let verified = VerifiedEvent::try_from(parse(UNUSUAL_TAGS)).unwrap();
+    let clone = verified.clone();
+    assert!(std::ptr::eq(verified.as_event(), clone.as_event()));
+
+    let taken = clone.into_event();
+    assert_eq!(serde_json::to_string(&taken).unwrap(), UNUSUAL_TAGS);
+    assert_eq!(verified.into_event().id, taken.id);
   }
 
   type Tamper = fn(&mut Event);

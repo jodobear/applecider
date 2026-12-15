@@ -5,3 +5,10 @@ pub mod event;
 pub mod streams;
 #[path = "../../../src/profile.rs"]
 pub mod profile;
+#[path = "../../../src/store.rs"]
+pub mod store;
+#[path = "../../../src/relay/identity.rs"]
+mod identity;
+pub mod relay {
+  pub use super::identity::{RelayIdentity, RelayIdentityError};
+}
