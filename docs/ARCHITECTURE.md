@@ -88,7 +88,9 @@ Core/store operations work offline. Importers need no network driver; transport 
 
 Original [lifecycle](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md), [relay operations](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/03-typed-single-relay-operations/03-CONTEXT.md), [pool/group decisions](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md) and [security boundaries](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/03-typed-single-relay-operations/03-SECURITY.md) records explain session boundaries. Scope writes, terminal signals, best-effort cleanup to owning session. Pool removal invalidates stale handles; later lookup gets fresh relay. Group merging preserves per-child order, promises no cross-relay timestamp order. Membership removal cancels that child; membership failure ends owned tree. App owns endpoint policy and safe rendering of untrusted relay text. Original reports describe past intent/evidence; current limits above qualify guarantees.
 
-### Proposed profile call patterns
+### Profile call patterns
+
+`store.profile` and `store.watch_profile` are implemented on `EventStore`. The `client` rows remain proposals.
 
 | Sketch | Result | Network effect |
 |---|---|---|

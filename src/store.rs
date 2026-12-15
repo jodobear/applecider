@@ -13,7 +13,7 @@
 //! Inserts publish without blocking or calling back into caller code.
 
 use crate::event::VerifiedEvent;
-use crate::profile::{ProfileSlot, ProfileUpdate};
+use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
 use crate::streams::{BoxStream, Capacity, Latest, Multicast, StreamError};
 use std::collections::hash_map::Entry;
@@ -75,8 +75,9 @@ pub struct StoreChange {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ProfileView {
-  /// The store revision that produced this value. Later revisions up to the
-  /// next value left the profile unchanged.
+  /// The store revision that produced this value: the profile change, or the
+  /// first registration for this author. It can be older than the store's
+  /// revision when the view opened; revisions since left the profile unchanged.
   pub revision: u64,
   /// The current profile event, or `None` before any is stored.
   pub current: Option<VerifiedEvent>,
@@ -89,8 +90,11 @@ impl EventStore {
     Self::with_change_capacity(Capacity::new(CHANGE_CAPACITY).expect("non-zero"))
   }
 
-  /// Creates an empty store retaining `capacity` changes for a slow
+  /// Creates an empty store retaining at least `capacity` changes for a slow
   /// [`changes`](Self::changes) view.
+  ///
+  /// Tokio's broadcast channel rounds `capacity` up to a power of two, so a
+  /// reader can fall that far behind before it lags.
   pub fn with_change_capacity(capacity: Capacity) -> Self {
     Self {
       events: HashMap::new(),
@@ -132,7 +136,11 @@ impl EventStore {
     if outcome.profile_changed {
       let pubkey = &stored.event.as_event().pubkey;
       if let Some(watch) = self.profile_watches.get(pubkey) {
-        watch.set(profile_view(&self.profiles, self.revision, pubkey));
+        if watch.subscriber_count() == 0 {
+          self.profile_watches.remove(pubkey);
+        } else {
+          watch.set(profile_view(&self.profiles, self.revision, pubkey));
+        }
       }
     }
     self.changes.send(StoreChange {
@@ -147,19 +155,21 @@ impl EventStore {
   /// Watches the current profile of lowercase hex `pubkey`.
   ///
   /// The view first yields the current profile, then a new value whenever a
-  /// different event becomes current. A slow reader skips to
-  /// the latest value. Each call opens an independent view; dropping one leaves
-  /// the others running.
-  pub fn watch_profile(&mut self, pubkey: &str) -> BoxStream<ProfileView> {
-    self
-      .profile_watches
-      .retain(|_, watch| watch.subscriber_count() > 0);
+  /// different event becomes current. A slow reader skips to the latest value.
+  /// Each call opens an independent view; dropping one leaves the others
+  /// running. A watch whose views are all dropped is removed at that author's
+  /// next profile change.
+  ///
+  /// Returns [`PubkeyError`] for a key no verified event could carry, such as
+  /// uppercase hex or `npub`.
+  pub fn watch_profile(&mut self, pubkey: &str) -> Result<BoxStream<ProfileView>, PubkeyError> {
+    check_pubkey(pubkey)?;
     let (profiles, revision) = (&self.profiles, self.revision);
-    self
+    let watch = self
       .profile_watches
       .entry(pubkey.to_owned())
-      .or_insert_with(|| Latest::new(profile_view(profiles, revision, pubkey)))
-      .subscribe()
+      .or_insert_with(|| Latest::new(profile_view(profiles, revision, pubkey)));
+    Ok(watch.subscribe())
   }
 
   /// Returns the current revision and a view of every later change in order.
@@ -250,7 +260,9 @@ fn offer_profile(profiles: &mut HashMap<String, ProfileSlot>, event: &VerifiedEv
 mod tests {
   use super::{EventStore, InsertOutcome, ProfileView, StoreChange};
   use crate::event::{Event, VerifiedEvent};
-  use crate::fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified};
+  use crate::fixtures::{
+    ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified,
+  };
   use crate::relay::RelayIdentity;
   use crate::streams::{BoxStream, Capacity, StreamError};
   use futures_util::{FutureExt, StreamExt};
@@ -393,11 +405,14 @@ mod tests {
   #[test]
   fn profile_watch_starts_from_the_snapshot_and_skips_unrelated_changes() {
     let mut store = EventStore::new();
-    let mut early = store.watch_profile(ALICE);
+    for pubkey in [&ALICE.to_uppercase(), "npub1alice"] {
+      assert!(store.watch_profile(pubkey).is_err(), "{pubkey}");
+    }
+    let mut early = store.watch_profile(ALICE).unwrap();
     assert_eq!(view_id(&ready(&mut early).unwrap()), (0, None));
 
     store.insert(verified(OLD_41), None);
-    let mut late = store.watch_profile(ALICE);
+    let mut late = store.watch_profile(ALICE).unwrap();
     for view in [&mut early, &mut late] {
       assert_eq!(view_id(&ready(view).unwrap()), (1, Some(id(OLD_41))));
     }
@@ -413,6 +428,10 @@ mod tests {
     store.insert(verified(LOW_42), Some(relay("r2")));
     assert_eq!(view_id(&ready(&mut late).unwrap()), (6, Some(id(LOW_42))));
     assert!(ready(&mut late).is_none());
+
+    drop(late);
+    store.insert(verified(BROKEN_43), None);
+    assert!(store.profile_watches.is_empty());
   }
 
   #[test]
@@ -457,7 +476,7 @@ mod tests {
           let mut store = store.lock().unwrap();
           if store.revision() >= after {
             let (start, changes) = store.changes();
-            break (start, changes, store.watch_profile(ALICE));
+            break (start, changes, store.watch_profile(ALICE).unwrap());
           }
           drop(store);
           thread::yield_now();
