@@ -85,8 +85,10 @@ impl<E> RelayFetch<E> {
 /// event as it arrives.
 ///
 /// The store stays within its capacity, but a relay can still insert valid
-/// matching events until the timeout and so evict older unwatched ones. Pin
-/// `authors` or `ids` in `filters` when the relay is untrusted.
+/// matching events until the timeout and so evict earlier-stored unwatched
+/// ones. Enough evicted profiles also push out the ranks that stop an older
+/// profile from becoming current again. Pin `authors` or `ids` in `filters`
+/// when the relay is untrusted.
 ///
 /// # Panics
 ///

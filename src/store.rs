@@ -31,7 +31,7 @@ const EVENT_CAPACITY: usize = 65_536;
 /// current profile.
 ///
 /// The store holds at most its event capacity. Past it, a new event evicts
-/// the oldest stored events, with their sightings, until it fits. The current
+/// the earliest-stored events, with their sightings, until it fits. The current
 /// profile of an author with an open [`watch_profile`](Self::watch_profile)
 /// view is never evicted. Evicting any other current profile clears that
 /// author's slot but remembers its place in replacement order, so an older
@@ -79,6 +79,11 @@ impl EvictedProfiles {
     let rank = (self.recorded, created_at, id.to_owned());
     self.by_author.insert(event.pubkey.clone(), rank);
     self.order.insert(self.recorded, event.pubkey.clone());
+    self.trim(capacity);
+  }
+
+  /// Forgets the oldest authors past `capacity`.
+  fn trim(&mut self, capacity: usize) {
     while self.order.len() > capacity {
       let Some((_, pubkey)) = self.order.pop_first() else {
         break;
@@ -132,7 +137,7 @@ pub struct StoreChange {
   pub relay: Option<RelayIdentity>,
   /// What the insert changed.
   pub outcome: InsertOutcome,
-  /// IDs evicted to make room, oldest first.
+  /// IDs evicted to make room, earliest-stored first.
   pub evicted: Vec<String>,
 }
 
@@ -171,6 +176,7 @@ impl EventStore {
   /// then the store does not grow.
   pub fn with_event_capacity(mut self, capacity: Capacity) -> Self {
     self.capacity = capacity.get();
+    self.evicted_profiles.trim(self.capacity);
     self
   }
 
@@ -252,8 +258,8 @@ impl EventStore {
     outcome
   }
 
-  /// Evicts the oldest unprotected events other than the new `new_id` until
-  /// the store fits, returning their IDs oldest first. Returns `None`, having
+  /// Evicts the earliest-stored unprotected events other than the new `new_id`
+  /// until the store fits, returning their IDs in that order. Returns `None`, having
   /// evicted nothing, when the store was full and nothing else can go.
   fn make_room(&mut self, new_id: &str) -> Option<Vec<String>> {
     let excess = self.events.len().saturating_sub(self.capacity);
@@ -847,5 +853,17 @@ mod tests {
       outcome(true, false, true)
     );
     assert_eq!(current_profile(&store), id(OLD_41));
+  }
+
+  #[test]
+  fn lowering_capacity_trims_evicted_profile_ranks() {
+    let mut store = EventStore::new();
+    for json in [HIGH_42, BOB_50] {
+      store.evicted_profiles.record(&event(json), 2);
+    }
+    let mut store = store.with_event_capacity(Capacity::new(1).unwrap());
+
+    assert_eq!(store.evicted_profiles.by_author.len(), 1);
+    assert!(store.evicted_profiles.admit(&event(OLD_41)));
   }
 }
