@@ -5,23 +5,35 @@
 //! `&mut`. Each insert commits the event, its sighting and any profile change
 //! together. Only [`VerifiedEvent`]s enter, so an event that fails verification
 //! can neither be stored nor credit a relay.
+//!
+//! Local observation starts no relay work. [`EventStore::watch_profile`]
+//! coalesces to an author's current profile. [`EventStore::changes`] delivers
+//! every change in revision order and reports lag. Both start from a snapshot
+//! taken under the same borrow, so no change falls between snapshot and view.
+//! Inserts publish without blocking or calling back into caller code.
 
 use crate::event::VerifiedEvent;
-use crate::profile::{ProfileSlot, ProfileUpdate};
+use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
+use crate::streams::{BoxStream, Capacity, Latest, Multicast, StreamError};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+/// Changes retained for a slow [`EventStore::changes`] view by default.
+const CHANGE_CAPACITY: usize = 256;
 
 /// Verified events by ID, the relays each was seen on, and each author's
 /// current profile.
 ///
 /// Every stored event is kept, including displaced profiles, so their
 /// sightings stay inspectable. Nothing is evicted yet.
-#[derive(Debug, Default)]
 pub struct EventStore {
   events: HashMap<String, Stored>,
   profiles: HashMap<String, ProfileSlot>,
   revision: u64,
+  changes: Multicast<StoreChange>,
+  profile_watches: HashMap<String, Latest<ProfileView>>,
 }
 
 #[derive(Debug)]
@@ -44,10 +56,53 @@ pub struct InsertOutcome {
   pub profile_changed: bool,
 }
 
+/// One insert that changed the store, as delivered by [`EventStore::changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoreChange {
+  /// The store revision this insert produced.
+  pub revision: u64,
+  /// The inserted event's ID.
+  pub id: String,
+  /// The relay newly credited for this ID, if any.
+  pub relay: Option<RelayIdentity>,
+  /// What the insert changed.
+  pub outcome: InsertOutcome,
+}
+
+/// An author's current profile at a store revision, as delivered by
+/// [`EventStore::watch_profile`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ProfileView {
+  /// The store revision that produced this value: the profile change, or the
+  /// first registration for this author. It can be older than the store's
+  /// revision when the view opened; revisions since left the profile unchanged.
+  pub revision: u64,
+  /// The current profile event, or `None` before any is stored.
+  pub current: Option<VerifiedEvent>,
+}
+
 impl EventStore {
-  /// Creates an empty store at revision 0.
+  /// Creates an empty store at revision 0 that retains 256 changes for a slow
+  /// [`changes`](Self::changes) view.
   pub fn new() -> Self {
-    Self::default()
+    Self::with_change_capacity(Capacity::new(CHANGE_CAPACITY).expect("non-zero"))
+  }
+
+  /// Creates an empty store retaining at least `capacity` changes for a slow
+  /// [`changes`](Self::changes) view.
+  ///
+  /// Tokio's broadcast channel rounds `capacity` up to a power of two, so a
+  /// reader can fall that far behind before it lags.
+  pub fn with_change_capacity(capacity: Capacity) -> Self {
+    Self {
+      events: HashMap::new(),
+      profiles: HashMap::new(),
+      revision: 0,
+      changes: Multicast::new(capacity.get()),
+      profile_watches: HashMap::new(),
+    }
   }
 
   /// Inserts `event`, crediting `relay` when it came from one.
@@ -56,10 +111,11 @@ impl EventStore {
   /// only for an event that answered a request to that relay and matched its
   /// filter: the store credits whatever relay it is given. A repeated ID
   /// keeps the stored event and can only add a relay. The revision advances
-  /// once when anything changed.
+  /// once when anything changed, and watchers then see the change.
   pub fn insert(&mut self, event: VerifiedEvent, relay: Option<RelayIdentity>) -> InsertOutcome {
+    let id = event.as_event().id.clone();
     let mut outcome = InsertOutcome::default();
-    let stored = match self.events.entry(event.as_event().id.clone()) {
+    let stored = match self.events.entry(id.clone()) {
       Entry::Occupied(entry) => entry.into_mut(),
       Entry::Vacant(entry) => {
         outcome.stored = true;
@@ -70,13 +126,59 @@ impl EventStore {
         })
       }
     };
-    if let Some(relay) = relay {
-      outcome.sighted = stored.seen_on.insert(relay);
+    let relay = relay.filter(|relay| stored.seen_on.insert(relay.clone()));
+    outcome.sighted = relay.is_some();
+    if outcome == InsertOutcome::default() {
+      return outcome;
     }
-    if outcome.stored || outcome.sighted {
-      self.revision += 1;
+
+    self.revision += 1;
+    if outcome.profile_changed {
+      let pubkey = &stored.event.as_event().pubkey;
+      if let Some(watch) = self.profile_watches.get(pubkey) {
+        if watch.subscriber_count() == 0 {
+          self.profile_watches.remove(pubkey);
+        } else {
+          watch.set(profile_view(&self.profiles, self.revision, pubkey));
+        }
+      }
     }
+    self.changes.send(StoreChange {
+      revision: self.revision,
+      id,
+      relay,
+      outcome,
+    });
     outcome
+  }
+
+  /// Watches the current profile of lowercase hex `pubkey`.
+  ///
+  /// The view first yields the current profile, then a new value whenever a
+  /// different event becomes current. A slow reader skips to the latest value.
+  /// Each call opens an independent view; dropping one leaves the others
+  /// running. A watch whose views are all dropped is removed at that author's
+  /// next profile change.
+  ///
+  /// Returns [`PubkeyError`] for a key no verified event could carry, such as
+  /// uppercase hex or `npub`.
+  pub fn watch_profile(&mut self, pubkey: &str) -> Result<BoxStream<ProfileView>, PubkeyError> {
+    check_pubkey(pubkey)?;
+    let (profiles, revision) = (&self.profiles, self.revision);
+    let watch = self
+      .profile_watches
+      .entry(pubkey.to_owned())
+      .or_insert_with(|| Latest::new(profile_view(profiles, revision, pubkey)));
+    Ok(watch.subscribe())
+  }
+
+  /// Returns the current revision and a view of every later change in order.
+  ///
+  /// Nothing is lost between the two. A reader that falls more than the
+  /// change capacity behind gets [`StreamError::Lagged`]; it should read the
+  /// store again and call this method for a new starting revision.
+  pub fn changes(&self) -> (u64, BoxStream<Result<StoreChange, StreamError>>) {
+    (self.revision, self.changes.subscribe())
   }
 
   /// Returns the stored event with `id`.
@@ -113,6 +215,34 @@ impl EventStore {
   }
 }
 
+impl Default for EventStore {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl fmt::Debug for EventStore {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("EventStore")
+      .field("events", &self.events.len())
+      .field("profiles", &self.profiles.len())
+      .field("revision", &self.revision)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Projects the query [`EventStore::profile`] answers into a watch value.
+fn profile_view(
+  profiles: &HashMap<String, ProfileSlot>,
+  revision: u64,
+  pubkey: &str,
+) -> ProfileView {
+  ProfileView {
+    revision,
+    current: profiles.get(pubkey).and_then(ProfileSlot::current).cloned(),
+  }
+}
+
 /// Offers a newly stored kind-0 event to its author's slot and reports whether
 /// it became current.
 fn offer_profile(profiles: &mut HashMap<String, ProfileSlot>, event: &VerifiedEvent) -> bool {
@@ -128,10 +258,16 @@ fn offer_profile(profiles: &mut HashMap<String, ProfileSlot>, event: &VerifiedEv
 
 #[cfg(test)]
 mod tests {
-  use super::{EventStore, InsertOutcome};
+  use super::{EventStore, InsertOutcome, ProfileView, StoreChange};
   use crate::event::{Event, VerifiedEvent};
-  use crate::fixtures::{ALICE, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified};
+  use crate::fixtures::{
+    ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verified,
+  };
   use crate::relay::RelayIdentity;
+  use crate::streams::{BoxStream, Capacity, StreamError};
+  use futures_util::{FutureExt, StreamExt};
+  use std::sync::Mutex;
+  use std::thread;
 
   fn relay(name: &str) -> RelayIdentity {
     RelayIdentity::try_new(format!("wss://{name}.example")).unwrap()
@@ -250,5 +386,112 @@ mod tests {
     );
     assert_eq!((store.len(), store.revision()), (1, 2));
     assert_eq!(seen_on(&store, OLD_41), [r1.as_str()]);
+  }
+
+  /// Returns the view's next item if one is ready, without waiting.
+  fn ready<T>(view: &mut BoxStream<T>) -> Option<T> {
+    let item = view.next().now_or_never()?;
+    Some(item.expect("the store keeps its views open"))
+  }
+
+  fn view_id(view: &ProfileView) -> (u64, Option<String>) {
+    let id = view
+      .current
+      .as_ref()
+      .map(|event| event.as_event().id.clone());
+    (view.revision, id)
+  }
+
+  #[test]
+  fn profile_watch_starts_from_the_snapshot_and_skips_unrelated_changes() {
+    let mut store = EventStore::new();
+    for pubkey in [&ALICE.to_uppercase(), "npub1alice"] {
+      assert!(store.watch_profile(pubkey).is_err(), "{pubkey}");
+    }
+    let mut early = store.watch_profile(ALICE).unwrap();
+    assert_eq!(view_id(&ready(&mut early).unwrap()), (0, None));
+
+    store.insert(verified(OLD_41), None);
+    let mut late = store.watch_profile(ALICE).unwrap();
+    for view in [&mut early, &mut late] {
+      assert_eq!(view_id(&ready(view).unwrap()), (1, Some(id(OLD_41))));
+    }
+
+    store.insert(verified(OLD_41), Some(relay("r1")));
+    store.insert(verified(NOTE_60), None);
+    store.insert(verified(BOB_50), None);
+    assert!(ready(&mut early).is_none());
+    assert!(ready(&mut late).is_none());
+
+    drop(early);
+    store.insert(verified(HIGH_42), None);
+    store.insert(verified(LOW_42), Some(relay("r2")));
+    assert_eq!(view_id(&ready(&mut late).unwrap()), (6, Some(id(LOW_42))));
+    assert!(ready(&mut late).is_none());
+
+    drop(late);
+    store.insert(verified(BROKEN_43), None);
+    assert!(store.profile_watches.is_empty());
+  }
+
+  #[test]
+  fn lagging_change_reader_resnapshots_without_a_gap() {
+    let mut store = EventStore::with_change_capacity(Capacity::new(1).unwrap());
+    let (start, mut changes) = store.changes();
+    assert_eq!(start, 0);
+    for json in [OLD_41, HIGH_42, LOW_42] {
+      store.insert(verified(json), None);
+    }
+    assert_eq!(
+      ready(&mut changes).unwrap(),
+      Err(StreamError::Lagged { missed: 2 })
+    );
+
+    let (start, mut changes) = store.changes();
+    assert_eq!(start, 3);
+    store.insert(verified(LOW_42), Some(relay("r1")));
+    let expected = StoreChange {
+      revision: 4,
+      id: id(LOW_42),
+      relay: Some(relay("r1")),
+      outcome: outcome(false, true, false),
+    };
+    assert_eq!(ready(&mut changes).unwrap(), Ok(expected));
+    assert!(ready(&mut changes).is_none());
+  }
+
+  #[test]
+  fn registration_racing_inserts_misses_no_change() {
+    let profiles = [OLD_41, HIGH_42, LOW_42].map(verified);
+    for after in 0..30 {
+      let store = Mutex::new(EventStore::new());
+      let (start, mut changes, mut profile) = thread::scope(|scope| {
+        scope.spawn(|| {
+          for (index, event) in profiles.iter().cycle().take(30).enumerate() {
+            let relay = relay(&format!("r{index}"));
+            store.lock().unwrap().insert(event.clone(), Some(relay));
+          }
+        });
+        loop {
+          let mut store = store.lock().unwrap();
+          if store.revision() >= after {
+            let (start, changes) = store.changes();
+            break (start, changes, store.watch_profile(ALICE).unwrap());
+          }
+          drop(store);
+          thread::yield_now();
+        }
+      });
+      let store = store.into_inner().unwrap();
+
+      let mut revisions = Vec::new();
+      while let Some(change) = ready(&mut changes) {
+        revisions.push(change.unwrap().revision);
+      }
+      assert_eq!(revisions, (start + 1..=30).collect::<Vec<_>>());
+      let last = std::iter::from_fn(|| ready(&mut profile)).last().unwrap();
+      assert_eq!(view_id(&last).1, Some(id(LOW_42)));
+      assert_eq!(store.revision(), 30);
+    }
   }
 }

@@ -120,9 +120,7 @@ impl ProfileSlot {
   /// could match.
   pub fn new(pubkey: impl Into<String>) -> Result<Self, PubkeyError> {
     let pubkey = pubkey.into();
-    if !is_lower_hex(&pubkey, 64) {
-      return Err(PubkeyError);
-    }
+    check_pubkey(&pubkey)?;
     Ok(Self {
       key: (0, pubkey, String::new()),
       current: None,
@@ -180,6 +178,15 @@ pub enum ProfileUpdate {
   Unchanged(VerifiedEvent),
   /// The offered event is not a kind-0 event by this author; it is returned.
   NotThisSlot(VerifiedEvent),
+}
+
+/// Accepts only the pubkey spelling a verified event can carry.
+pub(crate) fn check_pubkey(pubkey: &str) -> Result<(), PubkeyError> {
+  if is_lower_hex(pubkey, 64) {
+    Ok(())
+  } else {
+    Err(PubkeyError)
+  }
 }
 
 /// A slot pubkey that is not 64 lowercase hex characters.
