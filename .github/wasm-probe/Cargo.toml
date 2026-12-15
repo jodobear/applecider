@@ -16,3 +16,4 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 async-stream = "0.3.6"
 lru = "0.19.2"
 nostr = { version = "0.45.8", default-features = false, features = ["std"] }
+url = "2.5.9"
