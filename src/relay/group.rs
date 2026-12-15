@@ -184,7 +184,8 @@ pub enum GroupRequestCondition {
   FirstEose,
   /// Complete after every member that was current at activation has settled.
   AllCurrentRelaysSettled,
-  /// Complete when a caller-supplied relay event predicate matches.
+  /// Complete when a caller-supplied relay event predicate matches. The
+  /// predicate also sees [`RequestEvent::UndecodableEvent`] items.
   Predicate(Arc<dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static>),
   /// Complete when any nested condition matches.
   Any(Vec<GroupRequestCondition>),

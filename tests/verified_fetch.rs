@@ -5,6 +5,7 @@ use rustic_applesauce::client::{FetchEnd, fetch_into};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
+  decode_relay_message,
 };
 use rustic_applesauce::store::EventStore;
 use rustic_applesauce::streams::{BoxStream, Driver, SendError};
@@ -28,9 +29,12 @@ use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verif
 struct Parent;
 impl rustic_applesauce::relay::ParentSignal for Parent {}
 
-/// Replies to every REQ with its events, then EOSE unless `silent`.
+/// Replies to every REQ with a notice, an unsupported AUTH frame, a broken
+/// EVENT frame for another subscription, `undecodable` broken EVENT frames for
+/// this one and its events, then EOSE unless `silent`.
 #[derive(Clone)]
 struct Script {
+  undecodable: usize,
   events: Vec<Event>,
   silent: bool,
 }
@@ -58,6 +62,17 @@ impl TypedRelaySocket for ScriptedSocket {
     let (replies, script) = (self.replies.clone(), self.script.clone());
     Box::pin(async move {
       tokio::task::yield_now().await;
+      let _ = replies.send(RelayEvent::Message(RelayMessage::Notice("slow".into())));
+      let elsewhere = format!(r#"["EVENT","elsewhere",{}]"#, lone_surrogate_note());
+      for raw in [r#"["AUTH","challenge"]"#, &elsewhere] {
+        let error = decode_relay_message(raw).unwrap_err();
+        let _ = replies.send(RelayEvent::DecodeError(error));
+      }
+      for _ in 0..script.undecodable {
+        let raw = format!(r#"["EVENT","{id}",{}]"#, lone_surrogate_note());
+        let error = decode_relay_message(&raw).unwrap_err();
+        let _ = replies.send(RelayEvent::DecodeError(error));
+      }
       for event in script.events {
         let id = id.clone();
         let _ = replies.send(RelayEvent::Message(RelayMessage::Event { id, event }));
@@ -102,10 +117,36 @@ impl RelayFactory for ScriptedFactory {
   }
 }
 
+/// NOTE_60's JSON with its content replaced by a lone surrogate escape.
+fn lone_surrogate_note() -> String {
+  let note = NOTE_60.replace(r#""content":"not a profile""#, r#""content":"\ud800""#);
+  assert_ne!(note, NOTE_60);
+  note
+}
+
+#[test]
+fn only_the_lone_surrogate_breaks_the_test_frame() {
+  let frame = |note: &str| format!(r#"["EVENT","s",{note}]"#);
+  assert!(decode_relay_message(&frame(NOTE_60)).is_ok());
+  assert!(decode_relay_message(&frame(&lone_surrogate_note())).is_err());
+}
+
 /// HIGH_42's ID with altered content.
-fn forged_high() -> Event {
+fn forged_high(content: &str) -> Event {
   let mut forged = event(HIGH_42);
-  forged.content = r#"{"name":"mallory"}"#.into();
+  forged.content = content.into();
+  forged
+}
+
+/// HIGH_42 with one signature byte changed.
+fn bad_sig_high() -> Event {
+  let mut forged = event(HIGH_42);
+  let flipped = if forged.sig.starts_with('0') {
+    "1"
+  } else {
+    "0"
+  };
+  forged.sig.replace_range(..1, flipped);
   forged
 }
 
@@ -118,13 +159,14 @@ fn seen_on(store: &EventStore, json: &str) -> Vec<String> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results() {
+async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_partial_results() {
   let (r1, r2, r3) = (
     "wss://r1.example/",
     "wss://r2.example/",
     "wss://r3.example/",
   );
-  let script = |events: &[Event], silent| Script {
+  let script = |undecodable, events: &[Event], silent| Script {
+    undecodable,
     events: events.to_vec(),
     silent,
   };
@@ -132,12 +174,20 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
     (
       r1.to_owned(),
       script(
-        &[forged_high(), event(HIGH_42), event(BOB_50), event(NOTE_60)],
+        1,
+        &[
+          forged_high(r#"{"name":"mallory"}"#),
+          forged_high("{\"name\":\"a\u{1}\"}"),
+          bad_sig_high(),
+          event(HIGH_42),
+          event(BOB_50),
+          event(NOTE_60),
+        ],
         false,
       ),
     ),
-    (r2.to_owned(), script(&[event(HIGH_42)], false)),
-    (r3.to_owned(), script(&[event(LOW_42)], true)),
+    (r2.to_owned(), script(0, &[event(HIGH_42)], false)),
+    (r3.to_owned(), script(2, &[event(LOW_42)], true)),
   ]);
   // Pool retries must not resend the timed-out request.
   let config = PoolConfig::default().with_retry_attempts(2);
@@ -166,7 +216,8 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
         r.relay.as_str(),
         r.accepted,
         r.unmatched,
-        r.invalid,
+        (r.invalid, r.id_mismatch, r.id_mismatch_control),
+        r.undecodable,
         r.is_complete(),
       )
     })
@@ -174,9 +225,9 @@ async fn fetch_credits_only_verified_matching_copies_and_keeps_partial_results()
   assert_eq!(
     counts,
     [
-      (r1, 1, 2, 1, true),
-      (r2, 1, 0, 0, true),
-      (r3, 1, 0, 0, false),
+      (r1, 1, 2, (3, 2, 1), 1, true),
+      (r2, 1, 0, (0, 0, 0), 0, true),
+      (r3, 1, 0, (0, 0, 0), 2, false),
     ]
   );
   assert!(matches!(
