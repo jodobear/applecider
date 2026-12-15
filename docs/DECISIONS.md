@@ -1,6 +1,6 @@
 # Design decisions
 
-27 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
+28 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
 
 Goal: answer question from file of events, keep same answer current over live relays. CLI, TUI, browser, Android should agree on winner and missing evidence.
 
@@ -45,11 +45,12 @@ Goal: answer question from file of events, keep same answer current over live re
 | 25 | Preserve relevant TypeScript behavior with fixtures; document intentional deviations. | Protocol knowledge survives Rust API changes. |
 | 26 | Core-first end-to-end slices. First proposed slice fetches/watches one profile in minimal CLI. | Exercise whole path before expanding layers. |
 
-## Profiles
+## Profiles and store
 
 | ID | Agreement | Reason |
 |---|---|---|
 | 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
+| 28 | The store holds a bounded number of events (65,536 by default). Past it, the earliest-stored events are evicted with their sightings, regardless of `created_at`. A current profile someone is watching is never evicted; evicting an unwatched one clears its author's slot but keeps its rank, so an older profile cannot become current again (ranks are kept for as many authors as the capacity). When only watched profiles remain, the new event is dropped and reported. | Relay input cannot exhaust memory or fill the store with profiles that never leave, watched profiles stay put, and eviction cannot roll a profile back while its rank is kept. |
 
 ## Clarifications and open choices
 

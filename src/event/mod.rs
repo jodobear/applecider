@@ -8,7 +8,7 @@ pub(crate) use verified::is_lower_hex;
 pub use verified::{VerifiedEvent, VerifyError, VerifyErrorKind};
 
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,9 +31,12 @@ pub type ReplaceKey = (u64, String, String);
 
 /// Orders events newest-first with the NIP-01 lower-ID tie break.
 pub fn compare_events_newest_first(a: &Event, b: &Event) -> Ordering {
-  b.created_at
-    .cmp(&a.created_at)
-    .then_with(|| a.id.cmp(&b.id))
+  replacement_rank(a).cmp(&replacement_rank(b))
+}
+
+/// Returns `event`'s place in NIP-01 replacement order: the lower rank wins.
+pub(crate) fn replacement_rank(event: &Event) -> (Reverse<u64>, &str) {
+  (Reverse(event.created_at), &event.id)
 }
 
 /// Returns whether `candidate` wins the NIP-01 replacement ordering.
