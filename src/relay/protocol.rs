@@ -10,6 +10,7 @@ use crate::transport::connection::{
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use serde::de::{Deserializer as _, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -489,10 +490,10 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
-  /// An `EVENT` frame failed to decode while this request was active. A frame
-  /// that is valid JSON counts only for the subscription it names. One that is
-  /// not, such as an event with a lone surrogate escape, names none and reaches
-  /// every request on the connection.
+  /// An `EVENT` frame failed to decode while this request was active, such as
+  /// an event with a lone surrogate escape. A frame counts only for the
+  /// subscription it names; one with no readable string subscription id
+  /// reaches every request on the connection.
   UndecodableEvent(Nip01DecodeError),
 }
 
@@ -575,24 +576,38 @@ pub enum RelayOperationError<P> {
   ReplyViewExhausted,
 }
 
-/// Returns whether a frame that failed to decode is an `EVENT` frame that may
-/// belong to subscription `id`. A frame that is not valid JSON for this
-/// decoder, such as one with a lone surrogate escape, is matched by its label
-/// text alone.
+/// Returns whether a frame that failed to decode is an `EVENT` frame that
+/// names subscription `id` or names none.
 fn undecodable_event_for(raw: &str, id: &str) -> bool {
-  match serde_json::from_str::<Value>(raw) {
-    Ok(Value::Array(values)) => {
-      let label = values.first().and_then(Value::as_str);
-      let target = values.get(1).and_then(Value::as_str);
-      label == Some("EVENT") && target.is_none_or(|target| target == id)
+  let (label, target) = frame_head(raw);
+  label.as_deref() == Some("EVENT") && target.is_none_or(|target| target == id)
+}
+
+/// Reads a frame's label and string subscription id. Parsing stops after
+/// them, so a frame broken later, such as by a lone surrogate escape in the
+/// event, still yields both.
+fn frame_head(raw: &str) -> (Option<String>, Option<String>) {
+  struct Head<'a>(&'a mut (Option<String>, Option<String>));
+
+  impl<'de> Visitor<'de> for Head<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("a relay message array")
     }
-    Ok(_) => false,
-    Err(_) => {
-      let json_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
-      let rest = raw.trim_start_matches(json_space).strip_prefix('[');
-      rest.is_some_and(|rest| rest.trim_start_matches(json_space).starts_with("\"EVENT\""))
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+      self.0.0 = seq.next_element()?;
+      let target: Option<Value> = seq.next_element()?;
+      self.0.1 = target.and_then(|target| target.as_str().map(str::to_owned));
+      Ok(())
     }
   }
+
+  let mut head = (None, None);
+  // The error for the unread rest of the frame is expected.
+  let _ = serde_json::Deserializer::from_str(raw).deserialize_seq(Head(&mut head));
+  head
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -1519,16 +1534,18 @@ mod tests {
   fn undecodable_event_frames_count_for_the_subscription_they_name() {
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
-      r#"["EVENT","other",{"content":"\ud800"}]"#,
       " [ \"EVENT\" ,",
       "[\n\"EVENT\"",
       r#"["EVENT","s",{"kind":"1"}]"#,
-      r#"["\u0045VENT","s",{}]"#,
+      r#"["\u0045VENT","s",{"content":"\ud800"}]"#,
       r#"["EVENT"]"#,
+      r#"["EVENT",5,{}]"#,
+      r#"["EVENT","\ud800",{}]"#,
     ] {
       assert!(undecodable_event_for(raw, "s"), "{raw}");
     }
     for raw in [
+      r#"["EVENT","other",{"content":"\ud800"}]"#,
       r#"["EVENT","other",{"kind":"1"}]"#,
       r#"["AUTH","c"]"#,
       r#"["EVENTS","s"]"#,

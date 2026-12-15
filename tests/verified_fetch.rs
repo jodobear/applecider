@@ -29,8 +29,9 @@ use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, OLD_41, event, id, verif
 struct Parent;
 impl rustic_applesauce::relay::ParentSignal for Parent {}
 
-/// Replies to every REQ with a notice, an unsupported AUTH frame, `undecodable`
-/// broken EVENT frames and its events, then EOSE unless `silent`.
+/// Replies to every REQ with a notice, an unsupported AUTH frame, a broken
+/// EVENT frame for another subscription, `undecodable` broken EVENT frames for
+/// this one and its events, then EOSE unless `silent`.
 #[derive(Clone)]
 struct Script {
   undecodable: usize,
@@ -62,8 +63,11 @@ impl TypedRelaySocket for ScriptedSocket {
     Box::pin(async move {
       tokio::task::yield_now().await;
       let _ = replies.send(RelayEvent::Message(RelayMessage::Notice("slow".into())));
-      let auth = decode_relay_message(r#"["AUTH","challenge"]"#).unwrap_err();
-      let _ = replies.send(RelayEvent::DecodeError(auth));
+      let elsewhere = format!(r#"["EVENT","elsewhere",{}]"#, lone_surrogate_note());
+      for raw in [r#"["AUTH","challenge"]"#, &elsewhere] {
+        let error = decode_relay_message(raw).unwrap_err();
+        let _ = replies.send(RelayEvent::DecodeError(error));
+      }
       for _ in 0..script.undecodable {
         let raw = format!(r#"["EVENT","{id}",{}]"#, lone_surrogate_note());
         let error = decode_relay_message(&raw).unwrap_err();

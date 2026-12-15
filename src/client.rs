@@ -44,8 +44,9 @@ pub struct RelayFetch<E> {
   /// guide lesson 47).
   pub id_mismatch_control: usize,
   /// `EVENT` frames for this request that failed to decode, such as an event
-  /// with a lone surrogate escape. A frame that is not valid JSON names no
-  /// subscription, so the relay's other active requests count it too.
+  /// with a lone surrogate escape. A frame with no readable string
+  /// subscription id names none, so the relay's other active requests count it
+  /// too.
   pub undecodable: usize,
 }
 
