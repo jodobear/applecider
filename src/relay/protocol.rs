@@ -10,7 +10,7 @@ use crate::transport::connection::{
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use serde::de::{Deserializer as _, SeqAccess, Visitor};
+use serde::de::{Deserializer as _, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -490,9 +490,9 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
-  /// An `EVENT` frame naming this request's subscription failed to decode, such
-  /// as an event with a lone surrogate escape. A broken frame with no readable
-  /// string subscription id names no request and is not reported.
+  /// A `["EVENT", id, event]` frame for this request whose event failed to
+  /// decode, such as one with a lone surrogate escape. Malformed frames, and
+  /// broken frames for other subscriptions, are not reported.
   UndecodableEvent(Nip01DecodeError),
 }
 
@@ -575,37 +575,36 @@ pub enum RelayOperationError<P> {
   ReplyViewExhausted,
 }
 
-/// Returns whether a frame that failed to decode is an `EVENT` frame naming
-/// subscription `id`.
+/// Returns whether a frame that failed to decode has the shape
+/// `["EVENT", id, event]`, so only its event was unreadable.
 fn undecodable_event_for(raw: &str, id: &str) -> bool {
-  let (label, target) = frame_head(raw);
-  label.as_deref() == Some("EVENT") && target.as_deref() == Some(id)
+  event_frame_target(raw).as_deref() == Some(id)
 }
 
-/// Reads a frame's label and string subscription id. Parsing stops after
-/// them, so a frame broken later, such as by a lone surrogate escape in the
-/// event, still yields both.
-fn frame_head(raw: &str) -> (Option<String>, Option<String>) {
-  struct Head<'a>(&'a mut (Option<String>, Option<String>));
+/// Returns the subscription id of a frame shaped `["EVENT", id, event]`. The
+/// event is skipped unread, so a frame whose event cannot be decoded, such as
+/// one with a lone surrogate escape, still yields its id.
+fn event_frame_target(raw: &str) -> Option<String> {
+  struct Frame;
 
-  impl<'de> Visitor<'de> for Head<'_> {
-    type Value = ();
+  impl<'de> Visitor<'de> for Frame {
+    type Value = Option<String>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str("a relay message array")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-      self.0.0 = seq.next_element()?;
-      self.0.1 = seq.next_element()?;
-      Ok(())
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+      let label: Option<String> = seq.next_element()?;
+      let target: Option<String> = seq.next_element()?;
+      let event = seq.next_element::<IgnoredAny>()?.is_some();
+      let extra = seq.next_element::<IgnoredAny>()?.is_some();
+      Ok(target.filter(|_| label.as_deref() == Some("EVENT") && event && !extra))
     }
   }
 
-  let mut head = (None, None);
-  // The error for the unread rest of the frame is expected.
-  let _ = serde_json::Deserializer::from_str(raw).deserialize_seq(Head(&mut head));
-  head
+  let frame = serde_json::Deserializer::from_str(raw).deserialize_seq(Frame);
+  frame.ok().flatten()
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -1529,16 +1528,19 @@ mod tests {
   use tokio::sync::mpsc;
 
   #[test]
-  fn only_broken_event_frames_naming_the_subscription_count() {
+  fn only_event_frames_for_the_subscription_with_a_broken_event_count() {
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
-      " [ \"EVENT\" , \"s\" ,",
-      r#"["EVENT","s",{"kind":"1"}]"#,
+      r#" [ "EVENT" , "s" , {"kind":"1"} ] "#,
       r#"["\u0045VENT","s",{"content":"\ud800"}]"#,
     ] {
       assert!(undecodable_event_for(raw, "s"), "{raw}");
     }
     for raw in [
+      r#"["COUNT","s",{"count":1}]"#,
+      r#"["EVENT","s"]"#,
+      r#"["EVENT","s",{},{"extra":1}]"#,
+      r#"["EVENT","s",{"content":"\ud800"}"#,
       r#"["EVENT"]"#,
       r#"["EVENT",5,{}]"#,
       r#"["EVENT","\ud800",{}]"#,

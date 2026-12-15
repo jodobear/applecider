@@ -146,7 +146,7 @@ async fn discover_relays(
       Ok(RequestEvent::UndecodableEvent(error)) => {
         println!("[discovery] undecodable EVENT: {}", error.error)
       }
-      Ok(_) => {}
+      Ok(other) => println!("[discovery] unhandled: {other:?}"),
       Err(error) => println!("[discovery] error: {error:?}"),
     }
   }

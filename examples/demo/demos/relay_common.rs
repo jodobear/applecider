@@ -57,7 +57,7 @@ where
           Ok(RequestEvent::UndecodableEvent(error)) => {
             println!("[req {at}] {host} undecodable EVENT: {}", error.error)
           }
-          Ok(_) => {}
+          Ok(other) => println!("[req {at}] {host} unhandled: {other:?}"),
           Err(error) => println!("[req {at}] {host} error: {error:?}"),
         }
       }
