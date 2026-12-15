@@ -26,8 +26,11 @@ pub struct RelayFetch<E> {
   pub relay: RelayIdentity,
   /// How the request ended, or `None` if its view ended without a terminal.
   pub end: Option<FetchEnd<E>>,
-  /// Verified events matching the filters, including ones already stored.
+  /// Verified events matching the filters that the store kept, including
+  /// ones already stored.
   pub accepted: usize,
+  /// Verified events matching the filters that the full store dropped.
+  pub dropped: usize,
   /// Events outside the request filters. They are not verified or stored.
   pub unmatched: usize,
   /// Events matching the filters that failed verification.
@@ -45,7 +48,7 @@ pub enum FetchEnd<E> {
     message: String,
   },
   /// The request failed, for example by timeout. The relay may hold events
-  /// it did not send; events accepted before the failure stay stored.
+  /// it did not send; events accepted before the failure stay in the store.
   Failed(E),
 }
 
@@ -62,8 +65,11 @@ impl<E> RelayFetch<E> {
     }
     match VerifiedEvent::try_from(event) {
       Ok(event) => {
-        self.accepted += 1;
-        store.insert(event, Some(self.relay.clone()));
+        if store.insert(event, Some(self.relay.clone())).dropped {
+          self.dropped += 1;
+        } else {
+          self.accepted += 1;
+        }
       }
       Err(_) => self.invalid += 1,
     }
@@ -79,8 +85,8 @@ impl<E> RelayFetch<E> {
 /// event as it arrives.
 ///
 /// The store stays within its capacity, but a relay can still insert valid
-/// matching events until the timeout and so evict older non-current ones.
-/// Pin `authors` or `ids` in `filters` when the relay is untrusted.
+/// matching events until the timeout and so evict older unwatched ones. Pin
+/// `authors` or `ids` in `filters` when the relay is untrusted.
 ///
 /// # Panics
 ///
@@ -97,6 +103,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
       relay: relay.identity().clone(),
       end: None,
       accepted: 0,
+      dropped: 0,
       unmatched: 0,
       invalid: 0,
     })
@@ -117,4 +124,37 @@ pub async fn fetch_into<S: TypedRelaySocket>(
     }
   }
   reports
+}
+
+#[cfg(test)]
+mod tests {
+  use super::RelayFetch;
+  use crate::event::Filter;
+  use crate::fixtures::{ALICE, NOTE_60, OLD_41, event, verified};
+  use crate::relay::RelayIdentity;
+  use crate::store::EventStore;
+  use crate::streams::Capacity;
+
+  #[test]
+  fn events_the_full_store_drops_are_not_accepted() {
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(1).unwrap());
+    let _view = store.watch_profile(ALICE).unwrap();
+    store.insert(verified(OLD_41), None);
+    let filters: [Filter; 1] =
+      [serde_json::from_value(serde_json::json!({ "authors": [ALICE] })).unwrap()];
+    let mut report = RelayFetch::<()> {
+      relay: RelayIdentity::try_new("wss://r1.example").unwrap(),
+      end: None,
+      accepted: 0,
+      dropped: 0,
+      unmatched: 0,
+      invalid: 0,
+    };
+
+    for json in [OLD_41, NOTE_60] {
+      report.ingest(&mut store, &filters, event(json));
+    }
+    assert_eq!((report.accepted, report.dropped), (1, 1));
+    assert_eq!(store.len(), 1);
+  }
 }
