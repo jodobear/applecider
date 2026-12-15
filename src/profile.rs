@@ -107,8 +107,8 @@ impl std::error::Error for ProfileError {
 /// [`ProfileSlot::content`] then returns the error. A caller that wants to
 /// keep showing an older readable profile can retain the losing event that
 /// every [`ProfileUpdate`] except a first fill returns, and mark it stale. An
-/// [`EventStore`](crate::store::EventStore) lists them through
-/// [`profiles_of`](crate::store::EventStore::profiles_of).
+/// [`EventStore`](crate::store::EventStore) lists the author's profiles it
+/// still holds through [`profiles_of`](crate::store::EventStore::profiles_of).
 #[derive(Debug, Clone)]
 pub struct ProfileSlot {
   key: ReplaceKey,

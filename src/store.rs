@@ -76,7 +76,10 @@ impl ProfileIds {
   }
 
   fn remove(&mut self, event: &Event) {
-    let Some(ids) = self.0.get_mut(&event.pubkey).filter(|_| event.kind == 0) else {
+    if event.kind != 0 {
+      return;
+    }
+    let Some(ids) = self.0.get_mut(&event.pubkey) else {
       return;
     };
     ids.remove(&owned_rank(event));
@@ -425,18 +428,25 @@ impl EventStore {
   }
 
   /// Returns the stored profile events of lowercase hex `pubkey`, best first
-  /// in NIP-01 replacement order, so the current profile comes first while it
-  /// is stored.
+  /// in NIP-01 replacement order. Any other spelling of the key yields none.
   ///
   /// When the current profile's content is unreadable, a caller can show an
   /// older readable one from this list, marked stale. The store never
-  /// substitutes one (decision 27).
+  /// substitutes one (decision 27). Compare with [`profile`](Self::profile)
+  /// to find the current one: after it is evicted, the list can start with a
+  /// profile the store will not make current.
   pub fn profiles_of<'a>(
     &'a self,
     pubkey: &str,
   ) -> impl Iterator<Item = &'a VerifiedEvent> + use<'a> {
     let ids = self.profile_ids.0.get(pubkey).into_iter().flatten();
-    ids.map(|(_, id)| &self.events[id].event)
+    ids.map(|(_, id)| {
+      &self
+        .events
+        .get(id)
+        .expect("indexed profiles are stored")
+        .event
+    })
   }
 
   /// Returns the number of stored events.
