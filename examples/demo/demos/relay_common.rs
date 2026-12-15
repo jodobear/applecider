@@ -54,6 +54,9 @@ where
             println!("[req {at}] {host} EOSE");
           }
           Ok(RequestEvent::Closed { message }) => println!("[req {at}] {host} CLOSED: {message}"),
+          Ok(RequestEvent::UndecodableEvent(error)) => {
+            println!("[req {at}] {host} undecodable EVENT: {}", error.error)
+          }
           Ok(_) => {}
           Err(error) => println!("[req {at}] {host} error: {error:?}"),
         }

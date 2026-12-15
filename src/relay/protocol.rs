@@ -489,9 +489,10 @@ pub enum RequestEvent {
   Eose,
   /// The relay closed the request with its reason.
   Closed { message: String },
-  /// An `EVENT` frame on this request's connection failed to decode after
-  /// the request activated, possibly before its REQ was sent. It names no subscription, so it may belong to
-  /// another request on the same relay.
+  /// An `EVENT` frame failed to decode while this request was active. A frame
+  /// that is valid JSON counts only for the subscription it names. One that is
+  /// not, such as an event with a lone surrogate escape, names none and reaches
+  /// every request on the connection.
   UndecodableEvent(Nip01DecodeError),
 }
 
@@ -574,12 +575,24 @@ pub enum RelayOperationError<P> {
   ReplyViewExhausted,
 }
 
-/// Returns whether a frame that failed to decode is labeled `EVENT`. Reads the
-/// text, so a frame that is not valid JSON for this decoder, such as one with
-/// a lone surrogate escape, still counts.
-fn labeled_event(raw: &str) -> bool {
-  let rest = raw.trim_start().strip_prefix('[');
-  rest.is_some_and(|rest| rest.trim_start().starts_with("\"EVENT\""))
+/// Returns whether a frame that failed to decode is an `EVENT` frame that may
+/// belong to subscription `id`. A frame that is not valid JSON for this
+/// decoder, such as one with a lone surrogate escape, is matched by its label
+/// text alone.
+fn undecodable_event_for(raw: &str, id: &str) -> bool {
+  match serde_json::from_str::<Value>(raw) {
+    Ok(Value::Array(values)) => {
+      let label = values.first().and_then(Value::as_str);
+      let target = values.get(1).and_then(Value::as_str);
+      label == Some("EVENT") && target.is_none_or(|target| target == id)
+    }
+    Ok(_) => false,
+    Err(_) => {
+      let json_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+      let rest = raw.trim_start_matches(json_space).strip_prefix('[');
+      rest.is_some_and(|rest| rest.trim_start_matches(json_space).starts_with("\"EVENT\""))
+    }
+  }
 }
 
 /// A nonfatal relay-wide diagnostic emitted independently of operations.
@@ -1194,7 +1207,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Closed { message });
               return;
             }
-            RelayEvent::DecodeError(error) if labeled_event(&error.raw) => {
+            RelayEvent::DecodeError(error) if undecodable_event_for(&error.raw, &operation_id) => {
               yield Ok(RequestEvent::UndecodableEvent(error));
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
@@ -1503,22 +1516,28 @@ mod tests {
   use tokio::sync::mpsc;
 
   #[test]
-  fn only_frames_labeled_event_count_as_undecodable_events() {
+  fn undecodable_event_frames_count_for_the_subscription_they_name() {
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
+      r#"["EVENT","other",{"content":"\ud800"}]"#,
       " [ \"EVENT\" ,",
-      "[\n\"EVENT\"]",
+      "[\n\"EVENT\"",
+      r#"["EVENT","s",{"kind":"1"}]"#,
+      r#"["\u0045VENT","s",{}]"#,
+      r#"["EVENT"]"#,
     ] {
-      assert!(labeled_event(raw), "{raw}");
+      assert!(undecodable_event_for(raw, "s"), "{raw}");
     }
     for raw in [
+      r#"["EVENT","other",{"kind":"1"}]"#,
       r#"["AUTH","c"]"#,
       r#"["EVENTS","s"]"#,
+      "\u{a0}[\"EVENT\",",
       "EVENT",
       "not json",
       "",
     ] {
-      assert!(!labeled_event(raw), "{raw}");
+      assert!(!undecodable_event_for(raw, "s"), "{raw}");
     }
   }
 

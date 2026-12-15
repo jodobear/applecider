@@ -143,6 +143,9 @@ async fn discover_relays(
       }
       Ok(RequestEvent::Eose) => break,
       Ok(RequestEvent::Closed { message }) => println!("[discovery] CLOSED: {message}"),
+      Ok(RequestEvent::UndecodableEvent(error)) => {
+        println!("[discovery] undecodable EVENT: {}", error.error)
+      }
       Ok(_) => {}
       Err(error) => println!("[discovery] error: {error:?}"),
     }
