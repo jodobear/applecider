@@ -8,6 +8,7 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 |---|---|
 | Domain values | [event/mod.rs](../src/event/mod.rs): `Event`, `Filter`, replacement keys, newest-first ordering with lower-ID tie-break. `Filter::matches` ignores history limit. |
 | Verification | [verified.rs](../src/event/verified.rs): `VerifiedEvent::try_from(Event)` rejects non-lowercase or wrong-length hex, off-curve keys, kinds above 65535 and empty tags, then recomputes the ID and verifies the signature. Fields stay private and unchanged; no unchecked constructor or deserialization. `VerifyError` returns the rejected event with the failed check. Request filters remain the caller's check. |
+| Profiles | [profile.rs](../src/profile.rs): `ProfileSlot` keeps one author's current kind-0 `VerifiedEvent` using `replace_key` and `candidate_wins`, returning displaced events. `ProfileContent` parses content separately, keeping unknown fields. No store or network ingestion yet. |
 | Streams | [streams/](../src/streams/mod.rs): `Source`, `Sender`, `Duplex`, lazy `OperationSpec`/`Operation`, bounded views, sharing, operators, driver/shutdown contracts. |
 | Transport | [connection.rs](../src/transport/connection.rs): demand, lifecycle, command admission, cooldown, teardown. [websocket.rs](../src/transport/websocket.rs): finite WebSocket sessions. |
 | Relay protocol | [protocol.rs](../src/relay/protocol.rs): NIP-01 codecs, capabilities, live subscriptions, finite requests, publication acknowledgments, parent events. |
@@ -104,7 +105,7 @@ Browser: start local watch, render cached answer, run finite fetch concurrently.
 3. Check shape/limits and exact filter. Recompute ID from canonical NIP-01 UTF-8 JSON array `[0, pubkey, created_at, kind, tags, content]`, verify signature with [rust-nostr](https://github.com/nostrdevkit/nostr/blob/90a84d4ed808071b297167f70c5cf044db0d1efd/nostr/src/event/mod.rs#L180-L200). Only checked conversion creates private-field `VerifiedEvent`; no unchecked deserialization/mutation.
    Preserve strings, Unicode, tag order, empty slots, duplicates, unknown valid kinds. Treat embedded JSON/encrypted content as opaque strings. Same verification library/rules for file, JSON or future negotiated ingress.
 4. Store owner commits event, winner, affected indexes, per-ID sighting together. Later honest duplicate can add source without changing profile content.
-5. Model parses separate typed view. Malformed signed content differs from verification failure or fetch timeout. Fallback for unreadable winning profile remains open.
+5. Model parses separate typed view. Malformed signed content differs from verification failure or fetch timeout. Unreadable winning profile stays current and reports a parse error (decision 27).
 6. Client reports each relay's completion/uncertainty. EOSE settles one relay's history boundary; live view continues.
 
 ### Proposed snapshot/watch contract

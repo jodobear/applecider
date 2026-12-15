@@ -4,6 +4,7 @@
 
 mod verified;
 
+pub(crate) use verified::is_lower_hex;
 pub use verified::{VerifiedEvent, VerifyError, VerifyErrorKind};
 
 use serde::{Deserialize, Serialize};

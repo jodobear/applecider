@@ -1,6 +1,6 @@
 # Design decisions
 
-26 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
+27 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
 
 Goal: answer question from file of events, keep same answer current over live relays. CLI, TUI, browser, Android should agree on winner and missing evidence.
 
@@ -45,12 +45,18 @@ Goal: answer question from file of events, keep same answer current over live re
 | 25 | Preserve relevant TypeScript behavior with fixtures; document intentional deviations. | Protocol knowledge survives Rust API changes. |
 | 26 | Core-first end-to-end slices. First proposed slice fetches/watches one profile in minimal CLI. | Exercise whole path before expanding layers. |
 
+## Profiles
+
+| ID | Agreement | Reason |
+|---|---|---|
+| 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
+
 ## Clarifications and open choices
 
 - Package name remains `rustic-applesauce`, matching [existing manifest](../Cargo.toml). Extracted crate publication names undecided.
 - NIP-65 outbox means author's relay list under decision 16. Durable outbox means queued outgoing publications under decision 18. Independent meanings.
 - Store watch may observe changes from importer/network task; watch itself starts no network work. Client watch may own both local observation and network demand.
 - Proposed optional wire profile: JSON remains default and sole current representation. A versioned per-connection alternative needs measurements and must preserve signed fields, event identity, verification, outcomes, authorization, public compatibility. [Architecture](ARCHITECTURE.md#proposed-wire-representation) owns boundaries/evaluation. No profile selected or implementation scheduled.
-- Deferred: cache lifetimes, routing weights, queue sizes, sharing optimizations, database, bindings, stable API names, release date. Unreadable profile-winner fallback and expired-winner rank also open.
+- Deferred: cache lifetimes, routing weights, queue sizes, sharing optimizations, database, bindings, stable API names, release date. Expired-winner rank also open.
 
 Future change names affected decision, motivating case, updated example/regression proof. Implementation order belongs to task planning, not this log.

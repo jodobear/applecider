@@ -2,7 +2,7 @@
 
 Idiomatic Rust library for Nostr relay work as lazy async streams on Tokio. Package `rustic-applesauce`, import `rustic_applesauce`.
 
-Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. Stores, network ingestion of verified events, profiles, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
+Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. Stores, network ingestion of verified events, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
 
 ## Current API
 
