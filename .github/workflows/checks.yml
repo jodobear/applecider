@@ -66,9 +66,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
       - name: Check portable modules
         run: cargo check --locked --manifest-path .github/wasm-probe/Cargo.toml --target wasm32-unknown-unknown
-      # Keep this version equal to wasm-bindgen in .github/wasm-probe/Cargo.lock.
+      # The runner must match the wasm-bindgen version in the probe's lock file.
       - name: Install wasm-bindgen test runner
-        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' .github/wasm-probe/Cargo.lock)
+          test -n "$version" || { echo "wasm-bindgen is missing from .github/wasm-probe/Cargo.lock"; exit 1; }
+          cargo install wasm-bindgen-cli --version "$version" --locked
       # The runner image provides Chrome and a matching chromedriver. Doctests
       # name the main crate, which the probe is not, so run only unit tests.
       - name: Run verification tests in headless Chrome
