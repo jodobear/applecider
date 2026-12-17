@@ -26,21 +26,46 @@ pub enum StreamError {
 
 /// Error returned when constructing a bounded stream primitive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CapacityError {
+  /// A broadcast buffer exceeds the supported eager-allocation bound.
+  TooLarge { max: usize },
   /// Bounded primitives require room for at least one value.
   Zero,
 }
 
-/// Validated non-zero capacity for bounded queues and fan-out sources.
+/// Validated non-zero retention capacity.
+///
+/// Broadcast buffers additionally require [`Capacity::for_channel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity(NonZeroUsize);
 
 impl Capacity {
-  /// Validates a public capacity before it reaches a channel constructor.
+  /// Largest supported broadcast buffer, before power-of-two rounding.
+  ///
+  /// Bounds eager slot allocation on native and WASM targets. This is not a
+  /// memory guarantee for arbitrary item sizes or a limit on lazy retention.
+  pub const MAX_CHANNEL: usize = 1 << 20;
+
+  /// Validates non-zero retention without imposing a channel allocation limit.
   pub fn new(value: usize) -> Result<Self, CapacityError> {
     NonZeroUsize::new(value)
       .map(Self)
       .ok_or(CapacityError::Zero)
+  }
+
+  /// Validates a broadcast capacity without allocating its buffer.
+  ///
+  /// Returns [`CapacityError::Zero`] for zero or [`CapacityError::TooLarge`]
+  /// above [`Self::MAX_CHANNEL`]. Unrelated retention uses [`Self::new`].
+  pub fn for_channel(value: usize) -> Result<Self, CapacityError> {
+    let capacity = Self::new(value)?;
+    if value > Self::MAX_CHANNEL {
+      return Err(CapacityError::TooLarge {
+        max: Self::MAX_CHANNEL,
+      });
+    }
+    Ok(capacity)
   }
 
   /// Returns the validated capacity.
@@ -84,7 +109,10 @@ impl std::error::Error for StreamError {}
 
 impl fmt::Display for CapacityError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("capacity must be non-zero")
+    match self {
+      Self::Zero => f.write_str("capacity must be non-zero"),
+      Self::TooLarge { max } => write!(f, "broadcast capacity must not exceed {max}"),
+    }
   }
 }
 
@@ -129,6 +157,22 @@ mod tests {
   fn zero_capacity_is_rejected_without_panicking() {
     assert_eq!(Capacity::new(0), Err(CapacityError::Zero));
     assert_eq!(Capacity::new(1).map(Capacity::get), Ok(1));
+  }
+
+  #[test]
+  fn oversize_config_fails_before_allocation() {
+    let max = Capacity::MAX_CHANNEL;
+    assert_eq!(Capacity::for_channel(0), Err(CapacityError::Zero));
+    for value in [1, max] {
+      assert_eq!(Capacity::for_channel(value).map(Capacity::get), Ok(value));
+    }
+    for value in [max + 1, usize::MAX] {
+      assert_eq!(
+        Capacity::for_channel(value),
+        Err(CapacityError::TooLarge { max })
+      );
+    }
+    assert_eq!(Capacity::new(usize::MAX).map(Capacity::get), Ok(usize::MAX));
   }
 
   #[test]

@@ -15,7 +15,7 @@
 use crate::event::{Event, VerifiedEvent, replacement_rank};
 use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
-use crate::streams::{BoxStream, Capacity, Latest, Multicast, StreamError};
+use crate::streams::{BoxStream, Capacity, CapacityError, Latest, Multicast, StreamError};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -226,9 +226,13 @@ impl EventStore {
   ///
   /// Tokio's broadcast channel rounds `capacity` up to a power of two, so a
   /// reader can fall that far behind before it lags.
-  pub fn with_change_capacity(mut self, capacity: Capacity) -> Self {
-    self.changes = Multicast::new(capacity.get());
-    self
+  ///
+  /// Invalid capacity leaves the store and existing views unchanged.
+  /// Returns [`CapacityError`] unless `capacity` is in
+  /// 1..=[`Capacity::MAX_CHANNEL`]. Event retention is independent.
+  pub fn set_change_capacity(&mut self, capacity: usize) -> Result<(), CapacityError> {
+    self.changes = Multicast::try_new(capacity)?;
+    Ok(())
   }
 
   /// Inserts `event`, crediting `relay` when it came from one.
@@ -697,8 +701,29 @@ mod tests {
   }
 
   #[test]
+  fn invalid_change_capacity_preserves_state_and_views() {
+    let mut store = EventStore::new();
+    assert!(store.is_empty());
+    store.insert(verified(OLD_41), None, NOW);
+    let (_, mut changes) = store.changes();
+    for capacity in [0, Capacity::MAX_CHANNEL + 1, usize::MAX] {
+      assert!(store.set_change_capacity(capacity).is_err());
+      assert_eq!(store.revision(), 1);
+      assert_eq!(store.len(), 1);
+      assert!(!store.is_empty());
+      assert!(store.get(&id(OLD_41)).is_some());
+    }
+    store.insert(verified(HIGH_42), None, NOW);
+    assert_eq!(ready(&mut changes).unwrap().unwrap().revision, 2);
+    assert!(ready(&mut changes).is_none());
+    store.set_change_capacity(1).unwrap();
+    assert_eq!(changes.next().now_or_never(), Some(None));
+  }
+
+  #[test]
   fn lagging_change_reader_resnapshots_without_a_gap() {
-    let mut store = EventStore::new().with_change_capacity(Capacity::new(1).unwrap());
+    let mut store = EventStore::new();
+    store.set_change_capacity(1).unwrap();
     let (start, mut changes) = store.changes();
     assert_eq!(start, 0);
     for json in [OLD_41, HIGH_42, LOW_42] {

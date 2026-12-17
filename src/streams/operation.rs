@@ -115,6 +115,10 @@ impl<T, E, L> OperationSpec<T, E, L> {
   }
 
   /// Shares one bounded child execution while subscriber demand overlaps.
+  ///
+  /// # Panics
+  ///
+  /// Panics unless `capacity` is in 1..=[`crate::streams::Capacity::MAX_CHANNEL`].
   pub fn share(self, capacity: usize) -> SharedOperationSpec<T, E>
   where
     T: Clone + Send + 'static,

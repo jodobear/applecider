@@ -54,7 +54,7 @@ impl<T> Clone for Multicast<T> {
 impl<T: Clone + Send + 'static> Multicast<T> {
   /// Tries to create a source retaining `capacity` values per subscriber.
   pub fn try_new(capacity: usize) -> Result<Self, CapacityError> {
-    let capacity = Capacity::new(capacity)?;
+    let capacity = Capacity::for_channel(capacity)?;
     let (sender, _) = broadcast::channel(capacity.get());
     Ok(Self { sender })
   }
@@ -63,9 +63,9 @@ impl<T: Clone + Send + 'static> Multicast<T> {
   ///
   /// # Panics
   ///
-  /// Panics if `capacity` is zero.
+  /// Panics if `capacity` is zero or exceeds [`Capacity::MAX_CHANNEL`].
   pub(crate) fn new(capacity: usize) -> Self {
-    Self::try_new(capacity).expect("multicast capacity must be non-zero")
+    Self::try_new(capacity).expect("multicast capacity must be within the broadcast limit")
   }
 
   /// Publishes a value, returning how many subscribers it reached.
@@ -180,7 +180,7 @@ impl<T: Clone + Send + 'static> Replay<T> {
   /// Tries to create a replay source with bounded retained and live buffers.
   pub fn try_new(depth: usize, live_capacity: usize) -> Result<Self, CapacityError> {
     let depth = Capacity::new(depth)?;
-    let live_capacity = Capacity::new(live_capacity)?;
+    let live_capacity = Capacity::for_channel(live_capacity)?;
     let (live, _) = broadcast::channel(live_capacity.get());
     Ok(Self {
       inner: Arc::new(ReplayInner {
@@ -199,9 +199,11 @@ impl<T: Clone + Send + 'static> Replay<T> {
   ///
   /// # Panics
   ///
-  /// Panics if `depth` or `live_capacity` is zero.
+  /// Panics if `depth` is zero or `live_capacity` is outside
+  /// 1..=[`Capacity::MAX_CHANNEL`].
   pub(crate) fn new(depth: usize, live_capacity: usize) -> Self {
-    Self::try_new(depth, live_capacity).expect("replay capacities must be non-zero")
+    Self::try_new(depth, live_capacity)
+      .expect("replay depth must be non-zero and live capacity within the broadcast limit")
   }
 
   /// Publishes a value, retaining it and returning how many subscribers it reached.
@@ -236,6 +238,17 @@ mod tests {
   use super::super::{CapacityError, Source, StreamError, strict_on_lag};
   use super::{Latest, Multicast, Replay};
   use futures_util::StreamExt;
+
+  #[test]
+  fn broadcast_limits_leave_replay_retention_independent() {
+    use super::Capacity;
+    for value in [0, Capacity::MAX_CHANNEL + 1, usize::MAX] {
+      let error = Capacity::for_channel(value).unwrap_err();
+      assert_eq!(Multicast::<u8>::try_new(value).err(), Some(error));
+      assert_eq!(Replay::<u8>::try_new(usize::MAX, value).err(), Some(error));
+    }
+    assert!(Replay::<u8>::try_new(usize::MAX, 1).is_ok());
+  }
 
   #[test]
   fn multicast_rejects_zero_capacity_without_unwinding() {
