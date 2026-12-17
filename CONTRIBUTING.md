@@ -22,6 +22,12 @@ Keep implementation, regression tests and relevant docs together when establishi
 
 Soft budget of **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split or PR size cap. Deletions, prose, generated output and lockfiles still need review. Keep a fix with its evidence.
 
+## API compatibility
+
+Before `0.5.0`, breaking API changes are welcome when they solve a concrete problem. No separate approval is needed for the break. Explain the problem and how callers should adapt in the PR. Update affected callers, examples, tests and docs together. Avoid wrappers kept solely for backward compatibility.
+
+Reassess this policy before releasing `0.5.0`.
+
 ## Checks
 
 Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean plan](docs/LEAN.md) proposes future checks. No Lean setup required.

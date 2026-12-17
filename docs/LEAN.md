@@ -8,7 +8,7 @@ The library has no Lean proofs today. [Contributing](../CONTRIBUTING.md#checks) 
 
 Follow [Rust style](../STYLE.md#ownership-and-behavior) for pure decisions and [Testing](TESTING.md#choosing-where-a-test-goes) for checking the caller's result. If tests, docs and code disagree, consult [Decisions](DECISIONS.md) and settle the intended behavior before writing a theorem.
 
-Keep proof tools outside consumer builds. Extract a private helper only when it clarifies the decision. Preserve the public API and library safety rules. Avoid a second Rust implementation, a new crate or a runtime abstraction solely for extraction.
+Keep proof tools outside consumer builds. Extract a private helper only when it clarifies the decision. Follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility) and library safety rules. Avoid a second Rust implementation, a new crate or a runtime abstraction solely for extraction.
 
 Choose evidence by question. Use the smallest check that covers the failure.
 
