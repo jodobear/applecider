@@ -749,6 +749,7 @@ impl ManagerState {
     }
     snapshot.state = ConnectionState::Open;
     snapshot.commands = Some(commands.clone());
+    self.backoff.set(BackoffState::Ready);
     scope.state.send_replace(SessionState::Open(commands));
     self.state.set(ConnectionState::Open);
     true
@@ -827,6 +828,7 @@ impl ManagedSocket {
   }
 
   /// Watches socket-construction cooldown without creating connection demand.
+  /// An open session reports Ready; failure history resets only after stability.
   pub fn backoff_state(&self) -> BoxStream<BackoffState> {
     self.shared.backoff.subscribe()
   }
@@ -1481,6 +1483,107 @@ mod runtime_tests {
         Ok(transport)
       })
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn redial_publishes_ready() {
+    let (transport, mut peer) = fake_transport();
+    let (replacement, replacement_peer) = fake_transport();
+    let failure = ConnectionError::Connect("scripted refusal".into());
+    let connector = FakeConnector::new(vec![Err(failure.clone()), Ok(transport), Ok(replacement)]);
+    let mut config = ConnectionConfig {
+      stable_interval: Duration::from_secs(5),
+      ..ConnectionConfig::default()
+    };
+    config.backoff.initial_delay = Duration::from_secs(1);
+    config.backoff.multiplier = 2.0;
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector.clone()).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut lifecycle = socket.state();
+    let mut backoff = socket.backoff_state();
+    assert!(matches!(
+      lifecycle.next().await,
+      Some(ConnectionState::Dormant)
+    ));
+    assert!(matches!(backoff.next().await, Some(BackoffState::Ready)));
+    tokio::task::yield_now().await;
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 0);
+    let first = socket.lease();
+    assert_eq!(
+      first.wait_open().await,
+      Err(LeaseSendError::Write(failure.clone()))
+    );
+    assert!(
+      matches!(backoff.next().await, Some(BackoffState::CoolingDown { failed_attempts: 1, cause, .. }) if *cause == failure)
+    );
+    drop(first);
+    // Passive observers do not redial, even after cooldown has elapsed.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+      lifecycle.next().await,
+      Some(ConnectionState::Dormant)
+    ));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+    let fresh = socket.lease();
+    fresh.wait_open().await.unwrap();
+    assert!(matches!(socket.current_state(), ConnectionState::Open));
+    assert!(
+      matches!(
+        backoff.next().now_or_never(),
+        Some(Some(BackoffState::Ready))
+      ),
+      "open redial retained stale cooldown"
+    );
+    fresh
+      .send(SocketFrame::Text("redial".into()))
+      .await
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("redial".into()))
+    );
+    assert_eq!(socket.shared.construction_backoff.failed_attempts(), 1);
+    // Fail before stability. Opening made construction Ready without forgetting
+    // the first failure, so the next cooldown must double.
+    let early_failure = ConnectionError::Read("early failure".into());
+    let failed_at = Instant::now();
+    peer.incoming.send(Err(early_failure.clone())).unwrap();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    assert!(
+      matches!(backoff.next().await, Some(BackoffState::CoolingDown { failed_attempts: 2, retry_at, cause }) if retry_at == failed_at + Duration::from_secs(2) && *cause == early_failure)
+    );
+    drop(fresh);
+    // Retain both passive observers beyond cooldown, without acquiring demand.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+      lifecycle.next().await,
+      Some(ConnectionState::Dormant)
+    ));
+    assert_eq!(connector.attempts.load(Ordering::SeqCst), 2);
+    let stable = socket.lease();
+    stable.wait_open().await.unwrap();
+    assert!(matches!(
+      backoff.next().now_or_never(),
+      Some(Some(BackoffState::Ready))
+    ));
+    tokio::time::advance(Duration::from_secs(5) - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(socket.shared.construction_backoff.failed_attempts(), 2);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(socket.shared.construction_backoff.failed_attempts(), 0);
+    let failed_at = Instant::now();
+    replacement_peer
+      .incoming
+      .send(Err(ConnectionError::Read("stable failure".into())))
+      .unwrap();
+    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+    assert!(
+      matches!(backoff.next().await, Some(BackoffState::CoolingDown { failed_attempts: 1, retry_at, .. }) if retry_at == failed_at + Duration::from_secs(1))
+    );
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
   }
 
   #[tokio::test(start_paused = true)]
