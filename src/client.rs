@@ -25,6 +25,10 @@ pub type FetchError<S> =
   PooledRelayError<RelayOperationError<<S as TypedRelaySocket>::ParentEvent>>;
 
 /// What one relay returned for a [`fetch_into`] or [`follow_into`] call.
+///
+/// The counts are of frames received. A relay that [`follow_into`]
+/// reconnects sends its stored events again, so they are counted again;
+/// [`EventStore`] holds each event once.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RelayFetch<E> {

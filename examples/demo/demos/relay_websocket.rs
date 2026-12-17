@@ -84,7 +84,7 @@ pub async fn run(url: Option<String>, seconds: Option<u64>) {
         Ok(SubscriptionEvent::UndecodableEvent(error)) => {
           println!("[sub {at}] undecodable event: {error}")
         }
-        Ok(_) => {}
+        Ok(other) => println!("[sub {at}] {other:?}"),
         Err(error) => println!("[sub {at}] unrecoverable: {error}"),
       }
     }
