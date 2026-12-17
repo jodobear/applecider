@@ -49,9 +49,9 @@ async fn both_relay_implementations_store_and_return_signed_profiles() {
     for json in events {
       let publish = relay.publish_with_timeout(event(json), Duration::from_secs(5));
       let ack = publish.activate().next().await.unwrap();
-      // Any OK reply will do. The relay refuses an older profile once it holds
-      // a newer one, as on a rerun, and each relay words that differently.
-      // The fetch below checks what each relay kept.
+      // Any OK reply will do. Once a relay holds a newer profile, as on a
+      // rerun, it may refuse an older one or accept and drop it, and relays
+      // word refusals differently. The fetch below checks what each kept.
       if let Err(error) = ack {
         panic!("{}: {error}", relay.identity());
       }

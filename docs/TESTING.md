@@ -24,7 +24,7 @@ nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `
 
 1. Start with a scripted socket. `ManualSocket` in `tests/profile_trace.rs` lets a test send each frame by hand. `ScriptedSocket` in `tests/verified_fetch.rs` replays a fixed script. With `#[tokio::test(start_paused = true)]`, timeouts fire without waiting, so these tests are fast and give the same result every run.
 2. Add a property test when a rule must hold for every input order or size. A property test only checks what it compares, so check results against a simple model too, as `store_convergence` does for sightings.
-3. Add a local-relay test when the behavior depends on what a real relay does: replaceable events, `OK` and `CLOSED` prefixes, limits. Relay implementations differ. For example, strfry and nostr-rs-relay keep only an author's newest kind-0 event.
+3. Add a local-relay test when the behavior depends on what a real relay does: replaceable events, `OK` and `CLOSED` prefixes, limits. Both local relays keep only an author's newest kind-0 event, but implementations differ in the wording of `OK` and `CLOSED` messages, for example strfry's `replaced: have newer event`.
 4. Use toxiproxy for network failures that a scripted socket cannot fake well, such as a TCP connection that stops answering without closing.
 5. Use public relays only for manual checks and surveys. Their contents and availability change, so no test depends on them.
 
