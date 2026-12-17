@@ -42,6 +42,6 @@ cargo doc --locked --no-deps --open
 
 ## Documentation
 
-[Docs index](docs/README.md) links architecture, design decisions, Nostr field guide, testing. Rustdoc and source own exact API signatures. Root guidance owns contribution policy and Rust conventions.
+See the [docs index](docs/README.md) for project guides and proposals. For changes, see [Contributing](CONTRIBUTING.md) and [Rust style](STYLE.md).
 
 Originally created by [hzrd149](https://github.com/hzrd149/rustic-applesauce). This fork picks up where he left off.
