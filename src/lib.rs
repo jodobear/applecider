@@ -12,6 +12,8 @@
 //! [`relay::DynamicRelayGroup`] adds a replay-latest membership source while
 //! retaining one operation-local child tree per consumer.
 
+#![forbid(unsafe_code)]
+
 pub mod client;
 /// Core Nostr event and filter value types.
 pub mod event;

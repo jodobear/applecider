@@ -240,6 +240,9 @@ pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   lease_generation: Option<u64>,
 }
 
+// Replay and terminal values are never pinned; the receiver is Unpin.
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Unpin for SharedView<T, E> {}
+
 impl<T, E> SharedView<T, E>
 where
   T: Clone + Send + 'static,
@@ -318,8 +321,8 @@ where
 {
   type Item = Result<T, ShareError<E>>;
 
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    let this = unsafe { self.as_mut().get_unchecked_mut() };
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
     if matches!(this.state, ViewState::Cold) {
       this.attach();
     }
@@ -481,12 +484,58 @@ where
 
 #[cfg(test)]
 mod tests {
-  use super::{ResetPolicy, ShareConfig, Shared};
+  use super::{ResetPolicy, ShareConfig, ShareError, Shared};
   use crate::streams::BoxStream;
   use futures_util::stream;
   use futures_util::{FutureExt, StreamExt};
+  use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[tokio::test]
+  async fn non_unpin_values_replay_and_errors_terminate_current_and_late_views() {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = std::sync::Mutex::new(Some(receiver));
+    let shared = Shared::new(
+      move || {
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(
+          receiver.lock().unwrap().take().unwrap(),
+        )) as BoxStream<_>
+      },
+      ShareConfig::new(8)
+        .with_replay_latest()
+        .with_error_reset(ResetPolicy::Never),
+    )
+    .unwrap();
+    let mut first = std::pin::pin!(shared.events());
+    assert!(first.next().now_or_never().is_none());
+
+    sender.send(Ok((7, PhantomPinned))).unwrap();
+    assert_eq!(first.next().await, Some(Ok((7, PhantomPinned))));
+    let mut joining = std::pin::pin!(shared.events());
+    assert_eq!(
+      joining.next().now_or_never(),
+      Some(Some(Ok((7, PhantomPinned))))
+    );
+
+    sender.send(Err(PhantomPinned)).unwrap();
+    assert_eq!(
+      first.next().await,
+      Some(Err(ShareError::Source(PhantomPinned)))
+    );
+    assert_eq!(
+      joining.next().await,
+      Some(Err(ShareError::Source(PhantomPinned)))
+    );
+    assert_eq!(first.next().await, None);
+    assert_eq!(joining.next().await, None);
+    let mut late = std::pin::pin!(shared.events());
+    assert_eq!(
+      late.next().await,
+      Some(Err(ShareError::Source(PhantomPinned)))
+    );
+    assert_eq!(late.next().await, None);
+  }
 
   #[tokio::test]
   async fn concurrent_first_demand_opens_one_cold_session() {
