@@ -26,3 +26,5 @@ nostr = { version = "0.45.8", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "signal", "test-util", "io-util"] }
+# Property tests: the store must converge whatever order events arrive in.
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
