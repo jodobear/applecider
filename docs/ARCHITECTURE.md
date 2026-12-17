@@ -58,7 +58,7 @@ Pool retry count defaults to zero. Enabling it retries reads and publications, p
 
 ## Target design
 
-[Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve existing package and client contracts. Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.
+[Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.
 
 | Responsibility | Owns | Dependencies |
 |---|---|---|
@@ -75,7 +75,7 @@ Pool retry count defaults to zero. Enabling it retries reads and publications, p
 
 Decision 06 keeps Tokio as default native runtime. Functional core stays synchronous, deterministic, runtime-independent. Incrementally apply Sans-I/O principles: protocol rules take state, time, input; return next state and requested effects. Appropriate runtime layers own execution, timers, networking, task lifetimes. Browser/WASM may use browser-native execution and WebSockets.
 
-Avoid runtime-specific types in new portable public APIs; preserve existing public compatibility. No generic runtime abstraction, alternative runtime dependency or actor framework without demonstrated need. Existing Tokio-coupled streams/drivers need not all become portable at once.
+Avoid runtime-specific types in new portable public APIs. No generic runtime abstraction, alternative runtime dependency or actor framework without demonstrated need. Existing Tokio-coupled streams/drivers need not all become portable at once.
 
 During subsequent cleanup/implementation planning, audit enabled Tokio features, existing runtime coupling, driver ownership. Manifest lists explicit Tokio features: library needs `rt`, `sync`, `time`, `macros`, `net`; demo example and tests add `rt-multi-thread`, `signal`, `io-util`, `test-util` as dev-dependencies only. [Sharing](../src/streams/share.rs), [driver shutdown](../src/streams/driver.rs), transport and timed operators use Tokio directly. Shared stream operators may spawn source tasks; native socket sessions run inside the host-polled `SocketDriver`. CI checks `event` (including verification), `streams`, `profile`, `store` and relay identity compile for `wasm32-unknown-unknown` through a path-included probe crate; `secp256k1-sys` needs a C compiler and archiver for that target (`CC_wasm32_unknown_unknown`, `AR_wasm32_unknown_unknown`). The same probe runs `VerifiedEvent`'s unit tests in headless Chrome through `wasm-bindgen-test`. The full crate does not build there: Tokio `net` pulls in mio, which rejects that target. Separately prove browser networking/lifecycle. These checks refine evidence without changing stabilization and first kind-0 profile CLI sequence. Keep that work on JSON; no negotiation scaffolding required.
 
@@ -128,7 +128,7 @@ Optional durable outbox records approved destinations, exact signed event, unres
 
 JSON stays default and only implementation for now. Optional versioned profile remains proposal, gated by measurements; first new capability remains kind-0 profile CLI. [binostr](https://github.com/jodobear/binostr) stays external experiment/fixture source. Core/store/models depend on Nostr semantics, never negotiated representation.
 
-Keep two pure bounded conversions beside relay protocol: typed client message to one complete WebSocket data message; complete data message to untrusted typed relay message. Preserve `Nip01Codec::new`, JSON helpers, public message enums, `TypedRelaySocket`, `RawRelaySocket`, `SocketFrame`, pool constructors. If second representation earns support, start private functions plus concrete selection. Avoid public codec trait, registry, extra crate or intermediate JSON conversion without actual need.
+Keep two pure bounded conversions beside relay protocol: typed client message to one complete WebSocket data message; complete data message to untrusted typed relay message. API changes follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). If second representation earns support, start private functions plus concrete selection. Avoid public codec trait, registry, extra crate or intermediate JSON conversion without actual need.
 
 Future opt-in session contract:
 
@@ -139,7 +139,7 @@ Future opt-in session contract:
 
 Current [encoding](../src/relay/protocol.rs) precedes waiting for open, and connector discards handshake response. Future selection therefore belongs to physical session, never shared latest-codec state. Keep overlay routing below WebSockets.
 
-Bound frames, complete messages, decompressed/reconstructed data, nesting, collections, aggregate queued bytes. Check declared lengths before allocation. Reject truncation, trailing data, duplicate required fields, invalid UTF-8, overflow. Recoverable failures diagnostic; unsafe framing/resource exhaustion ends session. New diagnostics avoid retaining peer payloads; existing public JSON error contracts remain compatible. Rejected input causes no partial trusted state, alternate decoding or silent downgrade.
+Bound frames, complete messages, decompressed/reconstructed data, nesting, collections, aggregate queued bytes. Check declared lengths before allocation. Reject truncation, trailing data, duplicate required fields, invalid UTF-8, overflow. Recoverable failures diagnostic; unsafe framing/resource exhaustion ends session. New diagnostics avoid retaining peer payloads; errors retain useful categories and causes. Rejected input causes no partial trusted state, alternate decoding or silent downgrade.
 
 Before implementation, compare packed CBOR/MessagePack with JSON over real WebSockets, matched compression and uncompressed controls. Include mixed/ID-heavy traffic, reconnects, full NIP-77 reconciliation plus verified bodies, direct/multi-hop paths where applicable. Record negotiated settings, summed link bytes, packets, p95 verified-completion time, CPU, peak retained memory; same semantic outcomes required. Measure repeated decode at 1/10/100 concurrent operations. Proposed evaluation targets, not commitments: 15% fewer link bytes or 10% lower p95, without material CPU/memory regression. Require reproducible bounded decoding and independent interoperability vectors. Retaining JSON alone valid.
 

@@ -14,7 +14,7 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 
 ## While working
 
-- Implement named change only. Extend existing path. Preserve unrelated local edits and public contracts.
+- Implement named change only. Extend existing path. Preserve unrelated local edits. Follow the [API compatibility policy](CONTRIBUTING.md#api-compatibility).
 - Make failures observable. Never silently broaden query, bypass verification, report unconfirmed success. Retry uncertain writes only under explicit caller policy. Never implement cryptography yourself.
 - If a proof breaks, preserve the counterexample and report the affected theorem and gap. Never weaken the claim, add assumptions or skip checks just to pass.
 

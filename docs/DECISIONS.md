@@ -9,11 +9,11 @@ Goal: answer question from file of events, keep same answer current over live re
 | ID | Agreement | Reason |
 |---|---|---|
 | 01 | Independently usable libraries plus convenient SDK. [NMP](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md#L18-L73) reference only. | Small consumers need one capability; apps need integrated setup. |
-| 02 | Preserve existing 0.1 client. Introduce selected `nostr` values/crypto incrementally; retain Rustic relay orchestration. | Reuse existing transport, avoid duplicate crypto/pools. |
+| 02 | Build on the existing client under the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Introduce selected `nostr` values/crypto incrementally; retain Rustic relay orchestration. | Reuse existing transport, avoid duplicate crypto/pools. |
 | 03 | Synchronous functional core plus first-class reactive APIs. | Lookup and long-lived view share rules. |
 | 04 | Store reads/watches local. Client coordinates relay work/network demand. | Opening local view predictable offline. |
 | 05 | Explicit read, refresh, live subscription. Freshness defaults deferred. | CLI/mobile bandwidth needs differ. |
-| 06 | Retain Tokio as default native runtime. Keep functional core synchronous, deterministic, runtime-independent. Adopt Sans-I/O protocol logic incrementally; preserve existing compatibility. | Portable rules; runtime layers own execution. See [runtime boundary](ARCHITECTURE.md#runtime-boundary). |
+| 06 | Retain Tokio as default native runtime. Keep functional core synchronous, deterministic, runtime-independent. Adopt Sans-I/O protocol logic incrementally. | Portable rules; runtime layers own execution. See [runtime boundary](ARCHITECTURE.md#runtime-boundary). |
 | 07 | Trusted ingress requires checked `VerifiedEvent`. Verify before deduplicating accepted events. | Invalid copy cannot suppress later valid copy. |
 | 08 | One owner per mutable state. Actors only for concurrent coordination. | Parsing/matching/projection remain ordinary functions. |
 | 09 | Keep `rustic-applesauce`. One Cargo workspace when actual dependency boundary justifies split. | Modular use needs no crate-per-TypeScript-package mapping. |
@@ -59,7 +59,7 @@ Goal: answer question from file of events, keep same answer current over live re
 - Package name remains `rustic-applesauce`, matching [existing manifest](../Cargo.toml). Extracted crate publication names undecided.
 - NIP-65 outbox means author's relay list under decision 16. Durable outbox means queued outgoing publications under decision 18. Independent meanings.
 - Store watch may observe changes from importer/network task; watch itself starts no network work. Client watch may own both local observation and network demand.
-- Proposed optional wire profile: JSON remains default and sole current representation. A versioned per-connection alternative needs measurements and must preserve signed fields, event identity, verification, outcomes, authorization, public compatibility. [Architecture](ARCHITECTURE.md#proposed-wire-representation) owns boundaries/evaluation. No profile selected or implementation scheduled.
+- Proposed optional wire profile: JSON remains default and sole current representation. A versioned per-connection alternative needs measurements and must preserve signed fields, event identity, verification, outcomes and authorization. API changes follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). [Architecture](ARCHITECTURE.md#proposed-wire-representation) owns boundaries/evaluation. No profile selected or implementation scheduled.
 - Deferred: cache lifetimes, routing weights, queue sizes, sharing optimizations, database, bindings, stable API names, release date. Expired-winner rank also open.
 
 Future change names affected decision, motivating case, updated example/regression proof. Implementation order belongs to task planning, not this log.
