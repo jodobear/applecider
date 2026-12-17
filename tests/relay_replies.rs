@@ -126,6 +126,10 @@ impl Sink<SocketFrame> for Peer {
           json!(["OK", message[1]["id"], true, ""])
         }
       }
+      "EOF" => {
+        self.ended = true;
+        return Ok(());
+      }
       "CLOSE" => return Ok(()),
       other => panic!("unexpected command {other}"),
     };
@@ -605,4 +609,231 @@ async fn pooled_terminal_reply(reply: Reply) {
     .filter(|cmd| cmd[0] == "REQ" || cmd[0] == "EVENT")
     .count();
   assert_eq!(starts, 1, "{reply:?}: {commands:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn drop_after_peer_reply_closes_only_own_request() {
+  for mode in 0..3 {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (socket, driver) = managed_socket_with_connector(
+      "wss://example.test",
+      ConnectionConfig::default(),
+      Arc::new(Script {
+        delay: Duration::ZERO,
+        reply: Reply::Eose,
+        commands: Some(commands.clone()),
+      }),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let mut observer = socket.subscribe();
+    observer.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let mut sibling = relay.subscribe(vec![Filter::default()]).activate();
+    assert!(sibling.next().now_or_never().is_none());
+    let sibling_id = observed_reply(&mut observer).await[1].clone();
+    assert!(matches!(
+      sibling.next().await,
+      Some(Ok(SubscriptionEvent::Eose))
+    ));
+    let mut original: rustic_applesauce::streams::BoxStream<()> = match mode {
+      0 => Box::pin(
+        relay
+          .subscribe(vec![Filter::default()])
+          .activate()
+          .map(|_| ()),
+      ),
+      1 => Box::pin(
+        relay
+          .request(vec![Filter::default()])
+          .activate()
+          .map(|_| ()),
+      ),
+      _ => Box::pin(relay.req(vec![Filter::default()]).map(|_| ())),
+    };
+    assert!(original.next().now_or_never().is_none());
+    let own_id = observed_reply(&mut observer).await[1].clone();
+    // Prove REQ's success acknowledgement has reached its receiver, while the
+    // original operation remains unpolled and cannot consume that result.
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    lease
+      .send(SocketFrame::Text(
+        json!(["CLOSE", "before-drop"]).to_string(),
+      ))
+      .await
+      .unwrap();
+    drop(original);
+    // Drain cleanup through a second acknowledged FIFO barrier.
+    lease
+      .send(SocketFrame::Text(json!(["CLOSE", "barrier"]).to_string()))
+      .await
+      .unwrap();
+    let frames = commands.lock().unwrap().clone();
+    assert_eq!(
+      frames
+        .iter()
+        .filter(|f| f[0] == "CLOSE" && f[1] == own_id)
+        .count(),
+      1,
+      "{frames:?}"
+    );
+    assert!(!frames.iter().any(|f| f[0] == "CLOSE" && f[1] == sibling_id));
+    assert!(sibling.next().now_or_never().is_none());
+    drop(sibling);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_silent() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: 2 * LIMIT,
+      reply: Reply::Eose,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  drop(relay.subscribe(vec![Filter::default()]).activate());
+  let mut rejected = relay.request(Vec::new()).activate();
+  assert!(matches!(rejected.next().await, Some(Err(_))));
+  let mut request = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(request.next().now_or_never().is_none());
+  // Explicit send acknowledgement places the barrier behind REQ.
+  lease
+    .send(SocketFrame::Text(
+      json!(["CLOSE", "before-timeout"]).to_string(),
+    ))
+    .await
+    .unwrap();
+  tokio::time::advance(LIMIT).await;
+  assert!(matches!(
+    request.next().await,
+    Some(Err(
+      rustic_applesauce::relay::RelayOperationError::Timeout { .. }
+    ))
+  ));
+  drop(request);
+  lease
+    .send(SocketFrame::Text(
+      json!(["CLOSE", "after-timeout"]).to_string(),
+    ))
+    .await
+    .unwrap();
+  let frames = commands.lock().unwrap().clone();
+  assert_eq!(frames.len(), 4, "{frames:?}");
+  assert_eq!(frames[0][0], "REQ");
+  assert_eq!(frames[2], json!(["CLOSE", frames[0][1]]));
+  drop(frames);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_cancellation_closes_only_cancelled_subscription() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (pool, driver) = RelayPool::new(
+    CountingFactory {
+      reply: Reply::Eose,
+      commands: commands.clone(),
+    },
+    PoolConfig::default(),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relay = pool.relay("wss://example.test/").unwrap();
+  let mut sibling = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(matches!(
+    sibling.next().await,
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+  let mut own = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(matches!(
+    own.next().await,
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+  let own_id = commands.lock().unwrap()[1][1].clone();
+  drop(own);
+  // Pool sharing cancels its worker when the last view drops. Let cancellation
+  // run before awaiting a third REQ/EOSE as a driver barrier.
+  tokio::task::yield_now().await;
+  let mut barrier = relay.request(vec![Filter::default()]).activate();
+  assert!(matches!(barrier.next().await, Some(Ok(RequestEvent::Eose))));
+  let frames = commands.lock().unwrap().clone();
+  assert_eq!(
+    frames
+      .iter()
+      .filter(|f| f[0] == "CLOSE" && f[1] == own_id)
+      .count(),
+    1,
+    "{frames:?}"
+  );
+  assert!(
+    !frames
+      .iter()
+      .any(|f| f[0] == "CLOSE" && f[1] == frames[0][1])
+  );
+  assert!(sibling.next().now_or_never().is_none());
+  drop(sibling);
+  pool.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: Duration::ZERO,
+      reply: Reply::Eose,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut old = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(old.next().now_or_never().is_none());
+  let old_id = observed_reply(&mut observer).await[1].clone();
+  socket
+    .try_send(SocketFrame::Text(json!(["EOF"]).to_string()))
+    .unwrap();
+  assert!(matches!(
+    observer.next().await,
+    Some(Ok(ConnectionEvent::Disconnected { .. }))
+  ));
+  let mut fresh = relay.subscribe(vec![Filter::default()]).activate();
+  assert!(matches!(
+    fresh.next().await,
+    Some(Ok(SubscriptionEvent::Eose))
+  ));
+  drop(old);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  lease
+    .send(SocketFrame::Text(json!(["CLOSE", "barrier"]).to_string()))
+    .await
+    .unwrap();
+  let frames = commands.lock().unwrap().clone();
+  assert_eq!(frames.len(), 4, "{frames:?}");
+  assert!(!frames.iter().any(|f| f[0] == "CLOSE" && f[1] == old_id));
+  assert!(fresh.next().now_or_never().is_none());
+  drop(fresh);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
 }

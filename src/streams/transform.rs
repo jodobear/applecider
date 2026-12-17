@@ -6,7 +6,7 @@
 //! not understand stays visible to the next layer as a **parent** value with its
 //! concrete type intact — so no layer erases the one below it.
 
-use super::{BoxStream, Duplex, SendError, Sender, Source};
+use super::{BoxStream, Duplex, SendCleanup, SendError, Sender, Source};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
@@ -54,6 +54,14 @@ impl<S: Sender> Sender for Multiplex<S> {
 
   fn send(&self, value: <Self as Sender>::Outbound) -> BoxFuture<'static, Result<(), SendError>> {
     self.inner.send(value)
+  }
+
+  fn send_scoped(
+    &self,
+    value: Self::Outbound,
+    cleanup: SendCleanup,
+  ) -> BoxFuture<'static, Result<SendCleanup, SendError>> {
+    self.inner.send_scoped(value, cleanup)
   }
 
   fn try_send(&self, value: <Self as Sender>::Outbound) -> Result<(), SendError> {

@@ -72,4 +72,4 @@ pub use read::{
 };
 pub use share::{ResetPolicy, ShareConfig, ShareError, Shared, SharedView};
 pub use transform::{Multiplex, MultiplexEvent, MultiplexParent};
-pub use write::{Duplex, SendError, Sender};
+pub use write::{Duplex, SendCleanup, SendError, Sender};

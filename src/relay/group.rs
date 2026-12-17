@@ -1028,8 +1028,12 @@ mod tests {
       _: String,
       _: Vec<crate::Filter>,
       _: ReqMode,
-    ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
-      Box::pin(async { Ok(()) })
+      mut cleanup: crate::streams::SendCleanup,
+    ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
+      Box::pin(async move {
+        cleanup.arm();
+        Ok(cleanup)
+      })
     }
     fn close_req(&self, _: String) -> Result<(), SendError> {
       Ok(())

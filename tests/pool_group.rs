@@ -43,17 +43,19 @@ impl TypedRelaySocket for TestSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
     let events = self.events.clone();
     let requests = Arc::clone(&self.requests);
     let send_eose = self.send_eose;
     Box::pin(async move {
+      cleanup.arm();
       requests.fetch_add(1, Ordering::SeqCst);
       tokio::task::yield_now().await;
       if send_eose {
         let _ = events.send(RelayEvent::Message(RelayMessage::Eose { id }));
       }
-      Ok(())
+      Ok(cleanup)
     })
   }
 
@@ -153,10 +155,12 @@ impl TypedRelaySocket for BurstSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
     let events = self.events.clone();
     let event_count = self.event_count;
     Box::pin(async move {
+      cleanup.arm();
       tokio::task::yield_now().await;
       for _ in 0..event_count {
         let _ = events.send(RelayEvent::Message(RelayMessage::Event {
@@ -173,7 +177,7 @@ impl TypedRelaySocket for BurstSocket {
         }));
       }
       let _ = events.send(RelayEvent::Message(RelayMessage::Eose { id }));
-      Ok(())
+      Ok(cleanup)
     })
   }
 

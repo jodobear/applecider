@@ -64,6 +64,19 @@ impl Sender for RawSocket {
     Box::pin(async { Ok(()) })
   }
 
+  fn send_scoped(
+    &self,
+    frame: SocketFrame,
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, SendError>> {
+    cleanup.arm();
+    let send = self.send(frame);
+    Box::pin(async move {
+      send.await?;
+      Ok(cleanup)
+    })
+  }
+
   fn try_send(&self, _: SocketFrame) -> Result<(), SendError> {
     Ok(()) // No peer to notify on CLOSE.
   }
@@ -125,10 +138,12 @@ impl<const ROUTE: bool> TypedRelaySocket for DecodedSocket<ROUTE> {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    cleanup.arm();
     self.subscription.set(id.clone()).unwrap();
     self.ids.lock().unwrap().push(id);
-    Box::pin(async { Ok(()) })
+    Box::pin(async move { Ok(cleanup) })
   }
 
   fn close_req(&self, _: String) -> Result<(), SendError> {

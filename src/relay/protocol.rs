@@ -2,7 +2,8 @@
 
 use crate::event::{Event, Filter};
 use crate::streams::{
-  BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendError, Source, StreamError,
+  BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendCleanup, SendError, Source,
+  StreamError,
 };
 use crate::transport::connection::{
   ConnectionEvent, ManagedSocket, ManagedSocketEvent, SocketFrame,
@@ -14,7 +15,6 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde_json::{Value, json};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -803,12 +803,17 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   /// replies before the view is first polled.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
   /// Starts a subscription or finite request under an explicit operation ID.
+  /// Carry the unarmed cleanup through admission. Arm before the request can
+  /// reach the backend; retain it through acknowledgement and return it on
+  /// success. Cancellation must either suppress the request or drop its armed
+  /// cleanup, even if the caller never consumes the successful result.
   fn send_req(
     &self,
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>>;
+    cleanup: crate::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>>;
   /// Cancels the named subscription without waiting.
   fn close_req(&self, id: String) -> Result<(), SendError>;
   /// Publishes an event to the backend.
@@ -856,7 +861,8 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     id: String,
     filters: Vec<Filter>,
     _mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    cleanup: crate::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
     let socket = self.inner.clone();
     Box::pin(async move {
       validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
@@ -864,7 +870,7 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
         .to_json()
         .map_err(ReqAdmissionError::InvalidInput)?;
       socket
-        .send(SocketFrame::Text(raw))
+        .send_scoped(SocketFrame::Text(raw), cleanup)
         .await
         .map_err(ReqAdmissionError::Transport)
     })
@@ -923,8 +929,9 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     id: String,
     filters: Vec<Filter>,
     mode: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
-    self.inner().send_req(id, filters, mode)
+    cleanup: crate::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
+    self.inner().send_req(id, filters, mode, cleanup)
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
@@ -1073,7 +1080,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   pub fn subscribe(
     &self,
     filters: Vec<Filter>,
-  ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+  ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
     OperationSpec::new(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
@@ -1100,20 +1107,18 @@ impl<S: TypedRelaySocket> Relay<S> {
       );
       let socket = socket.operation_socket();
       let mut events = socket.relay_events();
-      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
-      let cleanup = close.state.clone();
+      let cleanup = request_cleanup(socket.clone(), id.clone());
       let operation_socket = socket.clone();
       let operation_filters = filters.clone();
       let operation_id = id.clone();
       let values = stream! {
-        operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe)
+        let mut cleanup = operation_socket
+          .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe, cleanup)
           .await
           .map_err(|error| match error {
             ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
             ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
           })?;
-        cleanup.lock().unwrap().armed = true;
 
         while let Some(incoming) = events.next().await {
           match incoming {
@@ -1126,7 +1131,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               return;
             }
             RelayEvent::Parent(parent) if parent.terminal() || parent.operation_finished(&operation_id) => {
-              cleanup.lock().unwrap().armed = false;
+              cleanup.disarm();
               yield Err(RelayOperationError::Transport(parent));
               return;
             }
@@ -1137,7 +1142,7 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(SubscriptionEvent::Eose);
             }
             RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
-              cleanup.lock().unwrap().armed = false;
+              cleanup.disarm();
               yield Ok(SubscriptionEvent::Closed { message });
               return;
             }
@@ -1149,7 +1154,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         }
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
-      Ok((close, Box::pin(values)))
+      Ok(((), Box::pin(values)))
     })
   }
 
@@ -1181,7 +1186,7 @@ impl<S: TypedRelaySocket> Relay<S> {
   fn request_attempt(
     &self,
     filters: Vec<Filter>,
-  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, CloseReqOnDrop<S>> {
+  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
     OperationSpec::new(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
@@ -1207,20 +1212,18 @@ impl<S: TypedRelaySocket> Relay<S> {
       );
       let socket = socket.operation_socket();
       let mut events = socket.relay_events();
-      let close = CloseReqOnDrop::new(socket.clone(), id.clone());
-      let cleanup = close.state.clone();
+      let cleanup = request_cleanup(socket.clone(), id.clone());
       let operation_socket = socket.clone();
       let operation_filters = filters.clone();
       let operation_id = id.clone();
       let values = stream! {
-        operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Request)
+        let mut cleanup = operation_socket
+          .send_req(operation_id.clone(), operation_filters, ReqMode::Request, cleanup)
           .await
           .map_err(|error| match error {
             ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
             ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
           })?;
-        cleanup.lock().unwrap().armed = true;
         while let Some(incoming) = events.next().await {
           match incoming {
             RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
@@ -1234,7 +1237,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             RelayEvent::Parent(parent)
               if parent.terminal() || parent.operation_finished(&operation_id) =>
             {
-              cleanup.lock().unwrap().armed = false;
+              cleanup.disarm();
               yield Err(RelayOperationError::Transport(parent));
               return;
             }
@@ -1242,13 +1245,13 @@ impl<S: TypedRelaySocket> Relay<S> {
               yield Ok(RequestEvent::Event(event));
             }
             RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
-              attempt_close(&operation_socket, &operation_id, &cleanup);
+              cleanup.attempt();
               drop(events);
               yield Ok(RequestEvent::Eose);
               return;
             }
             RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
-              cleanup.lock().unwrap().armed = false;
+              cleanup.disarm();
               yield Ok(RequestEvent::Closed { message });
               return;
             }
@@ -1258,10 +1261,10 @@ impl<S: TypedRelaySocket> Relay<S> {
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
-        attempt_close(&operation_socket, &operation_id, &cleanup);
+        cleanup.attempt();
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
-      Ok((close, Box::pin(values)))
+      Ok(((), Box::pin(values)))
     })
   }
 
@@ -1286,7 +1289,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         return;
       }
       let socket = socket.operation_socket();
-      let mut close = CloseReqOnDrop::new(socket.clone(), id.clone());
+      let cleanup = request_cleanup(socket.clone(), id.clone());
       if !capabilities.eose {
         yield ReqEvent::CapabilityMissing(RelayCapability::Eose);
       }
@@ -1295,11 +1298,8 @@ impl<S: TypedRelaySocket> Relay<S> {
       }
 
       let mut events = socket.relay_events();
-      match socket.send_req(id.clone(), filters.clone(), mode).await {
-        Ok(()) => {
-          close.state.lock().unwrap().armed = true;
-          yield ReqEvent::Opened { id: id.clone() };
-        }
+      let mut cleanup = match socket.send_req(id.clone(), filters.clone(), mode, cleanup).await {
+        Ok(cleanup) => cleanup,
         Err(ReqAdmissionError::InvalidInput(error)) => {
           yield ReqEvent::InvalidInput(error);
           return;
@@ -1308,17 +1308,15 @@ impl<S: TypedRelaySocket> Relay<S> {
           yield ReqEvent::Error(error.to_string());
           return;
         }
-      }
+      };
+      yield ReqEvent::Opened { id: id.clone() };
 
       while let Some(event) = events.next().await {
         match event {
           RelayEvent::Parent(parent) => {
             let finished = parent.operation_finished(&id);
             let disconnected = parent.disconnected();
-            let armed = close.state.lock().unwrap().armed;
-            if finished || (armed && disconnected) {
-              close.state.lock().unwrap().armed = false;
-            }
+            if finished || disconnected { cleanup.disarm(); }
             yield ReqEvent::Parent(parent);
             if finished || disconnected {
               yield ReqEvent::Completed;
@@ -1331,7 +1329,7 @@ impl<S: TypedRelaySocket> Relay<S> {
           }
           RelayEvent::Message(RelayMessage::Eose { id: message_id }) if message_id == id => {
             if mode == ReqMode::Request {
-              close.attempt();
+              cleanup.attempt();
             }
             yield ReqEvent::Eose;
             if mode == ReqMode::Request {
@@ -1340,7 +1338,7 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
           }
           RelayEvent::Message(RelayMessage::Closed { id: message_id, message }) if message_id == id => {
-            close.state.lock().unwrap().armed = false;
+            cleanup.disarm();
             yield ReqEvent::Closed(message);
             yield ReqEvent::Completed;
             return;
@@ -1501,53 +1499,11 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 }
 
-struct CloseReqState {
-  armed: bool,
-  attempted: bool,
-}
-
-/// Admission-scoped, operation-local best-effort `CLOSE` guard.
-pub struct CloseReqOnDrop<S: TypedRelaySocket> {
-  socket: S,
-  id: String,
-  state: Arc<Mutex<CloseReqState>>,
-}
-
-impl<S: TypedRelaySocket> CloseReqOnDrop<S> {
-  fn new(socket: S, id: String) -> Self {
-    Self {
-      socket,
-      id,
-      state: Arc::new(Mutex::new(CloseReqState {
-        armed: false,
-        attempted: false,
-      })),
-    }
-  }
-
-  fn attempt(&mut self) {
-    attempt_close(&self.socket, &self.id, &self.state);
-  }
-}
-
-fn attempt_close<S: TypedRelaySocket>(socket: &S, id: &str, state: &Arc<Mutex<CloseReqState>>) {
-  {
-    let mut state = state.lock().unwrap();
-    if !state.armed || state.attempted {
-      return;
-    }
-    state.armed = false;
-    state.attempted = true;
-  }
-  // Cleanup is bounded and best-effort. Failure belongs to this completed
-  // operation and must never turn into shutdown of the shared relay socket.
-  let _ = socket.close_req(id.to_owned());
-}
-
-impl<S: TypedRelaySocket> Drop for CloseReqOnDrop<S> {
-  fn drop(&mut self) {
-    self.attempt();
-  }
+fn request_cleanup<S: TypedRelaySocket>(socket: S, id: String) -> SendCleanup {
+  SendCleanup::new(move || {
+    // Bounded best-effort cleanup stays on the operation's original session.
+    let _ = socket.close_req(id);
+  })
 }
 
 #[cfg(test)]
@@ -1661,7 +1617,8 @@ mod tests {
       id: String,
       filters: Vec<Filter>,
       _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+      mut cleanup: crate::streams::SendCleanup,
+    ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
       let sends = self.sends.clone();
       let fail_req = self.fail_req.clone();
       Box::pin(async move {
@@ -1669,8 +1626,9 @@ mod tests {
         if fail_req.load(Ordering::Relaxed) {
           return Err(ReqAdmissionError::Transport(SendError::Stopped));
         }
+        cleanup.arm();
         sends.lock().unwrap().push(id);
-        Ok(())
+        Ok(cleanup)
       })
     }
 
@@ -2630,14 +2588,24 @@ mod tests {
   async fn typed_socket_send_req_rejects_zero_filters_before_transport() {
     let (socket, _events) = finite_socket();
     let direct = socket
-      .send_req("direct".into(), Vec::new(), ReqMode::Request)
+      .send_req(
+        "direct".into(),
+        Vec::new(),
+        ReqMode::Request,
+        SendCleanup::new(|| {}),
+      )
       .await;
     assert!(matches!(
       direct,
       Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
     ));
     let multiplex = Multiplex::new(socket.clone())
-      .send_req("multiplex".into(), Vec::new(), ReqMode::Request)
+      .send_req(
+        "multiplex".into(),
+        Vec::new(),
+        ReqMode::Request,
+        SendCleanup::new(|| {}),
+      )
       .await;
     assert!(matches!(
       multiplex,

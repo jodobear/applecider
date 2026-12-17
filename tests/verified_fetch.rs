@@ -59,9 +59,11 @@ impl TypedRelaySocket for ScriptedSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
     let (replies, script) = (self.replies.clone(), self.script.clone());
     Box::pin(async move {
+      cleanup.arm();
       tokio::task::yield_now().await;
       let _ = replies.send(RelayEvent::Message(RelayMessage::Notice("slow".into())));
       let elsewhere = format!(r#"["EVENT","elsewhere",{}]"#, lone_surrogate_note());
@@ -81,7 +83,7 @@ impl TypedRelaySocket for ScriptedSocket {
       if !script.silent {
         let _ = replies.send(RelayEvent::Message(RelayMessage::Eose { id }));
       }
-      Ok(())
+      Ok(cleanup)
     })
   }
 

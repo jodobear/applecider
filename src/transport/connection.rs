@@ -5,8 +5,8 @@
 //! or awaits the driver to run connection I/O and complete shutdown.
 
 use crate::streams::{
-  BoxStream, Capacity, CapacityError, DriverError, Duplex, Latest, Multicast, SendError, Sender,
-  Source, deadline_after,
+  BoxStream, Capacity, CapacityError, DriverError, Duplex, Latest, Multicast, SendCleanup,
+  SendError, Sender, Source, deadline_after,
 };
 use crate::transport::websocket::{
   ColdWebSocket, WebSocketConfig, WebSocketError, adapt_native, bounded_close,
@@ -550,7 +550,8 @@ impl TransportConnector for TokioWebSocketConnector {
 enum Command {
   Send {
     frame: SocketFrame,
-    result: oneshot::Sender<Result<(), LeaseSendError>>,
+    result: oneshot::Sender<Result<Option<SendCleanup>, LeaseSendError>>,
+    cleanup: Option<SendCleanup>,
   },
 }
 
@@ -834,7 +835,11 @@ impl ManagedSocket {
     };
     commands
       .commands
-      .try_send(Command::Send { frame, result })
+      .try_send(Command::Send {
+        frame,
+        result,
+        cleanup: None,
+      })
       .map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => LeaseSendError::Saturated,
         mpsc::error::TrySendError::Closed(_) => commands.terminal_error(),
@@ -884,6 +889,23 @@ impl Sender for ManagedSocket {
       let lease = socket.lease();
       lease.wait_open().await.map_err(map_send_error)?;
       lease.send(frame).await.map_err(map_send_error)
+    })
+  }
+
+  fn send_scoped(
+    &self,
+    frame: Self::Outbound,
+    cleanup: SendCleanup,
+  ) -> BoxFuture<'static, Result<SendCleanup, SendError>> {
+    let socket = self.clone();
+    Box::pin(async move {
+      let lease = socket.lease();
+      lease.wait_open().await.map_err(map_send_error)?;
+      lease
+        .send_inner(frame, Some(cleanup))
+        .await
+        .map_err(map_send_error)
+        .map(|cleanup| cleanup.expect("scoped acknowledgement"))
     })
   }
 
@@ -954,6 +976,14 @@ impl ConnectionLease {
 
   /// Writes through this lease's finite connection tree.
   pub async fn send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
+    self.send_inner(frame, None).await.map(|_| ())
+  }
+
+  async fn send_inner(
+    &self,
+    frame: SocketFrame,
+    cleanup: Option<SendCleanup>,
+  ) -> Result<Option<SendCleanup>, LeaseSendError> {
     if let SessionState::Ended(error) = self.scope.state.borrow().clone() {
       return Err(error);
     }
@@ -967,7 +997,11 @@ impl ConnectionLease {
       .ok_or(LeaseSendError::NotOpen)?;
     commands
       .commands
-      .send(Command::Send { frame, result })
+      .send(Command::Send {
+        frame,
+        result,
+        cleanup,
+      })
       .await
       .map_err(|_| commands.terminal_error())?;
     response.await.map_err(|_| commands.terminal_error())?
@@ -1153,7 +1187,8 @@ enum SocketProgress {
 
 struct InFlightWrite {
   frame: Option<SocketFrame>,
-  result: oneshot::Sender<Result<(), LeaseSendError>>,
+  result: oneshot::Sender<Result<Option<SendCleanup>, LeaseSendError>>,
+  cleanup: Option<SendCleanup>,
   deadline: Instant,
 }
 
@@ -1165,6 +1200,9 @@ impl InFlightWrite {
   ) -> Poll<Result<(), ConnectionError>> {
     if self.frame.is_some() {
       std::task::ready!(transport.as_mut().poll_ready(cx))?;
+      if let Some(cleanup) = self.cleanup.as_mut() {
+        cleanup.arm();
+      }
       transport
         .as_mut()
         .start_send(self.frame.take().expect("ready frame"))?;
@@ -1319,9 +1357,9 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
         stability_recorded = true;
       }
       command = command_rx.recv(), if accepting => match command {
-        Some(Command::Send { frame, result }) => {
+        Some(Command::Send { frame, result, cleanup }) => {
           in_flight = Some(InFlightWrite {
-            frame: Some(frame), result, deadline: deadline_after(WRITE_TIMEOUT),
+            frame: Some(frame), result, cleanup, deadline: deadline_after(WRITE_TIMEOUT),
           });
         }
         None => break LeaseSendError::DriverStopped,
@@ -1340,7 +1378,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
           match outcome {
             Ok(()) => {
               let write = in_flight.take().expect("completed write");
-              let _ = write.result.send(Ok(()));
+              let _ = write.result.send(Ok(write.cleanup));
             }
             Err(error) => break LeaseSendError::Write(error),
           }
@@ -1647,6 +1685,114 @@ mod runtime_tests {
       tokio::time::advance(Duration::from_secs(5)).await;
       driver.await.unwrap().unwrap();
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn scoped_cleanup_arms_at_start_send_and_survives_active_cancellation() {
+    for started in [false, true] {
+      let (transport, mut peer) = fake_transport();
+      let ready_polled = Arc::new(AtomicBool::new(false));
+      let calls = Arc::new(AtomicUsize::new(0));
+      let at = if started {
+        Block::Flush
+      } else {
+        Block::Ready(ready_polled.clone())
+      };
+      let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+        inner: transport,
+        at,
+      }))]);
+      let (socket, driver) =
+        managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+          .unwrap();
+      let driver = tokio::spawn(driver);
+      let lease = socket.lease();
+      lease.wait_open().await.unwrap();
+      let count = calls.clone();
+      let mut send = socket.send_scoped(
+        SocketFrame::Text("scoped".into()),
+        SendCleanup::new(move || {
+          count.fetch_add(1, Ordering::SeqCst);
+        }),
+      );
+      assert!(send.as_mut().now_or_never().is_none());
+      if started {
+        assert_eq!(
+          peer.outgoing.recv().await,
+          Some(SocketFrame::Text("scoped".into()))
+        );
+      } else {
+        tokio::task::yield_now().await;
+        assert!(ready_polled.load(Ordering::Acquire));
+        assert!(peer.outgoing.try_recv().is_err());
+      }
+      drop(send);
+      assert_eq!(calls.load(Ordering::SeqCst), 0);
+      socket.shutdown();
+      tokio::time::advance(Duration::from_secs(5)).await;
+      driver.await.unwrap().unwrap();
+      assert_eq!(calls.load(Ordering::SeqCst), usize::from(started));
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn scoped_cleanup_survives_queued_cancellation_but_not_prequeue_drop() {
+    let (transport, mut peer) = fake_transport();
+    let open = Arc::new(AtomicBool::new(false));
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::FlushUntil(open.clone()),
+    }))]);
+    let config = ConnectionConfig {
+      command_capacity: 1,
+      ..ConnectionConfig::default()
+    };
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    socket
+      .try_send(SocketFrame::Text("blocker".into()))
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("blocker".into()))
+    );
+    let queued = Arc::new(AtomicUsize::new(0));
+    let prequeue = Arc::new(AtomicUsize::new(0));
+    for (text, count) in [("queued", queued.clone()), ("prequeue", prequeue.clone())] {
+      let cleanup = SendCleanup::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+      });
+      let mut send = socket.send_scoped(SocketFrame::Text(text.into()), cleanup);
+      assert!(send.as_mut().now_or_never().is_none());
+      drop(send);
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+    assert_eq!(prequeue.load(Ordering::SeqCst), 0);
+    open.store(true, Ordering::Release);
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("wake".into())))
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("queued".into()))
+    );
+    lease
+      .send(SocketFrame::Text("barrier".into()))
+      .await
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("barrier".into()))
+    );
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
+    assert_eq!(prequeue.load(Ordering::SeqCst), 0);
+    assert!(peer.outgoing.try_recv().is_err());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
   }
 
   #[tokio::test(start_paused = true)]
