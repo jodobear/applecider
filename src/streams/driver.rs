@@ -5,7 +5,18 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// Returns the instant `delay` from now for a driver timer.
+///
+/// Delays beyond about 30 years, including `Duration::MAX`, mean "never" and
+/// saturate there, as `tokio::time::sleep` does; adding them to an `Instant`
+/// would panic.
+pub(crate) fn deadline_after(delay: Duration) -> Instant {
+  Instant::now() + delay.min(Duration::from_secs(86_400 * 365 * 30))
+}
 
 /// Type-erased future for a composed layer driver.
 pub type Driver = Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send>>;

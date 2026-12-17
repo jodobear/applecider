@@ -5,7 +5,7 @@
 //! or awaits the driver to run connection I/O and complete shutdown.
 
 use crate::streams::{
-  BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source,
+  BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source, deadline_after,
 };
 use crate::transport::websocket::{
   ColdWebSocket, WebSocketConfig, WebSocketError, adapt_native, bounded_close,
@@ -257,7 +257,8 @@ impl From<ConnectionDriverError> for DriverError {
 ///
 /// The connection layer does not retry on its own. Each new construction needs
 /// fresh demand, such as an explicitly retried operation, and first waits out
-/// the cooldown.
+/// the cooldown. Growth saturates at `max_delay`; cooldowns beyond about 30
+/// years, including `Duration::MAX`, never elapse.
 #[derive(Clone, Debug)]
 pub struct BackoffConfig {
   /// Cooldown after the first failed construction.
@@ -282,7 +283,8 @@ impl BackoffConfig {
   fn delay(&self, failed_attempt: u32) -> Duration {
     let exponent = failed_attempt.saturating_sub(1) as i32;
     let seconds = self.initial_delay.as_secs_f64() * self.multiplier.powi(exponent);
-    Duration::from_secs_f64(seconds.min(self.max_delay.as_secs_f64()))
+    // Out-of-range or NaN products saturate at the configured ceiling.
+    Duration::try_from_secs_f64(seconds).map_or(self.max_delay, |delay| delay.min(self.max_delay))
   }
 }
 
@@ -344,7 +346,7 @@ impl ConstructionBackoff {
   pub fn record_failure(&self, _failure: ConnectionFailure) {
     let mut memory = self.memory.lock().unwrap();
     memory.failed_attempts = memory.failed_attempts.saturating_add(1);
-    memory.retry_at = Some(Instant::now() + self.config.delay(memory.failed_attempts));
+    memory.retry_at = Some(deadline_after(self.config.delay(memory.failed_attempts)));
     memory.opened_at = None;
   }
 
@@ -388,6 +390,8 @@ const MAX_COMMAND_CAPACITY: usize = usize::MAX >> 3;
 
 #[derive(Clone, Debug)]
 /// Demand, buffering, timeout, and cooldown settings for a managed connection.
+///
+/// Durations beyond about 30 years, including `Duration::MAX`, never elapse.
 pub struct ConnectionConfig {
   /// Time the last released demand keeps an open connection alive.
   pub idle_timeout: Duration,
@@ -656,7 +660,7 @@ impl ManagerState {
     {
       let state = if scope.demand.load(Ordering::Acquire) == 0 {
         ConnectionState::KeepingAlive {
-          until: Instant::now() + scope.idle_timeout,
+          until: deadline_after(scope.idle_timeout),
         }
       } else {
         ConnectionState::Open
@@ -1183,7 +1187,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       let cause = Arc::new(error.clone());
       shared.set_state(ConnectionState::BackingOff {
         attempt: backoff.failed_attempts(),
-        retry_at: Instant::now() + backoff.remaining_cooldown(),
+        retry_at: deadline_after(backoff.remaining_cooldown()),
         error: cause,
       });
       shared.finish(&scope, LeaseSendError::Write(error.clone()));
@@ -1195,7 +1199,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       let cause = Arc::new(error.clone());
       shared.set_state(ConnectionState::BackingOff {
         attempt: backoff.failed_attempts(),
-        retry_at: Instant::now() + backoff.remaining_cooldown(),
+        retry_at: deadline_after(backoff.remaining_cooldown()),
         error: cause,
       });
       shared.finish(&scope, LeaseSendError::Write(error.clone()));
@@ -1216,7 +1220,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   }
   backoff.record_open();
   scope.events.send(ConnectionEvent::Opened);
-  let stable_at = Instant::now() + config.stable_interval;
+  let stable_at = deadline_after(config.stable_interval);
   let mut stability_recorded = false;
   let mut idle_until = None;
   let terminal = loop {
@@ -1232,7 +1236,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       (false, previous) => {
         let until = match shared.state.get() {
           ConnectionState::KeepingAlive { until } => until,
-          _ => Instant::now() + config.idle_timeout,
+          _ => deadline_after(config.idle_timeout),
         };
         idle_until = Some(until);
         if previous != idle_until {
@@ -1278,7 +1282,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
     backoff.record_failure(ConnectionFailure::Transport);
     shared.set_state(ConnectionState::BackingOff {
       attempt: backoff.failed_attempts(),
-      retry_at: Instant::now() + backoff.remaining_cooldown(),
+      retry_at: deadline_after(backoff.remaining_cooldown()),
       error: Arc::new(error.clone()),
     });
   }
@@ -1899,6 +1903,76 @@ mod tests {
     tokio::time::advance(Duration::from_secs(1)).await;
     gate.refresh_stability();
     assert_eq!(gate.failed_attempts(), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn backoff_of_duration_max_saturates_without_poisoning() {
+    let never = BackoffConfig {
+      initial_delay: Duration::MAX,
+      multiplier: 1.0,
+      max_delay: Duration::MAX,
+    };
+    let doubling = BackoffConfig {
+      initial_delay: Duration::from_secs(1),
+      multiplier: 2.0,
+      max_delay: Duration::MAX,
+    };
+    // Doubling from one second first overflowed at the 64th failure.
+    for (config, failures) in [(never, 1), (doubling, 200)] {
+      let gate = ConstructionBackoff::new(config, Duration::from_secs(60));
+      for _ in 0..failures {
+        gate.record_failure(ConnectionFailure::Setup);
+      }
+      assert_eq!(gate.failed_attempts(), failures);
+      assert!(gate.remaining_cooldown() > Duration::from_secs(86_400 * 365 * 29));
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn stable_interval_of_duration_max_keeps_the_session_open() {
+    let (transport, mut peer) = fake_transport();
+    let mut config = config();
+    config.stable_interval = Duration::MAX;
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    lease.send(SocketFrame::Text("open".into())).await.unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("open".into()))
+    );
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn zero_idle_releases_at_once_and_duration_max_never_does() {
+    for idle_timeout in [Duration::ZERO, Duration::MAX] {
+      let (transport, _peer) = fake_transport();
+      let mut config = config();
+      config.idle_timeout = idle_timeout;
+      let connector = FakeConnector::new(vec![Ok(transport)]);
+      let (socket, driver) =
+        managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+      let driver = tokio::spawn(driver);
+      let lease = socket.lease();
+      lease.wait_open().await.unwrap();
+      drop(lease);
+      if idle_timeout.is_zero() {
+        wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
+      } else {
+        tokio::time::advance(Duration::from_secs(86_400 * 365)).await;
+        assert!(matches!(
+          socket.current_state(),
+          ConnectionState::KeepingAlive { .. }
+        ));
+      }
+      socket.shutdown();
+      driver.await.unwrap().unwrap();
+    }
   }
 
   #[tokio::test(start_paused = true)]

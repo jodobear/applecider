@@ -19,7 +19,8 @@ pub enum ResetPolicy {
   Immediate,
   /// Retain the generation until another reset condition discards it.
   Never,
-  /// Retain the generation for the supplied interval.
+  /// Retain the generation for the supplied interval. Intervals beyond about
+  /// 30 years, including `Duration::MAX`, never elapse.
   Delayed(Duration),
 }
 
@@ -442,7 +443,7 @@ where
           task.abort();
         }
         let owned = Arc::clone(inner);
-        let deadline = tokio::time::Instant::now() + delay;
+        let deadline = super::deadline_after(delay);
         let task = tokio::spawn(async move {
           tokio::time::sleep_until(deadline).await;
           Self::reset(&owned, id, Some(token));
@@ -825,6 +826,28 @@ mod tests {
     tokio::task::yield_now().await;
     assert_eq!(opens.load(Ordering::SeqCst), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn keep_alive_of_duration_max_never_resets() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let never = ResetPolicy::Delayed(std::time::Duration::MAX);
+    let shared = Shared::new(
+      pending_session(Arc::clone(&opens), Arc::clone(&drops)),
+      ShareConfig::new(8).with_ref_count_reset(never),
+    )
+    .unwrap();
+    let mut first = shared.events();
+    assert!(first.next().now_or_never().is_none());
+    drop(first);
+    tokio::time::advance(std::time::Duration::from_secs(86_400 * 365)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let mut renewed = shared.events();
+    assert!(renewed.next().now_or_never().is_none());
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
   }
 
   #[tokio::test]
