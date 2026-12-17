@@ -63,7 +63,11 @@ impl TypedRelaySocket for TestSocket {
     self.closes.fetch_add(1, Ordering::SeqCst);
     Ok(())
   }
-  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+  fn send_event(
+    &self,
+    _: Event,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
+  {
     Box::pin(async { Ok(()) })
   }
   fn capabilities(&self) -> RelayCapabilities {
@@ -184,7 +188,11 @@ impl TypedRelaySocket for BurstSocket {
   fn close_req(&self, _: String) -> Result<(), SendError> {
     Ok(())
   }
-  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+  fn send_event(
+    &self,
+    _: Event,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
+  {
     Box::pin(async { Ok(()) })
   }
   fn capabilities(&self) -> RelayCapabilities {

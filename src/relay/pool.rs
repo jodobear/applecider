@@ -945,7 +945,10 @@ mod tests {
       Ok(())
     }
 
-    fn send_event(&self, _event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+    fn send_event(
+      &self,
+      _event: Event,
+    ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
       Box::pin(async { Ok(()) })
     }
 
