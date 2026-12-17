@@ -29,9 +29,14 @@ use fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, event, id
 const R1: &str = "wss://r1.example/";
 const R2: &str = "wss://r2.example/";
 
+/// The only parent signal the scripted socket sends: the connection dropped.
 #[derive(Clone, Debug)]
 struct Parent;
-impl rustic_applesauce::relay::ParentSignal for Parent {}
+impl rustic_applesauce::relay::ParentSignal for Parent {
+  fn disconnected(&self) -> bool {
+    true
+  }
+}
 
 /// A socket the test drives by hand: it reports each REQ and CLOSE and sends
 /// whatever frames the test pushes.
@@ -110,6 +115,18 @@ impl Remote {
     let id = self.sub.clone();
     let message = RelayMessage::Event { id, event };
     self.replies.send(RelayEvent::Message(message)).unwrap();
+  }
+
+  fn close(&self, reason: &str) {
+    let message = RelayMessage::Closed {
+      id: self.sub.clone(),
+      message: reason.into(),
+    };
+    self.replies.send(RelayEvent::Message(message)).unwrap();
+  }
+
+  fn disconnect(&self) {
+    self.replies.send(RelayEvent::Parent(Parent)).unwrap();
   }
 
   fn eose(&self) {
@@ -309,4 +326,34 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
   assert_eq!(slot.current().unwrap().as_event().id, id(BROKEN_43));
   assert!(slot.content().unwrap().is_err());
   assert_eq!(seen_on(&store, BROKEN_43), [R1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_returns_once_every_relay_closed_or_failed() {
+  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let never = std::future::pending();
+  let follow = follow_into(&mut store, &pooled, &filters, || NOW, never);
+  let script = async {
+    let [r1, r2] = &mut remotes[..] else {
+      unreachable!()
+    };
+    r1.accept().await;
+    r2.accept().await;
+    r1.eose();
+    r1.close("rate-limited: slow down");
+    r2.send(event(OLD_41));
+    r2.disconnect();
+  };
+  let (reports, ()) = tokio::join!(follow, script);
+
+  assert_eq!(ends(&reports), [(R1, false, 0, 0), (R2, false, 0, 0)]);
+  assert!(matches!(
+    &reports[0].end,
+    Some(FetchEnd::Closed { message }) if message == "rate-limited: slow down"
+  ));
+  assert!(matches!(reports[1].end, Some(FetchEnd::Failed(_))));
+  assert_eq!(reports[1].accepted, 1);
+  assert_eq!(seen_on(&store, OLD_41), [R2]);
 }

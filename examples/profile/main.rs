@@ -34,12 +34,12 @@ commands:
 options:
   --import=FILE    import signed events first, one JSON object per line
   --relay=URL      a relay to ask; repeat for more (fetch and follow)
-  --timeout=SECS   how long each relay has to answer a fetch (default 10)
-  --seconds=SECS   stop following after this long
+  --timeout=SECS   how long each relay has to answer (fetch; default 10)
+  --seconds=SECS   stop after this long (follow)
 
 pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
 an unreadable file. fetch exits with 2 when a relay did not finish, and follow
-when a relay closed or failed.";
+when a relay closed or failed. follow does not reconnect a lost relay.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -86,11 +86,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         .filter(|&seconds| seconds > 0)
         .ok_or_else(|| format!("{name} needs a positive whole number of seconds"))
     };
+    let command = &parsed.command;
     match name {
       "--import" => parsed.import = Some(value.to_owned()),
-      "--relay" => parsed.relays.push(value.to_owned()),
-      "--timeout" => parsed.timeout = Duration::from_secs(seconds()?),
-      "--seconds" => parsed.seconds = Some(seconds()?),
+      "--relay" if *command != Command::Read => parsed.relays.push(value.to_owned()),
+      "--timeout" if *command == Command::Fetch => parsed.timeout = Duration::from_secs(seconds()?),
+      "--seconds" if *command == Command::Follow => parsed.seconds = Some(seconds()?),
+      "--relay" | "--timeout" | "--seconds" => {
+        return Err(format!("{name} does not apply to this command"));
+      }
       _ => return Err(format!("unknown option {name}")),
     }
   }
@@ -154,20 +158,26 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
   let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default())
     .expect("the default pool config is valid");
   let driver = tokio::spawn(driver);
-  let mut relays = Vec::new();
+  let (mut relays, mut bad_relay) = (Vec::new(), false);
   for url in &args.relays {
     match pool.relay(url) {
-      // A follow resubscribes after a lost connection; the socket's backoff
-      // paces the attempts.
-      Ok(relay) if args.command == Command::Follow => {
-        relays.push(relay.with_retry_attempts(usize::MAX))
+      // The pool keeps one entry per identity, so a repeat is the same relay.
+      Ok(relay)
+        if relays
+          .iter()
+          .any(|known: &PooledRelay<_>| known.identity() == relay.identity()) =>
+      {
+        eprintln!("relay {url}: given twice, asking it once")
       }
       Ok(relay) => relays.push(relay),
-      Err(error) => eprintln!("relay {url}: {error}"),
+      Err(error) => {
+        eprintln!("relay {url}: {error}");
+        bad_relay = true;
+      }
     }
   }
 
-  let code = if relays.len() < args.relays.len() {
+  let code = if bad_relay {
     ExitCode::from(1)
   } else {
     let filters = [Filter {
@@ -208,7 +218,7 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       Ok(Err(error)) => eprintln!("pool driver: {error}"),
       Err(error) => eprintln!("pool driver task: {error}"),
     },
-    _ = tokio::signal::ctrl_c() => eprintln!("interrupted while closing relays"),
+    Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted while closing relays"),
   }
   code
 }
@@ -231,7 +241,7 @@ async fn follow<S: TypedRelaySocket>(
       }
     };
     tokio::select! {
-      _ = tokio::signal::ctrl_c() => eprintln!("interrupted"),
+      Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted"),
       () = deadline => {}
     }
   };
@@ -421,6 +431,9 @@ mod tests {
       "list abc",
       "read",
       "read abc --import",
+      "read abc --relay=r",
+      "fetch abc --relay=r --seconds=3",
+      "follow abc --relay=r --timeout=3",
       "read abc --colour=red",
       "fetch abc",
       "fetch abc --relay=r --timeout=0",
