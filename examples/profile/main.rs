@@ -49,7 +49,8 @@ pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
 an unreadable file. fetch and follow exit with 2 unless every relay finished:
 for fetch, the relay sent all its stored events; for follow, it did that and
 its subscription was still open at the end. If the reader of stdout goes
-away, for example with | head, the command stops quietly and exits with 0.";
+away, for example with | head, the command stops quietly at its next write
+and exits with 0; follow writes only when the profile changes.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {

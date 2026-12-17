@@ -10,10 +10,11 @@
 
 use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
-  PooledRelay, PooledRelayError, RelayIdentity, RelayOperationError, RequestEvent,
+  ParentSignal, PooledRelay, PooledRelayError, RelayIdentity, RelayOperationError, RequestEvent,
   SubscriptionEvent, TypedRelaySocket,
 };
 use crate::store::EventStore;
+use crate::streams::SendError;
 use futures_util::future::{self, Either};
 use futures_util::{Stream, StreamExt, stream};
 use std::pin::{Pin, pin};
@@ -213,8 +214,10 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 /// not apply.
 ///
 /// The policy limits failures in a row. Once a new subscription sends EOSE,
-/// the relay is back, so its count and delay start over. Delays are fixed by
-/// the policy, with no random jitter, so a test can predict every reconnect.
+/// the relay is back, so its count and delay start over. A relay that sends
+/// EOSE and then fails every time is therefore reconnected until the stop,
+/// once per `first_delay`. Delays are fixed by the policy, with no random
+/// jitter, so a test can predict every reconnect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reconnect {
   attempts: usize,
@@ -349,8 +352,9 @@ fn until_error<T, E>(
   })
 }
 
-/// Returns `true` for a failure a new subscription can fix.
-fn worth_reconnecting<P>(error: &PooledRelayError<RelayOperationError<P>>) -> bool {
+/// Returns `true` for a failure a new subscription can fix. A stopped socket
+/// driver, seen as a refused send or a cancelled connection, stays stopped.
+fn worth_reconnecting<P: ParentSignal>(error: &PooledRelayError<RelayOperationError<P>>) -> bool {
   use RelayOperationError as Operation;
   match error {
     PooledRelayError::Lagged { .. } => true,
@@ -358,9 +362,10 @@ fn worth_reconnecting<P>(error: &PooledRelayError<RelayOperationError<P>>) -> bo
     | PooledRelayError::PoolShutdown
     | PooledRelayError::DriverStopped => false,
     PooledRelayError::Relay(error) => match error {
+      Operation::Admission(SendError::Stopped) => false,
+      Operation::Transport(parent) => !parent.cancelled(),
       Operation::Admission(_)
       | Operation::Lagged { .. }
-      | Operation::Transport(_)
       | Operation::Timeout { .. }
       | Operation::ReplyViewExhausted => true,
       Operation::InvalidInput(_) | Operation::CapabilityMissing(_) => false,
@@ -405,11 +410,28 @@ mod tests {
 
   #[test]
   fn only_failures_a_new_subscription_can_fix_are_reconnected() {
-    use crate::relay::{PooledRelayError as Pooled, RelayCapability, RelayOperationError as Op};
-    let worth = |error: Pooled<Op<()>>| worth_reconnecting(&error);
+    use crate::relay::{
+      ParentSignal, PooledRelayError as Pooled, RelayCapability, RelayOperationError as Op,
+    };
+    use crate::streams::SendError;
+
+    /// A connection parent value: dropped, or cancelled because its driver
+    /// stopped.
+    struct Parent {
+      cancelled: bool,
+    }
+    impl ParentSignal for Parent {
+      fn cancelled(&self) -> bool {
+        self.cancelled
+      }
+    }
+
+    let worth = |error: Pooled<Op<Parent>>| worth_reconnecting(&error);
     assert!(worth(Pooled::Lagged { missed: 1 }));
     assert!(worth(Pooled::Relay(Op::Lagged { missed: 1 })));
-    assert!(worth(Pooled::Relay(Op::Transport(()))));
+    let dropped = Parent { cancelled: false };
+    assert!(worth(Pooled::Relay(Op::Transport(dropped))));
+    assert!(worth(Pooled::Relay(Op::Admission(SendError::NotOpen))));
     assert!(worth(Pooled::Relay(Op::ReplyViewExhausted)));
     let timeout = Op::Timeout {
       duration: Duration::from_secs(1),
@@ -420,6 +442,9 @@ mod tests {
     assert!(!worth(Pooled::DriverStopped));
     let missing = Op::CapabilityMissing(RelayCapability::Eose);
     assert!(!worth(Pooled::Relay(missing)));
+    assert!(!worth(Pooled::Relay(Op::Admission(SendError::Stopped))));
+    let cancelled = Parent { cancelled: true };
+    assert!(!worth(Pooled::Relay(Op::Transport(cancelled))));
   }
 
   #[test]
