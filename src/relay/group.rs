@@ -779,10 +779,10 @@ where
                   yield Err(GroupOperationError::Membership(ShareError::Lagged { missed: 0 }));
                   return;
                 }
-                for relay in current.difference(&next).cloned().collect::<Vec<_>>() {
-                  merged.remove(&relay);
+                for relay in current.difference(&next) {
+                  merged.remove(relay);
                 }
-                for relay in next.difference(&current).cloned().collect::<Vec<_>>() {
+                for relay in next.difference(&current).cloned() {
                   let child = match pool.relay_identity(relay.clone()) {
                     Ok(pooled) => Box::pin(pooled.subscribe(filters.clone()).activate().map({ let relay = relay.clone(); move |outcome| RelayTagged { relay: relay.clone(), outcome: outcome.map_err(GroupRelayError::Operation) } })) as crate::streams::BoxStream<_>,
                     Err(error) => Box::pin(futures_util::stream::iter([RelayTagged { relay: relay.clone(), outcome: Err(GroupRelayError::Pool(Arc::new(error))) }])),
@@ -802,8 +802,8 @@ where
               Some(Ok(next)) => {
                 let next = next.into_iter().collect::<BTreeSet<_>>();
                 if next.len() > capacity.get() { yield Err(GroupOperationError::Membership(ShareError::Lagged { missed: 0 })); return; }
-                for relay in current.difference(&next).cloned().collect::<Vec<_>>() { merged.remove(&relay); }
-                for relay in next.difference(&current).cloned().collect::<Vec<_>>() {
+                for relay in current.difference(&next) { merged.remove(relay); }
+                for relay in next.difference(&current).cloned() {
                   let child = match pool.relay_identity(relay.clone()) {
                     Ok(pooled) => Box::pin(pooled.subscribe(filters.clone()).activate().map({ let relay = relay.clone(); move |outcome| RelayTagged { relay: relay.clone(), outcome: outcome.map_err(GroupRelayError::Operation) } })) as crate::streams::BoxStream<_>,
                     Err(error) => Box::pin(futures_util::stream::iter([RelayTagged { relay: relay.clone(), outcome: Err(GroupRelayError::Pool(Arc::new(error))) }])),
@@ -948,8 +948,8 @@ where
               Some(Ok(next)) => {
                 let next = next.into_iter().collect::<BTreeSet<_>>();
                 if next.len() > capacity.get() { yield Err(GroupOperationError::Membership(ShareError::Lagged { missed: 0 })); return; }
-                for relay in current.difference(&next).cloned().collect::<Vec<_>>() { merged.remove(&relay); }
-                for relay in next.difference(&current).cloned().collect::<Vec<_>>() {
+                for relay in current.difference(&next) { merged.remove(relay); }
+                for relay in next.difference(&current).cloned() {
                   let child = match pool.relay_identity(relay.clone()) {
                     Ok(pooled) => Box::pin(build(&pooled).activate().map({ let relay = relay.clone(); move |outcome| RelayTagged { relay: relay.clone(), outcome: outcome.map_err(GroupRelayError::Operation) } })) as crate::streams::BoxStream<_>,
                     Err(error) => Box::pin(futures_util::stream::iter([RelayTagged { relay: relay.clone(), outcome: Err(GroupRelayError::Pool(Arc::new(error))) }])),
@@ -969,8 +969,8 @@ where
               Some(Ok(next)) => {
                 let next = next.into_iter().collect::<BTreeSet<_>>();
                 if next.len() > capacity.get() { yield Err(GroupOperationError::Membership(ShareError::Lagged { missed: 0 })); return; }
-                for relay in current.difference(&next).cloned().collect::<Vec<_>>() { merged.remove(&relay); }
-                for relay in next.difference(&current).cloned().collect::<Vec<_>>() {
+                for relay in current.difference(&next) { merged.remove(relay); }
+                for relay in next.difference(&current).cloned() {
                   let child = match pool.relay_identity(relay.clone()) {
                     Ok(pooled) => Box::pin(build(&pooled).activate().map({ let relay = relay.clone(); move |outcome| RelayTagged { relay: relay.clone(), outcome: outcome.map_err(GroupRelayError::Operation) } })) as crate::streams::BoxStream<_>,
                     Err(error) => Box::pin(futures_util::stream::iter([RelayTagged { relay: relay.clone(), outcome: Err(GroupRelayError::Pool(Arc::new(error))) }])),

@@ -364,9 +364,10 @@ pub fn decode_relay_message_with_metadata(
     }
   }
 
-  let value: Value = serde_json::from_str(raw).map_err(|error| failure(raw, error.to_string()))?;
+  let mut value: Value =
+    serde_json::from_str(raw).map_err(|error| failure(raw, error.to_string()))?;
   let values = value
-    .as_array()
+    .as_array_mut()
     .ok_or_else(|| failure(raw, "relay message is not a JSON array"))?;
   let label = values
     .first()
@@ -406,11 +407,8 @@ pub fn decode_relay_message_with_metadata(
         ));
       }
       let id = subscription_id_at(1)?;
-      let event = values
-        .get(2)
-        .cloned()
-        .ok_or_else(|| failure(raw, "EVENT has no event object"))?;
-      let event = serde_json::from_value(event).map_err(|error| failure(raw, error.to_string()))?;
+      let event = serde_json::from_value(values[2].take())
+        .map_err(|error| failure(raw, error.to_string()))?;
       Ok(RelayMessage::Event { id, event })
     }
     "OK" if matches!(values.len(), 4 | 5) => {
@@ -2539,7 +2537,7 @@ mod tests {
       r#"["EOSE",""]"#.to_owned(),
       json!(["CLOSED", too_long, "reason"]).to_string(),
     ] {
-      assert!(decode_relay_message(&raw).is_err(), "accepted relay: {raw}");
+      assert_eq!(decode_relay_message(&raw).unwrap_err().raw, raw);
     }
 
     assert!(decode_client_message(r#"["REQ","x",{}]"#).is_ok());
