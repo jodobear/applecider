@@ -199,6 +199,9 @@ pub enum RelayPoolError<E> {
   /// A per-relay configuration was invalid before allocation.
   Config(PoolConfigError),
   /// A live identity cannot be rebuilt with different physical settings.
+  ///
+  /// `Display` omits the identity because its path or query can carry an
+  /// access token. Read `identity` to show it deliberately.
   ConfigurationConflict {
     /// The existing canonical relay identity.
     identity: RelayIdentity,
@@ -213,11 +216,8 @@ impl<E: fmt::Display> fmt::Display for RelayPoolError<E> {
       Self::Identity(error) => write!(f, "invalid relay identity: {error}"),
       Self::Factory(error) => write!(f, "relay factory failed: {error}"),
       Self::Config(error) => write!(f, "invalid relay pool configuration: {error}"),
-      Self::ConfigurationConflict { identity } => {
-        write!(
-          f,
-          "relay {identity} already has incompatible physical settings"
-        )
+      Self::ConfigurationConflict { .. } => {
+        f.write_str("relay already has incompatible physical settings")
       }
       Self::Shutdown => f.write_str("relay pool has been shut down"),
     }
@@ -1111,6 +1111,16 @@ mod tests {
       pool.relay_with_config("wss://relay.example", incompatible),
       Err(RelayPoolError::ConfigurationConflict { .. })
     ));
+  }
+
+  #[test]
+  fn configuration_conflict_display_omits_the_identity() {
+    let identity = RelayIdentity::try_new("wss://relay.example/?token=SECRET").unwrap();
+    let error = RelayPoolError::<Infallible>::ConfigurationConflict { identity };
+    assert_eq!(
+      error.to_string(),
+      "relay already has incompatible physical settings"
+    );
   }
 
   #[tokio::test]
