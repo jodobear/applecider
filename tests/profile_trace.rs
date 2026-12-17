@@ -13,7 +13,10 @@ use rustic_applesauce::{Event, Filter};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::pending;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
@@ -46,6 +49,7 @@ struct ManualSocket {
   replies: broadcast::Sender<RelayEvent<Parent>>,
   reqs: mpsc::UnboundedSender<String>,
   closed: Arc<Mutex<Vec<String>>>,
+  fail_next: Arc<AtomicBool>,
 }
 
 impl TypedRelaySocket for ManualSocket {
@@ -63,6 +67,9 @@ impl TypedRelaySocket for ManualSocket {
     _: ReqMode,
     mut cleanup: rustic_applesauce::streams::SendCleanup,
   ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    if self.fail_next.swap(false, Ordering::SeqCst) {
+      return Box::pin(async { Err(ReqAdmissionError::Transport(SendError::NotOpen)) });
+    }
     cleanup.arm();
     let _ = self.reqs.send(id);
     Box::pin(async move { Ok(cleanup) })
@@ -110,12 +117,16 @@ struct Remote {
   reqs: mpsc::UnboundedReceiver<String>,
   closed: Arc<Mutex<Vec<String>>>,
   sub: String,
+  fail_next: Arc<AtomicBool>,
 }
 
 impl Remote {
   /// Waits for the next REQ and answers it from now on.
   async fn accept(&mut self) {
-    self.sub = self.reqs.recv().await.unwrap();
+    self.sub = tokio::time::timeout(Duration::from_secs(30), self.reqs.recv())
+      .await
+      .expect("scripted relay never received REQ")
+      .expect("REQ sender closed");
   }
 
   fn send(&self, event: Event) {
@@ -156,10 +167,12 @@ fn relays_with(urls: &[&str], config: PoolConfig) -> (Vec<PooledRelay<ManualSock
     let (replies, _) = broadcast::channel(16);
     let (reqs_tx, reqs) = mpsc::unbounded_channel();
     let closed = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
     let socket = ManualSocket {
       replies: replies.clone(),
       reqs: reqs_tx,
       closed: Arc::clone(&closed),
+      fail_next: fail_next.clone(),
     };
     sockets.insert((*url).to_owned(), socket);
     let sub = String::new();
@@ -168,11 +181,20 @@ fn relays_with(urls: &[&str], config: PoolConfig) -> (Vec<PooledRelay<ManualSock
       reqs,
       closed,
       sub,
+      fail_next,
     });
   }
   let (pool, _driver) = RelayPool::new(ManualFactory(sockets), config).unwrap();
   let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
   (pooled, remotes)
+}
+
+// Exceeds every intended request/backoff delay in these traces. A missing
+// REQ or lost terminal reply must fail instead of hanging mutation checks.
+async fn bounded_trace<T>(trace: impl Future<Output = T>) -> T {
+  tokio::time::timeout(Duration::from_secs(30), trace)
+    .await
+    .expect("scripted trace stalled")
 }
 
 fn alice_profiles() -> Filter {
@@ -272,7 +294,7 @@ async fn finite_trace(first: &str, second: &str) -> EventStore {
 
     r1.eose();
   };
-  let (reports, ()) = tokio::join!(fetch, script);
+  let (reports, ()) = bounded_trace(async { tokio::join!(fetch, script) }).await;
 
   assert_eq!(ends(&reports), [(R1, true, 1, 1), (R2, false, 0, 0)]);
   assert!(matches!(reports[1].end, Some(FetchEnd::Failed(_))));
@@ -326,7 +348,7 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
     assert_eq!(current_id(&view), id(BROKEN_43));
     stop_tx.send(()).unwrap();
   };
-  let (reports, ()) = tokio::join!(follow, script);
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
 
   assert_eq!(ends(&reports), [(R1, true, 0, 0)]);
   assert_eq!(reports[0].accepted, 2);
@@ -371,7 +393,7 @@ async fn follow_returns_once_every_relay_closed_or_failed() {
     r2.send(event(OLD_41));
     r2.disconnect();
   };
-  let (reports, ()) = tokio::join!(follow, script);
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
 
   assert_eq!(ends(&reports), [(R1, false, 0, 0), (R2, false, 0, 0)]);
   assert!(matches!(
@@ -423,7 +445,7 @@ async fn follow_reconnects_failed_relays_after_a_delay_but_not_closed_ones() {
     assert_eq!(reconnected(r1).await, 2 * second);
     r1.disconnect();
   };
-  let (reports, ()) = tokio::join!(follow, script);
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
 
   // R1 reconnected four times and then failed; R2 refused and was left alone.
   let [r1, r2] = &reports[..] else {
@@ -468,7 +490,7 @@ async fn a_lagging_subscription_is_closed_before_its_reconnect() {
     tokio::time::sleep(second).await;
     stop_tx.send(()).unwrap();
   };
-  let (reports, ()) = tokio::join!(follow, script);
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
 
   let report = &reports[0];
   assert_eq!(report.reconnects, 1);
@@ -496,7 +518,7 @@ async fn closed_at_capacity_one_never_reconnects() {
     assert!(remote.reqs.try_recv().is_err(), "CLOSED caused another REQ");
   };
   let (reports, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-    tokio::join!(follow, script)
+    bounded_trace(async { tokio::join!(follow, script) }).await
   })
   .await
   .expect("CLOSED did not finish follow");
@@ -509,4 +531,195 @@ async fn closed_at_capacity_one_never_reconnects() {
     Some(FetchEnd::Closed { message }) if message == "blocked: not allowed"));
   assert_eq!(report.accepted, 0);
   assert_eq!(store.revision(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_during_backoff_counts_no_retry() {
+  let (pooled, mut remotes) = relays(&[R1]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let (stop_tx, stop) = oneshot::channel::<()>();
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::with_backoff(1, second, second),
+    || NOW,
+    async {
+      let _ = stop.await;
+    },
+  );
+  let script = async {
+    let remote = &mut remotes[0];
+    remote.accept().await;
+    remote.disconnect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(remote.reqs.try_recv().is_err());
+    stop_tx.send(()).unwrap();
+  };
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
+  assert_eq!(reports[0].reconnects, 0);
+  assert!(reports[0].last_reconnect_error.is_some());
+  assert!(!reports[0].is_complete());
+  assert!(matches!(reports[0].end, Some(FetchEnd::Failed(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_ready_at_retry_deadline_starts_no_attempt() {
+  let (pooled, mut remotes) = relays(&[R1]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let (stop_tx, stop) = oneshot::channel::<()>();
+  let mut follow = Box::pin(follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::with_backoff(1, second, second),
+    || NOW,
+    async {
+      let _ = stop.await;
+    },
+  ));
+  assert!(follow.as_mut().now_or_never().is_none());
+  remotes[0].accept().await;
+  remotes[0].disconnect();
+  tokio::task::yield_now().await;
+  assert!(follow.as_mut().now_or_never().is_none());
+  tokio::time::advance(second).await;
+  stop_tx.send(()).unwrap();
+  let reports = follow.await;
+  assert_eq!(reports[0].reconnects, 0);
+  assert!(reports[0].last_reconnect_error.is_some());
+  assert!(matches!(reports[0].end, Some(FetchEnd::Failed(_))));
+  assert!(remotes[0].reqs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_failed_open_counts_started_attempt() {
+  let (pooled, mut remotes) = relays(&[R1]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::with_backoff(1, second, second),
+    || NOW,
+    pending(),
+  );
+  let script = async {
+    remotes[0].accept().await;
+    remotes[0].fail_next.store(true, Ordering::SeqCst);
+    remotes[0].disconnect();
+  };
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
+  assert_eq!(reports[0].reconnects, 1);
+  assert!(matches!(
+    reports[0].end,
+    Some(FetchEnd::Failed(
+      rustic_applesauce::relay::PooledRelayError::Relay(
+        rustic_applesauce::relay::RelayOperationError::Admission(SendError::NotOpen)
+      )
+    ))
+  ));
+  assert!(remotes[0].reqs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sibling_eose_does_not_reset_failed_relays_retry_budget() {
+  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let mut store = EventStore::new();
+  let (_, mut changes) = store.changes();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::with_backoff(1, second, second),
+    || NOW,
+    pending(),
+  );
+  let script = async {
+    let [r1, r2] = &mut remotes[..] else {
+      unreachable!()
+    };
+    r1.accept().await;
+    r2.accept().await;
+    r1.disconnect();
+    r1.accept().await;
+    r2.eose();
+    r2.send(event(OLD_41));
+    // Ingestion is a barrier: R2's ordered EOSE was processed before R1 fails.
+    assert_eq!(next_change(&mut changes).await.0, id(OLD_41));
+    r2.close("done");
+    r1.disconnect();
+  };
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
+  assert_eq!(reports[0].reconnects, 1);
+  assert!(matches!(reports[0].end, Some(FetchEnd::Failed(_))));
+  assert_eq!(reports[1].reconnects, 0);
+  assert!(remotes[0].reqs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_retains_immediate_pool_shutdown_error() {
+  let (replies, _) = broadcast::channel(16);
+  let (reqs_tx, reqs) = mpsc::unbounded_channel();
+  let closed = Arc::new(Mutex::new(Vec::new()));
+  let fail_next = Arc::new(AtomicBool::new(false));
+  let socket = ManualSocket {
+    replies: replies.clone(),
+    reqs: reqs_tx,
+    closed: closed.clone(),
+    fail_next: fail_next.clone(),
+  };
+  let (pool, _driver) = RelayPool::new(
+    ManualFactory(HashMap::from([(R1.to_owned(), socket)])),
+    PoolConfig::default(),
+  )
+  .unwrap();
+  let pooled = [pool.relay(R1).unwrap()];
+  let mut remote = Remote {
+    replies,
+    reqs,
+    closed,
+    sub: String::new(),
+    fail_next,
+  };
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let mut follow = Box::pin(follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::with_backoff(2, second, second),
+    || NOW,
+    pending(),
+  ));
+  assert!(follow.as_mut().now_or_never().is_none());
+  remote.accept().await;
+  remote.disconnect();
+  tokio::task::yield_now().await;
+  assert!(follow.as_mut().now_or_never().is_none());
+  pool.shutdown();
+  tokio::time::advance(second).await;
+  // The retry's first child poll fails synchronously in the pooled guard.
+  // Its ready error must survive the start notification, without another REQ.
+  let reports = follow
+    .as_mut()
+    .now_or_never()
+    .expect("immediate error was lost");
+  assert_eq!(reports[0].reconnects, 1);
+  assert!(matches!(
+    reports[0].end,
+    Some(FetchEnd::Failed(
+      rustic_applesauce::relay::PooledRelayError::PoolShutdown
+    ))
+  ));
+  assert!(remote.reqs.try_recv().is_err());
 }
