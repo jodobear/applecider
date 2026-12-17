@@ -10,13 +10,13 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 | Verification | [verified.rs](../src/event/verified.rs): `VerifiedEvent::try_from(Event)` rejects non-lowercase or wrong-length hex, off-curve keys, kinds above 65535 and empty tags, then recomputes the ID and verifies the signature. Fields stay private and unchanged; no unchecked constructor or deserialization. `VerifyError` returns the rejected event with the failed check. Request filters remain the caller's check. |
 | Profiles | [profile.rs](../src/profile.rs): `ProfileSlot` keeps one author's current kind-0 `VerifiedEvent` using `replace_key` and `candidate_wins`, returning displaced events. `ProfileContent` parses content separately, keeping unknown fields. |
 | Store | [store.rs](../src/store.rs): `EventStore` keeps inserted `VerifiedEvent`s by ID up to its capacity, the relays that sent it, a `ProfileSlot` per author and a revision. One `&mut` insert commits event, sighting and profile change together; local imports credit no relay. Each insert takes the caller's `now` and refuses profiles dated more than 15 minutes after it (decision 29). `watch_profile` coalesces to the current profile; `changes` delivers every change in revision order and reports lag. Both start from a snapshot taken under the same borrow and do no relay work. `profiles_of` lists an author's stored profiles best first. Holds 65,536 events by default; past that it evicts the earliest-stored events but never a watched current profile (decision 28). |
-| Client | [client.rs](../src/client.rs): `fetch_into` runs one finite request per caller-chosen `PooledRelay`, checks each candidate against the request filters, verifies it, and inserts it crediting that relay. Returns per-relay counts, including ID mismatches by content shape, undecodable frames and refused future-dated profiles, and how each request ended; a timeout keeps what was accepted. No routing, retries or live watch yet. |
+| Client | [client.rs](../src/client.rs): `fetch_into` runs one finite request per caller-chosen `PooledRelay`, checks each candidate against the request filters, verifies it, and inserts it crediting that relay. Returns per-relay counts, including ID mismatches by content shape, undecodable frames and refused future-dated profiles, and how each request ended; a timeout keeps what was accepted. `follow_into` applies the same checks to one live subscription per relay until the caller's stop future completes, then closes them. No routing yet. |
 | Streams | [streams/](../src/streams/mod.rs): `Source`, `Sender`, `Duplex`, lazy `OperationSpec`/`Operation`, bounded views, sharing, operators, driver/shutdown contracts. |
 | Transport | [connection.rs](../src/transport/connection.rs): demand, lifecycle, command admission, cooldown, teardown. [websocket.rs](../src/transport/websocket.rs): finite WebSocket sessions. |
 | Relay protocol | [protocol.rs](../src/relay/protocol.rs): NIP-01 codecs, capabilities, live subscriptions, finite requests, publication acknowledgments, parent events. |
 | Identity/pool | [identity.rs](../src/relay/identity.rs): canonical relay keys. [pool.rs](../src/relay/pool.rs): relay reuse, pooled handles, aggregate driver. |
 | Groups | [group.rs](../src/relay/group.rs): fixed/dynamic membership, per-relay tagged outcomes, bounded deduplication, finite completion policies. Fan-out belongs here; pool has no pool-wide request/subscribe/publish methods. |
-| Hosts | [demo example](../examples/demo/main.rs), [demos/](../examples/demo/demos/mod.rs): assemble handles/drivers, poll ops, report outcomes, request/await shutdown. |
+| Hosts | [demo example](../examples/demo/main.rs), [demos/](../examples/demo/demos/mod.rs): assemble handles/drivers, poll ops, report outcomes, request/await shutdown. [Profile CLI](../examples/profile/main.rs): imports a file, fetches or follows one author's profile, prints JSON lines to stdout and diagnostics to stderr, and joins the pool driver on exit. |
 
 ### Operation flow
 
@@ -91,7 +91,7 @@ Original [lifecycle](https://github.com/hzrd149/rustic-applesauce/blob/f026dca24
 
 ### Profile call patterns
 
-`store.profile` and `store.watch_profile` are implemented on `EventStore`. `fetch_into` covers the finite fetch row for explicit relays; `client.watch_profile` remains a proposal.
+`store.profile` and `store.watch_profile` are implemented on `EventStore`. `fetch_into` covers the finite fetch row for explicit relays. `follow_into` with a store watch covers the live row; a `client.watch_profile` handle that owns its demand remains a proposal.
 
 | Sketch | Result | Network effect |
 |---|---|---|

@@ -2,7 +2,7 @@
 
 Idiomatic Rust library for Nostr relay work as lazy async streams on Tokio. Package `rustic-applesauce`, import `rustic_applesauce`.
 
-Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` keeps verified events in memory with their relay sightings and current profiles, and offers local profile watches and an ordered change feed. `client::fetch_into` fetches from explicit relays into the store, crediting only verified events that match the request. Persistent stores, live network watches, routing, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
+Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` keeps verified events in memory with their relay sightings and current profiles, and offers local profile watches and an ordered change feed. `client::fetch_into` fetches from explicit relays into the store, and `client::follow_into` keeps live subscriptions feeding it. Both credit only verified events that match the request. Persistent stores, routing, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
 
 ## Current API
 
@@ -29,11 +29,15 @@ cargo run --locked --example demo -- relay-websocket wss://nos.lol --seconds=10
 # Discover NIP-66 relays, request across five selected relays.
 cargo run --locked --example demo -- relay-group wss://relay.nostr.watch --count=5
 
+# Fetch one author's profile from two relays, then follow it for a minute.
+cargo run --locked --example profile -- fetch <pubkey> --relay=wss://nos.lol --relay=wss://relay.damus.io
+cargo run --locked --example profile -- follow <pubkey> --relay=wss://nos.lol --seconds=60
+
 # Generate local API reference.
 cargo doc --locked --no-deps --open
 ```
 
-[Demo dispatcher](examples/demo/main.rs) defines flags/defaults. [relay-websocket](examples/demo/demos/relay_websocket.rs) shows live retry and shutdown. [relay-group](examples/demo/demos/relay_group.rs) shows discovery and fan-out. Relay text and decoded events remain untrusted input.
+[Demo dispatcher](examples/demo/main.rs) defines flags/defaults. [relay-websocket](examples/demo/demos/relay_websocket.rs) shows live retry and shutdown. [relay-group](examples/demo/demos/relay_group.rs) shows discovery and fan-out. The [profile CLI](examples/profile/main.rs) reads a profile from a file of signed events (`read --import=FILE`), fetches it, or follows it. It prints JSON lines to stdout and diagnostics to stderr. Relay text and decoded events remain untrusted input.
 
 ## Documentation
 
