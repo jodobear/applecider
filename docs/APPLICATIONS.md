@@ -2,6 +2,8 @@
 
 **Proposal.** Keep the verification, store and relay code. Replace how the client coordinates them. Start with two simultaneous profile views. They expose a problem that also affects a timeline loading history and two napplets sharing a host. For current guarantees see [Architecture](ARCHITECTURE.md). For product boundaries see [Product](PRODUCT.md).
 
+For the next implementation, see [concurrent reads](CONCURRENT-READS.md) and [what the experiments established](READ-EXPERIMENTS.md).
+
 ## What broke in a second view
 
 The [profile CLI](../examples/profile/main.rs) registers a local watch before calling [`follow_into`](../src/client.rs). The watch keeps reading. Open another watch *after* the follow starts and Rust rejects the second mutable borrow (E0499). The pending future owns `&mut EventStore` even when the network is idle. A mutex held for the same duration would make the second caller wait for the first view to close.
@@ -59,7 +61,7 @@ Use a local scripted relay, virtual time and two competing executors. Also crash
 
 Uzel issues capabilities. Give each napplet a scoped handle. Start with separate views and requests. Never hand a napplet the host's raw store, pool or signer.
 
-Test two napplets requesting Alice. A may read R1. B may read R2. R1 returns a newer profile. R2 stays silent. Under a source-restricted read policy, B must see neither A's cached result nor R1 metadata. A network-only restriction has different semantics. Require the host to specify which applies. A global current winner cannot answer both scoped queries. Select among authorized candidates before ranking or keep stores separate.
+Test two napplets requesting Alice. A may read R1. B may read R2. R1 returns a newer profile. R2 stays silent. Under a source-restricted read policy, B must see neither A's cached result nor R1 metadata. A network-only restriction has different semantics. Require the host to specify which applies. A global current winner cannot answer both scoped queries. Keep restricted stores separate until [scoped eviction](READ-EXPERIMENTS.md#scoped-reads) works across distinct permission sets.
 
 Revoke A while a response is in flight. Invalidate A's handle and queued deliveries. Reopening under a new grant must reject late replies from the old grant. B keeps running. Share work only after proving equivalent permissions, filters, endpoints and lifecycle. Test these rules independently of any desktop UI.
 
@@ -77,6 +79,6 @@ Keep one package initially. Test the external caller in CI with the network feat
 
 First give a fresh agent an empty project and the two-view task using only public docs. Fail the exercise if it needs a second store, loses the timeout, accepts the forgery or stops Alice. Replay locally on every relevant change. Spend inference on fresh attempts when public behavior or docs change.
 
-Before optimizing, replay the same signed events, duplicates, evictions and slow readers against pinned Applesauce and Rust. Check identical required outputs, verification work and retention first. Measure verified events per second, p95 time to visible update, peak memory and requests separately. The [20× target](PRODUCT.md#how-we-judge-both-products) remains unmeasured.
+Before optimizing, replay the same signed events, duplicates, evictions and slow readers against pinned Applesauce and Rust. Check identical required outputs, verification work and retention first. Measure verified events per second, p95 time to visible update, peak memory and requests separately. The [first performance pilot](READ-EXPERIMENTS.md#performance-pilot) covers imports and a bounded query. The [20× target](PRODUCT.md#how-we-judge-both-products) still needs end-to-end measurements.
 
 Replace a layer when a replay isolates the failure there. For example, replace the profile index if scoped winner selection cannot be expressed efficiently. Reconsider a full rewrite only if several independent workflows still need incompatible ownership or duplicated verification after these changes.

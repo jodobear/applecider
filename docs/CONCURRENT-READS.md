@@ -1,0 +1,77 @@
+# Concurrent reads and timeline history
+
+**Proposed implementation.** Preserve the [library and SDK roles](PRODUCT.md). Keep one synchronous store writer per data-sharing policy. Drive relay operations independently of UI polling. Begin with one source, one exact filter and two readers. Extend to history before adding routing, persistence or cross-account sharing. See [experiments](READ-EXPERIMENTS.md) for measured results and limits.
+
+## What callers should learn
+
+Sketch only. Names below describe behavior. Existing interfaces appear in [Architecture](ARCHITECTURE.md#profile-call-patterns).
+
+```rust,ignore
+let (client, driver) = Client::open(config)?;
+let task = host.start(driver);
+let mut feed = client.observe(&notes, window).await?;
+render(feed.snapshot());
+let live = client.follow(&notes, &relays).await?;
+let page = client.refresh(&notes, &relays, window).await?;
+render_with_status(feed.snapshot(), page);
+live.close().await?;
+client.shutdown().await?;
+task.join().await?;
+```
+
+Here the query, relay set and window are reusable descriptions. The host must also shut down on early return. Keep the task and owner guard in the host for the full session. Offer one convenience call that owns observation and live demand for ordinary feeds. Keep these distinctions available underneath.
+
+- **Observe.** Read only the authorized local store. Return the initial snapshot and subsequent revisions without an intervening gap. Empty means no local match. Offline library callers can use the same query synchronously.
+- **Follow.** Return an owned lease after local admission. Expose connecting, stored-prefix end, live, reconnecting and terminal states per relay. Opening a handle proves neither connection nor remote acknowledgment. Holding it keeps demand even when rendering pauses.
+- **Refresh.** Bound the request. Return one outcome per requested source and gaps for the requested window. Dropping an unfinished read withdraws its remaining interest. Keep committed events. Successful live traffic cannot complete a separate page.
+- **Close.** Drop releases local interest without blocking. Explicit close waits for the owner to retire that lease. Report local cleanup failure separately. A successful CLOSE write cannot prove the remote relay processed it.
+
+A custom projection needs the same snapshot and change cursor as a built-in view. It must never receive unrestricted store access from a scoped handle. Host supplies the executor and policy. No application callback runs with the writer borrowed.
+
+## Why one writer
+
+Current [fetch and follow](../src/client.rs) each borrow the store until completion. The [two-view replay](APPLICATIONS.md#what-broke-in-a-second-view) showed shorter borrows suffice. A lock around each commit could also work for direct imports. It would leave each application coordinating leases, revisions, stale replies and shutdown. Giving each view its own store duplicates ingestion and lets two screens disagree. Start with a single driver per authorized sharing domain and measure its queue delay.
+
+Keep existing relay operations, [pool](../src/relay/pool.rs) and [session cleanup](../src/transport/connection.rs). The SDK owns logical demand. The pool owns connections. A pool entry can serve several distinct subscriptions. Existing [shared streams](../src/streams/share.rs) handle subscriber lifetimes. They cannot decide whether two grants authorize the same request.
+
+### Owner turn
+
+1. Check shutdown, expired deadlines and revoked grants. Process bounded batches of opens and relay items in rotation, including timers under sustained input. An always-ready relay cannot take unbounded turns. Start with one item per ready source per rotation. Measure before increasing batch sizes.
+2. Represent each activation with its owning grant generation, relay session and operation identity. Validate them before admitting a reply and again before committing any result delayed by other work. A late terminal event cannot close a replacement.
+3. Check exact filter and verification through the existing ingestion path. Atomically update retained events, source sightings, affected indexes and revision. Record refusals in operation status even when the store revision stays unchanged. Return that status with the revision it describes.
+4. Publish immutable snapshots by shared reference. Return owned values to callers. A raw Tokio [watch borrow](https://docs.rs/tokio/1.54.2/tokio/sync/watch/struct.Receiver.html#method.borrow) can block the writer across an await. Slow renderers may skip snapshots. Ordered readers receive explicit lag and a new snapshot cursor.
+5. End a finite page only after its preceding events have committed or failed. Keep verification inline first. If measurements justify workers, bound outstanding bytes, carry sequence numbers, and hold EOSE behind outstanding checks. Revalidate grants on completion. Never parallelize by bypassing checks.
+
+Use a bounded admission queue and separate active-work limits. Reject overload visibly before contact. A canceled open must leave no orphan when its reply receiver vanishes. Observe last-reader release and shutdown independently of free queue slots. In the experiment, waiting for all watch receivers to close woke an idle driver. Sending a best-effort unsubscribe into the full admission queue could lose the only cleanup signal.
+
+Share only identical live demand initially. Match authority and generation, account or anonymous session, actual endpoint and auth context, complete filter semantics, reconnect policy and execution mode. Preserve distinct finite deadlines. Never merge different readers' author and tag lists into a broader Cartesian product. Coalescing is optional. When equality is uncertain, keep operations separate.
+
+On shutdown, reject new opens, settle pending callers, retire operations and await owned drivers. Report unfinished relays and cleanup errors. Never discard a confirmed result because a sibling timed out. For repeated reconnects, keep a visible gap until explicit history repair.
+
+## Data available to a view
+
+**Two clocks matter.** A store revision orders commits. Event time orders rows. An old note arriving now can change a past page. A new sighting of an existing ID can change an authorized projection without changing the event body. A timeout can change the UI without changing either clock. Deliver status updates independently of content changes.
+
+Start with a bounded kind-1 feed over explicit authors and relays. Use descending creation time and ascending event ID for ties. Compare [NIP-01](https://github.com/nostr-protocol/nips/blob/8efedb126340e6e04fe23f79ce733ad525e3e9dc/01.md) and [Rust's comparator](../src/event/mod.rs). Keep scroll position anchored to an ID in the TUI. Define how it recovers if that row disappears. Avoid offsets that drift when new rows arrive.
+
+Start with one ordered time index over retained events. Update it on insertion, eviction and rejected-insert rollback. Apply authorization and the full filter before taking the first K. Test against a scan and sort. In sparse feeds a time index can visit every event. Measure narrow author queries before adding kind or author indexes. Keep the existing profile replacement index. Deletions, expiry, threads, mutes and replacement policies need explicit tests before advertising a general feed.
+
+Capture the first K and a change cursor in one writer turn. A top-K view must backfill from retained candidates when a visible row leaves. An ID in [`StoreChange`](../src/store.rs) can disappear before the reader polls. Recompute on missing evidence, lag, or a changed selector. For asynchronous loads, discard superseded generations and never overwrite a newer snapshot with an earlier one. A lagging renderer can recover locally. Lost network input needs a relay repair or an explicit gap.
+
+## History protocol
+
+Use independent state per authorized source, exact selector and requested interval. Track the visible interval, outstanding request, oldest boundary IDs, unresolved intervals and source outcome. A cache, a relay and a live stream provide different evidence. Reuse work only inside the same policy. A local page cursor may include an ID. Standard NIP-01 timestamps alone cannot express that cursor to the relay.
+
+1. Subscribe to live changes before loading history. Request a finite overlapping interval. Keep live demand through EOSE. If a bounded live filter has an upper timestamp, it will miss later notes. Use separate wire filters.
+2. On clean finite EOSE, account for every matching verified result and store refusal. Keep the oldest second inclusive. Deduplicate by verified ID while preserving each relay sighting. Never use a claimed ID to suppress a later valid event.
+3. When a retry yields only already-seen boundary events, record that second as unresolved. Continue below it if the caller wants older results. Use checked subtraction at time zero. Never convert a short repeat into proof that history ended. Stop on the lower bound, an empty response, cancellation or the work budget. Expose remaining uncertainty. Ordinary short final pages may leave a conservative warning.
+4. Bound pages, bytes, elapsed time and remembered boundary IDs. Exhaustion leaves an explicit gap. No silent filter broadening. On failed, superseded, lagged or canceled requests, preserve accepted data without advancing the interrupted page. An empty reply states only what this relay returned for that request.
+5. Invalidate retained coverage after eviction or drops. Start by invalidating the whole affected claim if exact repair is expensive. When scrolling, prioritize the visible range and cancel obsolete prefetch. When reconnecting, requery an overlap. Late backdated events mean no fixed overlap can guarantee completeness.
+
+For the first release, present rows, per-source outcomes and unresolved ranges. Avoid persisting a positive coverage claim until the store can invalidate it transactionally. [Applesauce's window loader](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/loaders/src/loaders/timeline-loader.ts#L590-L625) provides test cases for cancellation, reuse and source independence.
+
+## Uzel and the shared cache
+
+Host distinguishes permission to contact a relay from permission to read cached data. For a shared public feed, [Kehto's browser host](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/extra/src/kehto/foundation/pool.ts#L19-L55) intentionally exposes matching data loaded by other napplets. A source-restricted reader needs stronger isolation.
+
+Use a separate store for each distinct restricted read policy initially. Bound the number and total memory of such stores. Sharing event bytes later still requires separate visibility, winner ranks, eviction history, coverage and diagnostics. The [eviction example](READ-EXPERIMENTS.md#scoped-reads) defeats filtering global results after the fact. Keep authorization decisions in Uzel. The SDK enforces issued limits, checks generations before delivery and cancels on revocation. Data already delivered cannot be recalled. Give the headless runtime no dependency on a window system.

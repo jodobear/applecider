@@ -1,0 +1,66 @@
+# Evidence for concurrent reads
+
+Scratch experiments on Rustic `bb443fb` and [Applesauce `6642bf39`](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517). Use [the proposed design](CONCURRENT-READS.md) for implementation. These experiments expose internal methods for testing. They ship no new interface. The Rust lab ran 237 unit tests and 27 integration tests successfully. One manual benchmark stayed ignored.
+
+## Ownership
+
+The first [two-view experiment](APPLICATIONS.md#what-broke-in-a-second-view) proved that fetch and follow can interleave. A second experiment used a host-spawned owner, a one-slot command queue, a single pooled subscription, the real client ingestion method and two local readers. The owner held the store directly. Receiver closure and host shutdown could wake it separately from new commands.
+
+- Both readers received Alice. Only one REQ reached the scripted socket. Dropping the first reader left the other active. A forgery failed verification before a valid update arrived.
+- Queue a new open, verify another open sees saturation, then drop the last reader before the driver runs. The owner released the old subscription, started a fresh one and ignored a late old-session event. Shutdown closed the replacement even with an abandoned open queued.
+- Cancel an open before admission. The next reader still made progress. Dropping it with no other commands woke the owner and produced a CLOSE.
+
+These are separate experiments. The shared-reader prototype supports one exact key. It does not establish fairness under continuous traffic, arbitrary concurrent orderings or reconnect behavior for shared views.
+
+## Timeline
+
+Ran 114 tests in the pinned [model](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/models/__tests__) and [loader](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/loaders/src/loaders/__tests__/timeline-loader.test.ts) suites, plus five local probes. All passed. Probe assertions capture observed behavior, including cases we intend to change.
+
+**Equal seconds.** Insert two distinct kind-1 notes at the same second. In immediate mode both the live model and unlimited query returned the last arrival first in each permutation. This agrees with the [sequence comparator](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/models/timeline.ts#L60-L64). Use lower ID first for stable Rust display. Distinguish ordinary notes from competing versions of one replaceable event.
+
+**Changing page caps.** Query seconds 98 through 105. Supply seven notes at 104, 103, 102, 100, 100, 100 and 99. Disable prefetch. Reply newest first with lower IDs first within a second.
+
+| Relay behavior | Observed pinned loader result |
+|---|---|
+| At most two notes per page | Six notes including second 99. Boundary marked incomplete at 100. |
+| Five on the first page, then at most two | Second page repeats two known notes at 100. Loader reports covered after five distinct notes. One note at 100 and the note at 99 remain unseen. |
+
+The [loader compares page sizes](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/loaders/src/loaders/timeline-loader.ts#L590-L608). A previously larger reply cannot rule out a smaller cap later. Our model preserves the gap at 100 and fetches 99. It may conservatively flag a second whose last note was already received.
+
+**Paging model.** Enumerate zero, one or two notes at each of six seconds. Vary positive caps from one through four for each of the first three requests. Repeat the third cap thereafter. All 46,656 runs terminated with every omitted note's second marked unresolved. Separate tests covered the seven-note example, failed pages and superseded attempts. Assumes a fixed dataset and ordered prefix replies. It says nothing about arbitrary omissions, late writes or hostile ordering.
+
+**Local index.** With capacity 31 insert 512 checked notes. For each, add a second source and repeat that source. Compare the indexed top ten against a full scan and sort after each group for all notes, one author and a time interval. All 1,536 comparisons agreed. A two-change queue reported lag. Resnapshot recovered the retained rows and the next revision. In a separate capacity-one test a refused note appeared in neither the index nor the revision. The scratch index scans from the newest entry, so sparse and deep queries still need measurement.
+
+## Scoped reads
+
+In a [Kehto store subscription](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/extra/src/kehto/foundation/pool.ts#L19-L55), preload a signed note from R1. Ask for R2 only and make its request fail immediately. The subscriber received the cached note and a synthetic EOSE. Keep such a host readiness signal distinct from a relay-confirmed reply.
+
+Rust counterexample using the [signed profile fixtures](../src/fixtures.rs) and a three-event store.
+
+1. Insert Alice's higher-ID profile at second 42 from R2, then her older profile at 41 from R2. Insert her lower-ID profile at 42 from R1. Global winner belongs to R1.
+2. Insert Bob. Eviction removes R2's 42. Filtering retained Alice profiles by R2 now returns 41 first. R2's reader would silently roll back if the SDK called it current.
+3. A separate one-event store receiving R2's 42 then 41 preserved the evicted winner rank and reported no current profile. That protection itself has a [bounded lifetime](DECISIONS.md#profiles-and-store). Do not promise permanent rollback prevention.
+
+## Performance pilot
+
+One Linux machine, i7-1355U, logical CPU 5, Rust 1.100.1 release, Node 26.15, Vitest 5.1.2. Use the same JSON array of 512 distinct signed kind-1 notes, eight authors, shuffled unique seconds, no tags, no network, no eviction. Parse, verify every event and insert into fresh in-memory stores. Exclude startup, empty store construction and output comparison. Check all ordered IDs and the newest 50. For reads, materialize the newest 50 from the populated store 1,000 times.
+
+Use Applesauce's [default verifier](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/event-store/event-store.ts#L96-L111) with nostr-tools 2.26.1. Repeat with nostr-wasm 0.1.0 using [the examples' verifier](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/apps/examples/src/extra/verifier.ts#L10-L28) on every event, without sampling. After two TS warmups, launch a fresh Rust binary immediately after each measured TS run. Report median of paired TS time divided by Rust time. Ranges are observed extremes.
+
+| Workload | Pairs | Median speedup | Range |
+|---|---:|---:|---:|
+| Import vs default JS | 7 | 14.56× | 13.84–19.72× |
+| Import vs full WASM | 7 | 4.20× | 3.03–4.70× |
+| Newest 50, both sets of reads | 14 | 23.83× | 12.19–42.42× |
+
+The index gave a 14.80× median improvement over Rust scan and sort on the same reads. Applesauce maintains more general indexes and checks. The Rust prototype implements a narrower query. Comparing these end results does not isolate language cost. The combined read median cleared 20×. Both import medians fell short. No sustained speed, peak memory, tail latency, live fan-out or mobile claim. Keep both verification baselines.
+
+## Implementation order
+
+1. Move the scripted owner cases into [profile traces](../tests/profile_trace.rs) against public handles. Keep the direct helpers and their existing rejection counts. Combine two live readers with Bob's independent finite refresh. Test quiet cancellation, flooded input, shutdown, reconnect and a dropped open reply.
+2. Add the local bounded snapshot and change cursor. Require agreement with scan and sort under permutation, same-second ties, duplicate sightings, lag, eviction and refusal. Then attach the independent page loader and replay both cap patterns through the scripted relay.
+3. Exercise a headless feed in a separate consumer. Give a fresh agent the public docs and an empty project. Require cached first render, continued updates during profile refresh, explicit timeout, gap repair and clean close. Reject private imports, a second ad hoc store or reimplemented verification.
+4. Repeat with a second grant, revoke during an in-flight read, then reopen. Check delivery and diagnostic isolation. Keep shared restricted stores disabled until this includes eviction and stale rank history.
+5. Measure dense and sparse feeds at 512, 8,192 and 65,536 retained events. Include duplicate sources, ties, bursts and slow readers. Record p95 time to visible update, queue delay, peak bytes, requests and verification counts. Add an author index only if scans dominate. Add bounded verification workers only if inline verification delays control work. Re-run the same accepted cases after each change.
+
+Keep fixtures and cheap deterministic tests local. Repeat fresh-agent exercises on changes to public interfaces or docs. A failed replay needs a preserved input and an explanation of the changed rule. Escalate changes to trust, permissions, dependency policy or public compatibility. Routine implementation choices can proceed from these tests.

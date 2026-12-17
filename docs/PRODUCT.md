@@ -6,6 +6,14 @@ We start with applications. A relay, indexer or constrained device should be abl
 
 Use maintained libraries for all cryptography. Use established signer implementations for signing. We own input validation, verification policy, signer permissions and how failures reach applications. Never implement cryptographic primitives here.
 
+## Relationship to Applesauce
+
+[TypeScript Applesauce](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/README.md#packages) supplies behavior, examples and hard cases. Its scope already includes databases, wallets, multi-account applications and [browser napplet hosting](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/extra/src/kehto/host/index.ts#L19-L32). Applesauce also provides [an agent skill and searchable documentation](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/README.md#for-ai-agents). We select work from real applications. A Rust port of every package would delay the first usable feed.
+
+Our first commitments include host-controlled lifetime, observable partial results, stable ordering, source-restricted reads and recovery of scheduled sends after a crash. The CLI, TUI and native runtime remain independent consumers. Reuse upstream behavior when it serves those commitments. Keep counterexamples for [intentional differences](READ-EXPERIMENTS.md).
+
+The current package follows [decision 09](DECISIONS.md#foundation). A public name change would preserve attribution, history and the link to upstream. It would not change the product scope.
+
 ## Which product owns a feature?
 
 Put a rule or operation in the library when another program can use it independently. Put coordination in the SDK when several callers would otherwise have to get the same sequence right. The host decides what it authorizes and how it presents the result.
@@ -32,5 +40,5 @@ Each application belongs in its own repository and exercises the public interfac
 
 - **Correctness.** Replay identical evidence, policy, time and relevant history. Compare answers, missing evidence and side effects. Use [TypeScript Applesauce](NOSTR-FIELD-GUIDE.md#evidence-and-scope) as the primary behavioral reference. Record deliberate differences and protect previously accepted cases.
 - **Usability.** Give a fresh coding agent an empty Rust project, public docs and a task. Test the library and SDK separately. Check whether the agent found and used the intended capability, rebuilt it unnecessarily or needed private source. Run the result against unseen cases. Record repairs and inference cost alongside correctness. Repeat representative tasks with human developers.
-- **Performance.** Pursue 20× over pinned TypeScript Applesauce on comparable workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. We have yet to measure that target. See [testing](TESTING.md).
+- **Performance.** Pursue 20× over pinned TypeScript Applesauce on comparable workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. The [first pilot](READ-EXPERIMENTS.md#performance-pilot) covers two local workloads. See [testing](TESTING.md).
 - **Portability.** Keep deterministic rules usable without a network driver. Let small consumers omit unused transports and storage engines. Test each advertised target with the capabilities it actually runs.
