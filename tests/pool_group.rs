@@ -361,6 +361,259 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   );
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_member_cannot_settle_silent_original() {
+  for initially_empty in [false, true] {
+    let a = RelayIdentity::try_new("wss://a.example").unwrap();
+    let b = RelayIdentity::try_new("wss://b.example").unwrap();
+    let c = RelayIdentity::try_new("wss://c.example").unwrap();
+    let creates = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let closes = Arc::new(AtomicUsize::new(0));
+    let (pool, _) = RelayPool::new(
+      TestFactory {
+        creates: creates.clone(),
+        requests: requests.clone(),
+        closes: closes.clone(),
+        fail: None,
+        silent: Some(b.clone()),
+      },
+      Default::default(),
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let group = DynamicRelayGroup::new(
+      pool,
+      tracked_membership(rx, Arc::default()),
+      GroupConfig::default(),
+    );
+    let options = GroupRequestOptions::from_config(&GroupConfig::default())
+      .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+    let mut op = group
+      .request_with_options(vec![Filter::default()], options)
+      .activate();
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    if initially_empty {
+      tx.send(Ok(vec![])).unwrap();
+      assert!(
+        tokio::time::timeout(Duration::from_millis(1), op.next())
+          .await
+          .is_err()
+      );
+    }
+    tx.send(Ok(vec![a.clone(), b.clone(), a.clone()])).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(first.relay, a);
+    assert!(matches!(first.outcome, Ok(RequestEvent::Eose)));
+    tx.send(Ok(vec![a.clone(), b.clone(), c.clone()])).unwrap();
+    let late = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(late.relay, c);
+    assert!(matches!(late.outcome, Ok(RequestEvent::Eose)));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert!(
+      tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .is_err(),
+      "late C substituted for silent B"
+    );
+    tx.send(Ok(vec![b.clone(), c.clone()])).unwrap();
+    assert!(
+      tokio::time::timeout(Duration::from_millis(1), op.next())
+        .await
+        .is_err()
+    );
+    tx.send(Ok(vec![a.clone(), b.clone(), c.clone()])).unwrap();
+    let repeated = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(repeated.relay, a);
+    assert!(matches!(repeated.outcome, Ok(RequestEvent::Eose)));
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(1), op.next())
+        .await
+        .is_err(),
+      "re-added original A settled twice"
+    );
+    tx.send(Ok(vec![a, c])).unwrap();
+    assert!(
+      tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+      while closes.load(Ordering::SeqCst) != 4 {
+        tokio::task::yield_now().await;
+      }
+    })
+    .await
+    .expect("removed B cleanup was not observed");
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+    assert!(op.next().await.is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn original_failure_is_forwarded_before_dynamic_settlement() {
+  for lookup_failure in [false, true] {
+    let relay = RelayIdentity::try_new("wss://failed.example").unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (pool, _) = RelayPool::new(
+      TestFactory {
+        creates: Arc::default(),
+        requests: requests.clone(),
+        closes: Arc::default(),
+        fail: lookup_failure.then(|| relay.clone()),
+        silent: Some(relay.clone()),
+      },
+      Default::default(),
+    )
+    .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let group = DynamicRelayGroup::new(
+      pool.clone(),
+      tracked_membership(rx, Arc::default()),
+      GroupConfig::default(),
+    );
+    let options = GroupRequestOptions::from_config(&GroupConfig::default())
+      .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+    let mut op = group
+      .request_with_options(vec![Filter::default()], options)
+      .activate();
+    tx.send(Ok(vec![relay.clone()])).unwrap();
+    if !lookup_failure {
+      assert!(
+        tokio::time::timeout(Duration::from_millis(1), op.next())
+          .await
+          .is_err()
+      );
+      assert_eq!(requests.load(Ordering::SeqCst), 1);
+      assert_eq!(
+        pool.remove_identity(&relay),
+        rustic_applesauce::relay::PoolRemoval::Removed
+      );
+    }
+    let item = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(item.relay, relay);
+    if lookup_failure {
+      assert!(matches!(item.outcome, Err(GroupRelayError::Pool(_))));
+    } else {
+      assert!(matches!(
+        item.outcome,
+        Err(GroupRelayError::Operation(
+          rustic_applesauce::relay::PooledRelayError::Removed
+        ))
+      ));
+    }
+    assert!(
+      tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(op.next().await.is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dynamic_grace_forwards_later_items_and_source_exhaustion_can_finish_sooner() {
+  for source_ends in [false, true] {
+    let a = RelayIdentity::try_new("wss://a.example").unwrap();
+    let b = RelayIdentity::try_new("wss://b.example").unwrap();
+    let (pool, _, requests) = pool(None);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let config =
+      GroupConfig::try_new(64, 4096, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
+    let group = DynamicRelayGroup::new(pool, tracked_membership(rx, Arc::default()), config);
+    let mut op = group.request(vec![Filter::default()]).activate();
+    tx.send(Ok(vec![a.clone()])).unwrap();
+    let item = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert!(matches!(item.outcome, Ok(RequestEvent::Eose)));
+    let started = tokio::time::Instant::now();
+    if source_ends {
+      drop(tx);
+      assert!(
+        tokio::time::timeout(Duration::from_millis(1), op.next())
+          .await
+          .unwrap()
+          .is_none()
+      );
+      assert_eq!(started.elapsed(), Duration::ZERO);
+    } else {
+      tokio::time::advance(Duration::from_millis(500)).await;
+      tx.send(Ok(vec![a, b.clone()])).unwrap();
+      let later = tokio::time::timeout(Duration::from_millis(1), op.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+      assert_eq!(later.relay, b);
+      assert!(matches!(later.outcome, Ok(RequestEvent::Eose)));
+      assert_eq!(requests.load(Ordering::SeqCst), 2);
+      tokio::time::advance(Duration::from_millis(499)).await;
+      assert!(op.next().now_or_never().is_none());
+      tokio::time::advance(Duration::from_millis(1)).await;
+      assert!(op.next().await.is_none());
+      assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rapid_membership_snapshots_use_the_child_owners_activation_set() {
+  let a = RelayIdentity::try_new("wss://a.example").unwrap();
+  let b = RelayIdentity::try_new("wss://b.example").unwrap();
+  let (pool, _, requests) = pool(None);
+  let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> =
+    OperationSpec::new(move || {
+      Ok((
+        (),
+        Box::pin(
+          futures_util::stream::iter([Ok(vec![a.clone(), b.clone()]), Ok(vec![a.clone()])])
+            .chain(futures_util::stream::pending()),
+        ),
+      ))
+    });
+  let group = DynamicRelayGroup::new(pool, membership, GroupConfig::default());
+  let options = GroupRequestOptions::from_config(&GroupConfig::default())
+    .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+  let mut op = group
+    .request_with_options(vec![Filter::default()], options)
+    .activate();
+  let first = tokio::time::timeout(Duration::from_secs(1), op.next())
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(matches!(first.outcome, Ok(RequestEvent::Eose)));
+  assert_eq!(requests.load(Ordering::SeqCst), 1);
+  assert!(
+    tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .expect("completion used a separately replayed membership snapshot")
+      .is_none()
+  );
+}
+
 #[tokio::test]
 async fn dynamic_request_options_deduplicate_before_composite_completion() {
   let first = RelayIdentity::try_new("wss://dynamic-one.example").unwrap();
@@ -411,7 +664,7 @@ async fn dynamic_request_options_deduplicate_before_composite_completion() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn group_requests_use_complete_when_before_outer_timeout() {
+async fn group_requests_preserve_eose_before_outer_timeout() {
   let relay = RelayIdentity::try_new("wss://complete.example").unwrap();
   let config =
     GroupConfig::try_new(64, 4096, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
