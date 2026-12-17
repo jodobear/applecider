@@ -333,3 +333,47 @@ async fn a_request_that_lags_stays_failed_even_if_eose_follows() {
     reports[0].end
   );
 }
+
+#[test]
+#[ignore = "manual release benchmark"]
+fn bench_relay_frames() {
+  use std::hint::black_box;
+  use std::time::Instant;
+
+  let profile = format!(r#"["EVENT","sub",{LOW_42}]"#);
+  // Synthetic tags invalidate the signature. Use this frame only for decoding.
+  let mut tagged = event(LOW_42);
+  tagged.tags = vec![vec!["p".into(), ALICE.into()]; 64];
+  let large = serde_json::to_string(&("EVENT", "sub", tagged)).unwrap();
+  for (name, raw, count) in [("profile", &profile, 30_000), ("64 tags", &large, 3_000)] {
+    let start = Instant::now();
+    for _ in 0..count {
+      black_box(decode_relay_message(black_box(raw)).unwrap());
+    }
+    println!("decode {name}: {:?}/frame", start.elapsed() / count);
+  }
+
+  let filter = Filter {
+    authors: Some(vec![ALICE.into()]),
+    kinds: Some(vec![0]),
+    ..Filter::default()
+  };
+  let relay = RelayIdentity::try_new("wss://relay.example").unwrap();
+  let mut store = EventStore::new();
+  store.insert(verified(LOW_42), Some(relay.clone()), NOW);
+  let start = Instant::now();
+  for _ in 0..3_000 {
+    let RelayMessage::Event { event, .. } = decode_relay_message(black_box(&profile)).unwrap()
+    else {
+      panic!("expected EVENT");
+    };
+    assert!(filter.matches(&event));
+    let checked = rustic_applesauce::VerifiedEvent::try_from(event).unwrap();
+    black_box(store.insert(checked, Some(relay.clone()), NOW));
+  }
+  println!(
+    "decode, match, verify, repeat insert: {:?}/frame",
+    start.elapsed() / 3_000
+  );
+  assert_eq!(store.revision(), 1);
+}

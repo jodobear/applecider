@@ -8,6 +8,7 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 
 - State requested outcome, behavior to preserve, smallest proof. Plan in conversation unless task requests file.
 - Trace real caller through behavior owner and tests. Search equivalent helpers, literals, fixtures. Check deletion, config, standard library, existing dependencies before adding mechanisms.
+- For performance work, measure the caller's baseline before editing.
 - Verify uncertain assumptions against locked versions, enabled features, target, signatures, failure paths. Check unfamiliar flags with tool help. Compile small example when source leaves doubt. Revise plan before relying on assumption.
 
 ## While working

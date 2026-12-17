@@ -7,6 +7,7 @@ This page says which tool answers which question, and how to run it. [CONTRIBUTI
 | Question | Tool | Command |
 |---|---|---|
 | Does a module keep its contract? | Unit and integration tests with scripted sockets and paused Tokio time | `cargo test --locked --all-targets` |
+| How long do EVENT decoding, verified duplicate ingestion and group membership changes take? | Offline benchmarks with scripted sockets | `cargo test --locked --release --test verified_fetch --test pool_group bench_relay -- --ignored --nocapture` |
 | Below its capacity, does the store end in the same state whatever order events arrive in? | proptest | `cargo test --locked --test store_convergence` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |

@@ -27,6 +27,7 @@ Soft budget: **200 added handwritten Rust lines per commit**, including tests. N
 | Change | Required evidence |
 |---|---|
 | Prose/guidance | Verify claims, links, paths, commands. Compile changed Rust examples against actual crate. Prose alone needs no Rust build. |
+| Performance | Repeat the same release workload on one machine. Report command, before/after timings and variability. Limit claims to what you measured. |
 | Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests proves nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. For `src/store.rs` or `src/client.rs`, run `cargo mutants --file <file>` and add tests for surviving mutants that matter. Commit any `.proptest-regressions` file a real failure wrote. See [Testing](docs/TESTING.md). |
 | Public API/rustdoc | Also run `cargo test --locked --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. README Rust snippets need separate compile check unless included in doctests. |
 | Dependency/features/platform | Inspect manifest/lock diff. Run `cargo tree --locked -e features`, build affected target. Report runtime paths exercised. |
