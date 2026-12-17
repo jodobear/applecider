@@ -367,6 +367,428 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   );
 }
 
+#[derive(Clone, Debug)]
+struct LossParent(u64);
+impl rustic_applesauce::relay::ParentSignal for LossParent {
+  fn stream_error(&self) -> Option<rustic_applesauce::streams::StreamError> {
+    Some(rustic_applesauce::streams::StreamError::Lagged { missed: self.0 })
+  }
+}
+#[derive(Clone)]
+struct LossSocket {
+  frames: broadcast::Sender<RelayEvent<LossParent>>,
+  id: Arc<Mutex<Option<String>>>,
+  attempts: Arc<AtomicUsize>,
+  retry_eose: bool,
+  fail_first: bool,
+}
+impl LossSocket {
+  fn new(capacity: usize) -> Self {
+    Self {
+      frames: broadcast::channel(capacity).0,
+      id: Arc::default(),
+      attempts: Arc::default(),
+      retry_eose: false,
+      fail_first: false,
+    }
+  }
+  fn reply(&self, burst: bool) {
+    let id = self.id.lock().unwrap().clone().expect("request started");
+    if burst {
+      for n in 0..4 {
+        self
+          .frames
+          .send(RelayEvent::Message(RelayMessage::Event {
+            id: id.clone(),
+            event: Event {
+              id: format!("event-{n}"),
+              pubkey: "author".into(),
+              created_at: 1,
+              kind: 1,
+              tags: vec![],
+              content: String::new(),
+              sig: "sig".into(),
+            },
+          }))
+          .unwrap();
+      }
+    }
+    self
+      .frames
+      .send(RelayEvent::Message(RelayMessage::Eose { id }))
+      .unwrap();
+  }
+}
+impl TypedRelaySocket for LossSocket {
+  type ParentEvent = LossParent;
+  fn relay_events(&self) -> BoxStream<RelayEvent<LossParent>> {
+    Box::pin(BroadcastStream::new(self.frames.subscribe()).map(|item| {
+      item.unwrap_or_else(|error| {
+        let tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(missed) = error;
+        RelayEvent::Parent(LossParent(missed))
+      })
+    }))
+  }
+  fn send_req(
+    &self,
+    id: String,
+    _: Vec<Filter>,
+    _: ReqMode,
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    let previous = self.attempts.fetch_add(1, Ordering::SeqCst);
+    *self.id.lock().unwrap() = Some(id.clone());
+    if previous == 0 && self.fail_first {
+      return Box::pin(async { Err(ReqAdmissionError::Transport(SendError::Stopped)) });
+    }
+    cleanup.arm();
+    if previous > 0 && self.retry_eose {
+      self
+        .frames
+        .send(RelayEvent::Message(RelayMessage::Eose { id }))
+        .unwrap();
+    }
+    Box::pin(async move { Ok(cleanup) })
+  }
+  fn close_req(&self, _: String) -> Result<(), SendError> {
+    Ok(())
+  }
+  fn send_event(
+    &self,
+    _: Event,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<LossParent>>> {
+    Box::pin(async { Ok(()) })
+  }
+  fn capabilities(&self) -> RelayCapabilities {
+    RelayCapabilities::WIRE
+  }
+  fn shutdown(&self) {}
+}
+#[derive(Clone)]
+struct LossFactory(std::collections::HashMap<RelayIdentity, LossSocket>);
+impl RelayFactory for LossFactory {
+  type Socket = LossSocket;
+  type Error = Infallible;
+  fn create(
+    &self,
+    id: &RelayIdentity,
+    _: &rustic_applesauce::relay::PoolConfig,
+  ) -> Result<(Relay<LossSocket>, Driver), Infallible> {
+    Ok((Relay::new(self.0[id].clone()), Box::pin(async { Ok(()) })))
+  }
+}
+type LossItem = Result<
+  rustic_applesauce::relay::RelayTagged<
+    RequestEvent,
+    GroupRelayError<Infallible, rustic_applesauce::relay::RelayOperationError<LossParent>>,
+  >,
+  GroupOperationError<String>,
+>;
+fn loss_group_error<E: std::fmt::Debug>(
+  error: GroupOperationError<E>,
+) -> GroupOperationError<String> {
+  match error {
+    GroupOperationError::Timeout { duration } => GroupOperationError::Timeout { duration },
+    other => panic!("unexpected group error: {other:?}"),
+  }
+}
+async fn pending_loss(op: &mut BoxStream<LossItem>) {
+  for _ in 0..32 {
+    let item = op.next().now_or_never();
+    assert!(item.is_none(), "unexpected group output: {item:?}");
+    tokio::task::yield_now().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagged_member_cannot_trigger_completion() {
+  for dynamic in [false, true] {
+    for socket_loss in [false, true] {
+      for all in [false, true] {
+        let members: Vec<_> = ["a", "b", "c"]
+          .map(|name| RelayIdentity::try_new(format!("wss://{name}.example")).unwrap())
+          .into();
+        let sockets: Vec<_> = (0..3)
+          .map(|_| LossSocket::new(if socket_loss { 1 } else { 16 }))
+          .collect();
+        let factory = LossFactory(
+          members
+            .iter()
+            .cloned()
+            .zip(sockets.iter().cloned())
+            .collect(),
+        );
+        let (pool, _) =
+          RelayPool::new(
+            factory,
+            rustic_applesauce::relay::PoolConfig::default()
+              .with_operation_capacity(if socket_loss { 16 } else { 1 }),
+          )
+          .unwrap();
+        let config =
+          GroupConfig::try_new(8, 16, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
+        let options = GroupRequestOptions::from_config(&config).with_condition(if all {
+          rustic_applesauce::relay::all_current_relays_settled()
+        } else {
+          rustic_applesauce::relay::complete_after_first_eose()
+        });
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut op: BoxStream<LossItem> = if dynamic {
+          let group = DynamicRelayGroup::new(pool, tracked_membership(rx, Arc::default()), config);
+          tx.send(Ok(members.clone())).unwrap();
+          Box::pin(
+            group
+              .request_with_options(vec![Filter::default()], options)
+              .activate()
+              .map(|item| item.map_err(loss_group_error)),
+          )
+        } else {
+          Box::pin(
+            RelayGroup::try_new(pool, members.clone(), config)
+              .unwrap()
+              .request_with_options(vec![Filter::default()], options)
+              .activate()
+              .map(|item| item.map_err(loss_group_error)),
+          )
+        };
+        pending_loss(&mut op).await;
+        if dynamic && all {
+          sockets[0].reply(false);
+          assert_eq!(op.next().await.unwrap().unwrap().relay, members[0]);
+          tx.send(Ok(vec![members[1].clone(), members[2].clone()]))
+            .unwrap();
+          pending_loss(&mut op).await;
+          *sockets[0].id.lock().unwrap() = None;
+          tx.send(Ok(members.clone())).unwrap();
+          pending_loss(&mut op).await;
+        }
+        sockets[0].reply(true);
+        let lag = tokio::time::timeout(Duration::from_secs(1), op.next())
+          .await
+          .unwrap()
+          .unwrap()
+          .unwrap();
+        assert_eq!(lag.relay, members[0]);
+        if socket_loss {
+          assert!(matches!(
+            lag.outcome,
+            Err(GroupRelayError::Operation(
+              rustic_applesauce::relay::PooledRelayError::Relay(
+                rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+              )
+            ))
+          ));
+        } else {
+          assert!(matches!(
+            lag.outcome,
+            Err(GroupRelayError::Operation(
+              rustic_applesauce::relay::PooledRelayError::Lagged { missed: 4 }
+            ))
+          ));
+        }
+        pending_loss(&mut op).await; // Retained EOSE from failed child must not escape.
+        if dynamic && all {
+          sockets[1].reply(false);
+          assert_eq!(op.next().await.unwrap().unwrap().relay, members[1]);
+          sockets[2].reply(false);
+          assert_eq!(op.next().await.unwrap().unwrap().relay, members[2]);
+          tx.send(Ok(vec![members[1].clone(), members[2].clone()]))
+            .unwrap();
+          pending_loss(&mut op).await; // Removal cannot settle disqualified original.
+          *sockets[0].id.lock().unwrap() = None;
+          tx.send(Ok(members.clone())).unwrap();
+          pending_loss(&mut op).await;
+          sockets[0].reply(false);
+          let _ = op.next().await.unwrap().unwrap();
+          pending_loss(&mut op).await;
+        } else if !all {
+          sockets[1].reply(false);
+          let healthy = op.next().await.unwrap().unwrap();
+          assert_eq!(healthy.relay, members[1]);
+          tokio::time::advance(Duration::from_secs(1)).await;
+          assert!(op.next().await.is_none()); // Healthy EOSE wins while C remains silent.
+          continue;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+          matches!(op.next().await.unwrap(), Err(GroupOperationError::Timeout { duration }) if duration == Duration::from_secs(10))
+        );
+        assert!(op.next().await.is_none());
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_lag_retracts_only_its_own_eose_grace_contribution() {
+  for socket_loss in [true, false] {
+    for healthy_earlier in [false, true] {
+      let members: Vec<_> = ["a", "b"]
+        .map(|name| RelayIdentity::try_new(format!("wss://{name}.example")).unwrap())
+        .into();
+      let sockets: Vec<_> = (0..2)
+        .map(|_| LossSocket::new(if socket_loss { 1 } else { 16 }))
+        .collect();
+      let (pool, _) = RelayPool::new(
+        LossFactory(
+          members
+            .iter()
+            .cloned()
+            .zip(sockets.iter().cloned())
+            .collect(),
+        ),
+        rustic_applesauce::relay::PoolConfig::default().with_operation_capacity(if socket_loss {
+          16
+        } else {
+          1
+        }),
+      )
+      .unwrap();
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+      let group = DynamicRelayGroup::new(
+        pool,
+        tracked_membership(rx, Arc::default()),
+        GroupConfig::try_new(8, 16, Duration::from_secs(1), Duration::from_secs(10)).unwrap(),
+      );
+      let mut op: BoxStream<LossItem> = Box::pin(
+        group
+          .request(vec![Filter::default()])
+          .activate()
+          .map(|item| item.map_err(loss_group_error)),
+      );
+      tx.send(Ok(members.clone())).unwrap();
+      pending_loss(&mut op).await;
+      sockets[0].reply(false);
+      assert_eq!(op.next().await.unwrap().unwrap().relay, members[0]);
+      tokio::time::advance(Duration::from_millis(500)).await;
+      if healthy_earlier {
+        sockets[1].reply(false);
+        assert_eq!(op.next().await.unwrap().unwrap().relay, members[1]);
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tx.send(Ok(vec![members[0].clone()])).unwrap();
+        pending_loss(&mut op).await;
+        *sockets[1].id.lock().unwrap() = None;
+        tx.send(Ok(members.clone())).unwrap();
+        pending_loss(&mut op).await;
+        sockets[1].reply(false);
+        assert_eq!(op.next().await.unwrap().unwrap().relay, members[1]);
+      }
+      tx.send(Ok(vec![members[1].clone()])).unwrap();
+      pending_loss(&mut op).await;
+      *sockets[0].id.lock().unwrap() = None;
+      tx.send(Ok(members.clone())).unwrap();
+      pending_loss(&mut op).await;
+      sockets[0].reply(true);
+      let lag = op.next().await.unwrap().unwrap();
+      if socket_loss {
+        assert!(matches!(
+          lag.outcome,
+          Err(GroupRelayError::Operation(
+            rustic_applesauce::relay::PooledRelayError::Relay(
+              rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+            )
+          ))
+        ));
+      } else {
+        assert!(matches!(
+          lag.outcome,
+          Err(GroupRelayError::Operation(
+            rustic_applesauce::relay::PooledRelayError::Lagged { missed: 4 }
+          ))
+        ));
+      }
+      pending_loss(&mut op).await;
+      tokio::time::advance(Duration::from_millis(if healthy_earlier {
+        250
+      } else {
+        500
+      }))
+      .await;
+      pending_loss(&mut op).await; // Original A grace must have been retracted.
+      if healthy_earlier {
+        tokio::time::advance(Duration::from_millis(499)).await;
+        pending_loss(&mut op).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+      } else {
+        sockets[1].reply(false);
+        assert_eq!(op.next().await.unwrap().unwrap().relay, members[1]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+      }
+      assert!(op.next().await.is_none());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_group_retry_keeps_lag_visible_and_retries_nonlag_failure() {
+  for dynamic in [false, true] {
+    for loss in [true, false] {
+      let a = RelayIdentity::try_new("wss://a.example").unwrap();
+      let b = RelayIdentity::try_new("wss://b.example").unwrap();
+      let mut failing = LossSocket::new(1);
+      failing.retry_eose = true;
+      failing.fail_first = !loss;
+      let silent = LossSocket::new(1);
+      let (pool, _) = RelayPool::new(
+        LossFactory([(a.clone(), failing.clone()), (b.clone(), silent)].into()),
+        rustic_applesauce::relay::PoolConfig::default().with_retry_attempts(1),
+      )
+      .unwrap();
+      let config =
+        GroupConfig::try_new(8, 16, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+      let mut op: BoxStream<LossItem> = if dynamic {
+        let group = DynamicRelayGroup::new(pool, tracked_membership(rx, Arc::default()), config);
+        tx.send(Ok(vec![a.clone(), b])).unwrap();
+        Box::pin(
+          group
+            .request(vec![Filter::default()])
+            .activate()
+            .map(|item| item.map_err(loss_group_error)),
+        )
+      } else {
+        Box::pin(
+          RelayGroup::try_new(pool, [a.clone(), b], config)
+            .unwrap()
+            .request(vec![Filter::default()])
+            .activate()
+            .map(|item| item.map_err(loss_group_error)),
+        )
+      };
+      if loss {
+        pending_loss(&mut op).await;
+        failing.reply(true);
+      }
+      let item = tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+      assert_eq!(item.relay, a);
+      if loss {
+        assert!(
+          matches!(
+            item.outcome,
+            Err(GroupRelayError::Operation(
+              rustic_applesauce::relay::PooledRelayError::Relay(
+                rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+              )
+            ))
+          ),
+          "{item:?}"
+        );
+        pending_loss(&mut op).await;
+        assert_eq!(failing.attempts.load(Ordering::SeqCst), 1);
+      } else {
+        assert!(matches!(item.outcome, Ok(RequestEvent::Eose)));
+        assert_eq!(failing.attempts.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(op.next().await.is_none());
+      }
+    }
+  }
+}
+
 fn capacity_operation(
   group: &DynamicRelayGroup<TestFactory, MembershipError>,
   mode: &str,
@@ -1085,7 +1507,7 @@ async fn dynamic_open_empty_membership_waits_then_starts_exactly_one_child() {
   assert_eq!(requests.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
   let relay = RelayIdentity::try_new("wss://removed.example").unwrap();
   let creates = Arc::new(AtomicUsize::new(0));
@@ -1126,11 +1548,13 @@ async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
   );
   assert_eq!(creates.load(Ordering::SeqCst), 1);
   tx.send(Ok(vec![])).unwrap();
-  assert!(
-    tokio::time::timeout(Duration::from_millis(10), operation.next())
-      .await
-      .is_err()
-  );
+  for _ in 0..64 {
+    assert!(operation.next().now_or_never().is_none());
+    if closes.load(Ordering::SeqCst) == 1 {
+      break;
+    }
+    tokio::task::yield_now().await;
+  }
   assert_eq!(
     closes.load(Ordering::SeqCst),
     1,
