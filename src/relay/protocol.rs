@@ -220,10 +220,16 @@ impl ClientMessage {
 
 fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01EncodeError> {
   if filters.is_empty() {
-    Err(Nip01EncodeError("REQ requires at least one filter".into()))
-  } else {
-    Ok(())
+    return Err(Nip01EncodeError("REQ requires at least one filter".into()));
   }
+  for filter in filters {
+    if let Some(key) = filter.unsupported_tag_key() {
+      return Err(Nip01EncodeError(format!(
+        "unsupported filter selector {key:?}"
+      )));
+    }
+  }
+  Ok(())
 }
 
 /// Parses and structurally validates one client-to-relay JSON message.
@@ -268,6 +274,7 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
         .cloned()
         .map(|value| serde_json::from_value(value).map_err(|error| failure(raw, error.to_string())))
         .collect::<Result<Vec<_>, _>>()?;
+      validate_req_filters(&filters).map_err(|error| failure(raw, error.to_string()))?;
       Ok(ClientMessage::Req { id, filters })
     }
     "CLOSE" => {
@@ -2626,71 +2633,117 @@ mod tests {
     );
   }
 
-  #[tokio::test]
-  async fn public_empty_filter_operations_fail_before_activation() {
-    let (socket, _events) = finite_socket();
-    let relay = Relay::new(socket.clone());
+  fn invalid_filter_lists() -> Vec<Vec<Filter>> {
+    let mut lists = vec![Vec::new()];
+    for key in ["author", "authors", "#", "&", "search"] {
+      let filter = Filter {
+        tags: std::collections::HashMap::from([(key.into(), vec!["alice".into()])]),
+        ..Filter::default()
+      };
+      lists.push(vec![filter.clone()]);
+      lists.push(vec![Filter::default(), filter]);
+    }
+    lists
+  }
 
-    let mut subscription = relay.subscribe(Vec::new()).activate();
-    assert!(matches!(
-      subscription.next().await,
-      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
-    ));
-    assert!(subscription.next().await.is_none());
+  #[test]
+  fn malformed_req_filters_reject_encoding_and_decoding() {
+    for filters in invalid_filter_lists() {
+      assert!(
+        (ClientMessage::Req {
+          id: "bad".into(),
+          filters
+        })
+        .to_json()
+        .is_err()
+      );
+    }
+    for raw in [
+      r#"["REQ","s",{"author":["alice"]}]"#,
+      r##"["REQ","s",{}, {"#":[]}]"##,
+      r#"["REQ","s",{"&":[]}]"#,
+    ] {
+      assert!(decode_client_message(raw).is_err(), "{raw}");
+    }
+  }
 
-    let mut request = relay.request(Vec::new()).activate();
-    assert!(matches!(
-      request.next().await,
-      Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
-    ));
-    assert!(request.next().await.is_none());
-    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
-    assert!(socket.sends.lock().unwrap().is_empty());
-    assert!(socket.close_ids.lock().unwrap().is_empty());
+  #[tokio::test(start_paused = true)]
+  async fn public_invalid_filter_operations_fail_before_activation() {
+    for filters in invalid_filter_lists() {
+      let (socket, _events) = finite_socket();
+      let relay = Relay::new(socket.clone());
+
+      let mut subscription = relay.subscribe(filters.clone()).activate();
+      assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), subscription.next())
+          .await
+          .expect("invalid subscription must terminate"),
+        Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
+      ));
+      assert!(subscription.next().await.is_none());
+
+      let mut request = relay.request(filters).activate();
+      assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), request.next())
+          .await
+          .expect("invalid request must terminate"),
+        Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
+      ));
+      assert!(request.next().await.is_none());
+      assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
+      assert!(socket.sends.lock().unwrap().is_empty());
+      assert!(socket.close_ids.lock().unwrap().is_empty());
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn legacy_req_invalid_filters_is_typed_and_inert() {
+    for filters in invalid_filter_lists() {
+      let (socket, _events) = finite_socket();
+      let mut request = Relay::new(socket.clone()).req(filters);
+      assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), request.next())
+          .await
+          .expect("invalid request must terminate"),
+        Some(ReqEvent::InvalidInput(Nip01EncodeError(_)))
+      ));
+      assert!(request.next().await.is_none());
+      assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
+      assert!(socket.sends.lock().unwrap().is_empty());
+      assert!(socket.close_ids.lock().unwrap().is_empty());
+    }
   }
 
   #[tokio::test]
-  async fn legacy_req_empty_filters_is_typed_and_inert() {
-    let (socket, _events) = finite_socket();
-    let mut request = Relay::new(socket.clone()).req(Vec::new());
-    assert!(matches!(
-      request.next().await,
-      Some(ReqEvent::InvalidInput(Nip01EncodeError(_)))
-    ));
-    assert!(request.next().await.is_none());
-    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
-    assert!(socket.sends.lock().unwrap().is_empty());
-    assert!(socket.close_ids.lock().unwrap().is_empty());
-  }
-
-  #[tokio::test]
-  async fn typed_socket_send_req_rejects_zero_filters_before_transport() {
-    let (socket, _events) = finite_socket();
-    let direct = socket
-      .send_req(
-        "direct".into(),
-        Vec::new(),
-        ReqMode::Request,
-        SendCleanup::new(|| {}),
-      )
-      .await;
-    assert!(matches!(
-      direct,
-      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
-    ));
-    let multiplex = Multiplex::new(socket.clone())
-      .send_req(
-        "multiplex".into(),
-        Vec::new(),
-        ReqMode::Request,
-        SendCleanup::new(|| {}),
-      )
-      .await;
-    assert!(matches!(
-      multiplex,
-      Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
-    ));
-    assert!(socket.sends.lock().unwrap().is_empty());
+  async fn typed_socket_send_req_rejects_invalid_filters_before_transport() {
+    for filters in invalid_filter_lists() {
+      let (socket, _events) = finite_socket();
+      let direct = socket
+        .send_req(
+          "direct".into(),
+          filters.clone(),
+          ReqMode::Request,
+          SendCleanup::new(|| {}),
+        )
+        .await;
+      assert!(matches!(
+        direct,
+        Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
+      ));
+      let multiplex = Multiplex::new(socket.clone())
+        .send_req(
+          "multiplex".into(),
+          filters,
+          ReqMode::Request,
+          SendCleanup::new(|| {}),
+        )
+        .await;
+      assert!(matches!(
+        multiplex,
+        Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(_)))
+      ));
+      assert!(socket.sends.lock().unwrap().is_empty());
+    }
   }
 
   #[test]

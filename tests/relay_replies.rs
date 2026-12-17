@@ -216,6 +216,82 @@ async fn observed_reply(observer: &mut SocketEvents) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn codec_validates_selectors_before_send_and_preserves_compatible_wire_filter() {
+  use rustic_applesauce::{
+    relay::{ReqAdmissionError, ReqMode, TypedRelaySocket},
+    streams::SendCleanup,
+  };
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: Duration::ZERO,
+      reply: Reply::Eose,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let mut observer = socket.subscribe();
+  observer.wait_open().await.unwrap();
+  let codec = Nip01Codec::new(socket.clone());
+  for key in ["author", "authors", "#", "&", "search"] {
+    let invalid = Filter {
+      tags: [(key.into(), vec!["alice".into()])].into(),
+      ..Filter::default()
+    };
+    let result = timeout(
+      LIMIT,
+      codec.send_req(
+        "invalid".into(),
+        vec![Filter::default(), invalid],
+        ReqMode::Request,
+        SendCleanup::new(|| {}),
+      ),
+    )
+    .await
+    .expect("codec validation stalled");
+    assert!(matches!(result, Err(ReqAdmissionError::InvalidInput(_))));
+    assert!(commands.lock().unwrap().is_empty());
+  }
+  let original: Filter = serde_json::from_value(json!({
+    "#p": [], "&p": ["mentioned"], "#long-name": ["a"], "&é": ["b"], "limit": 0,
+  }))
+  .unwrap();
+  let compatible = original.with_nip91_compatibility();
+  let cleanup = timeout(
+    LIMIT,
+    codec.send_req(
+      "valid".into(),
+      vec![compatible.clone()],
+      ReqMode::Subscribe,
+      SendCleanup::new(|| {}),
+    ),
+  )
+  .await
+  .expect("valid send stalled")
+  .unwrap();
+  assert_eq!(
+    observed_reply(&mut observer).await,
+    json!(["EOSE", "valid"])
+  );
+  assert_eq!(
+    *commands.lock().unwrap(),
+    vec![json!(["REQ", "valid", compatible])]
+  );
+  let sent = commands.lock().unwrap()[0][2].clone();
+  assert_eq!(sent["#p"], json!([]));
+  assert_eq!(sent["&p"], json!(["mentioned"]));
+  assert_eq!(sent["#long-name"], json!(["a"]));
+  assert_eq!(sent["&é"], json!(["b"]));
+  assert_eq!(sent["#é"], json!(["b"]));
+  drop(cleanup);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn immediate_eose_reaches_the_request_that_triggered_it() {
   let (socket, driver) = socket(Duration::ZERO);
   let driver = tokio::spawn(driver);

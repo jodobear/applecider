@@ -53,6 +53,8 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
 /// An absent tag selector adds no constraint. An explicitly empty NIP-01
 /// `#t` list matches nothing. A nonempty `#t` list requires any of its values
 /// not also listed under `&t`; when all are covered, it adds no constraint.
+/// Unsupported keys, including bare `#` or `&`, make the filter invalid.
+/// Relay operations reject invalid filters; direct matching returns false.
 pub struct Filter {
   /// Exact event IDs accepted by this filter.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,11 +80,24 @@ pub struct Filter {
 }
 
 impl Filter {
+  /// Returns the unsupported selector key, if any. Field names cannot be tags.
+  pub(crate) fn unsupported_tag_key(&self) -> Option<&str> {
+    self.tags.keys().find_map(|key| {
+      let valid = key
+        .strip_prefix(['#', '&'])
+        .is_some_and(|name| !name.is_empty());
+      (!valid).then_some(key.as_str())
+    })
+  }
+
   /// Returns whether `event` satisfies every constraint in this filter.
   ///
   /// `limit` does not affect matching. Relays apply it to stored history; this
   /// crate does not apply it locally.
   pub fn matches(&self, event: &Event) -> bool {
+    if self.unsupported_tag_key().is_some() {
+      return false;
+    }
     if self
       .ids
       .as_ref()
@@ -151,17 +166,20 @@ impl Filter {
   ///
   /// Every `&tag` value is also added to its corresponding `#tag` list. Relays
   /// without NIP-91 can then return a broader OR result which clients can
-  /// post-filter locally with [`Filter::matches`].
+  /// post-filter locally with [`Filter::matches`]. Explicitly empty `#tag`
+  /// lists stay empty, preserving their match-nothing constraint. Keep the
+  /// original filter for local verification of relay results.
   pub fn with_nip91_compatibility(&self) -> Self {
     let mut compatible = self.clone();
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
       if values.is_empty() {
         continue;
       }
-      let or_values = compatible
-        .tags
-        .entry(format!("#{}", &key[1..]))
-        .or_default();
+      let or_key = format!("#{}", &key[1..]);
+      if self.tags.get(&or_key).is_some_and(Vec::is_empty) {
+        continue;
+      }
+      let or_values = compatible.tags.entry(or_key).or_default();
       for value in values {
         if !or_values.contains(value) {
           or_values.push(value.clone());
@@ -274,6 +292,31 @@ mod tests {
   }
 
   #[test]
+  fn invalid_selector_cannot_match() {
+    let event = event();
+    let typo: Filter = serde_json::from_str(r#"{"author":["alice"]}"#).unwrap();
+    assert!(!typo.matches(&event));
+    for key in [
+      "authors", "ids", "kinds", "since", "until", "limit", "#", "&", "search",
+    ] {
+      let filter = Filter {
+        tags: HashMap::from([(key.into(), vec![])]),
+        ..Filter::default()
+      };
+      assert!(!filter.matches(&event), "{key}");
+    }
+    for key in ["#long-name", "&long-name", "#é", "&é"] {
+      let mut event = event.clone();
+      event.tags.push(vec![key[1..].into(), "v".into()]);
+      let filter = Filter {
+        tags: HashMap::from([(key.into(), vec!["v".into()])]),
+        ..Filter::default()
+      };
+      assert!(filter.matches(&event), "{key}");
+    }
+  }
+
+  #[test]
   fn absent_and_nonempty_tag_selectors_keep_their_constraints() {
     let event = event();
     for (json, expected) in [
@@ -308,6 +351,7 @@ mod tests {
     let event = event();
     for (json, expected) in [
       (r#"{"&p":[]}"#, true),
+      (r##"{"&p":["mentioned"],"#p":[]}"##, false),
       (r##"{"&p":[],"#p":["mentioned"]}"##, true),
       (r##"{"&p":[],"#p":[]}"##, false),
     ] {
@@ -318,6 +362,60 @@ mod tests {
         expected,
         "{json}"
       );
+    }
+  }
+
+  #[test]
+  fn nip91_compatibility_preserves_match_sets_and_bounds() {
+    for (json, expected) in [
+      (r#"{}"#, [true, true, true]),
+      (r##"{"#p":[],"&p":["mentioned"]}"##, [false, false, false]),
+      (r#"{"&p":["mentioned"]}"#, [false, true, true]),
+      (
+        r##"{"#p":["mentioned"],"&p":["mentioned"]}"##,
+        [false, true, true],
+      ),
+      (
+        r##"{"#p":["mentioned","other"],"&p":["mentioned"]}"##,
+        [false, false, true],
+      ),
+    ] {
+      let filter: Filter = serde_json::from_str(json).unwrap();
+      let converted = filter.with_nip91_compatibility();
+      for (tags, expected) in [vec![], vec!["mentioned"], vec!["mentioned", "other"]]
+        .into_iter()
+        .zip(expected)
+      {
+        let mut event = event();
+        event.tags = tags
+          .into_iter()
+          .map(|value| vec!["p".into(), value.into()])
+          .collect();
+        for filter in [&filter, &converted] {
+          assert_eq!(filter.matches(&event), expected, "{filter:?}");
+          let bounded = Filter {
+            since: Some(event.created_at),
+            until: Some(event.created_at),
+            limit: Some(0),
+            ..filter.clone()
+          };
+          assert_eq!(bounded.matches(&event), expected);
+          assert!(
+            !Filter {
+              since: Some(event.created_at + 1),
+              ..bounded.clone()
+            }
+            .matches(&event)
+          );
+          assert!(
+            !Filter {
+              until: Some(event.created_at - 1),
+              ..bounded
+            }
+            .matches(&event)
+          );
+        }
+      }
     }
   }
 
