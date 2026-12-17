@@ -41,13 +41,14 @@ pub struct RelayFetch<E> {
   /// latest of EOSE, CLOSED or failure, or `None` if none arrived before the
   /// stop. `Some(FetchEnd::Eose)` there means the subscription was still live
   /// after sending its stored events. A reconnect starts a new subscription,
-  /// so `end` goes back to `None` until it sends EOSE.
+  /// so `end` goes back to `None` until it sends EOSE. During a reconnect
+  /// delay the preceding failure remains visible.
   pub end: Option<FetchEnd<E>>,
-  /// How many times [`follow_into`] reconnected this relay after a failure.
-  /// Always 0 for [`fetch_into`].
+  /// Reconnect attempts started by [`follow_into`], including failed opens.
+  /// Waiting during backoff does not count. Always 0 for [`fetch_into`].
   pub reconnects: usize,
-  /// The failure behind the latest reconnect. Only the latest is kept, so a
-  /// long follow uses bounded memory.
+  /// The latest failure selected for reconnection, including a pending delay.
+  /// Only the latest is kept, so a long follow uses bounded memory.
   pub last_reconnect_error: Option<E>,
   /// Verified events matching the filters that the store took, including ones
   /// already stored. Later inserts may evict them.
@@ -302,14 +303,27 @@ pub async fn follow_into<S: TypedRelaySocket>(
   let subscribe = |index: usize, delay: Duration| {
     let relay = relays[index].clone().with_retry_attempts(0);
     let filters = filters.to_vec();
-    let wait = async move {
+    let subscription = async_stream::stream! {
       if !delay.is_zero() {
         tokio::time::sleep(delay).await;
       }
-    };
-    let subscription = stream::once(wait)
-      .flat_map(move |()| until_error(relay.subscribe(filters.clone()).activate()))
-      .map(move |item| (index, item));
+      let mut replies = Box::pin(until_error(relay.subscribe(filters).activate()));
+      if !delay.is_zero() {
+        // Activation is lazy. Witness the child's first poll, retaining any
+        // immediate reply, before reporting that a retry actually started.
+        let first = future::poll_fn(|cx| std::task::Poll::Ready(replies.as_mut().poll_next(cx))).await;
+        yield FollowEvent::Reconnecting;
+        match first {
+          std::task::Poll::Ready(Some(item)) => yield FollowEvent::Reply(item),
+          std::task::Poll::Ready(None) => return,
+          std::task::Poll::Pending => {}
+        }
+      }
+      while let Some(item) = replies.next().await {
+        yield FollowEvent::Reply(item);
+      }
+    }
+    .map(move |item| (index, item));
     Box::pin(subscription)
   };
   let mut replies =
@@ -319,6 +333,15 @@ pub async fn follow_into<S: TypedRelaySocket>(
   let mut stop = pin!(stop);
   while let Some((index, item)) = next_or_stop(&mut replies, stop.as_mut()).await {
     let report = &mut reports[index];
+    let item = match item {
+      FollowEvent::Reconnecting => {
+        in_a_row[index] += 1;
+        report.reconnects += 1;
+        report.end = None;
+        continue;
+      }
+      FollowEvent::Reply(item) => item,
+    };
     match item {
       Ok(SubscriptionEvent::Event(event)) => report.ingest(store, filters, event, now()),
       Ok(SubscriptionEvent::Eose) => {
@@ -329,10 +352,8 @@ pub async fn follow_into<S: TypedRelaySocket>(
       Ok(SubscriptionEvent::UndecodableEvent(_)) => report.undecodable += 1,
       Err(error) => match reconnect.delay(in_a_row[index]) {
         Some(delay) if worth_reconnecting(&error) => {
-          in_a_row[index] += 1;
-          report.reconnects += 1;
+          report.end = Some(FetchEnd::Failed(error.clone()));
           report.last_reconnect_error = Some(error);
-          report.end = None;
           replies.push(subscribe(index, delay));
         }
         _ => report.end = Some(FetchEnd::Failed(error)),
@@ -340,6 +361,11 @@ pub async fn follow_into<S: TypedRelaySocket>(
     }
   }
   reports
+}
+
+enum FollowEvent<E> {
+  Reconnecting,
+  Reply(Result<SubscriptionEvent, E>),
 }
 
 /// Ends `replies` at its first error and drops it there. A pooled view keeps
