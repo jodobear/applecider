@@ -667,6 +667,9 @@ mod tests {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
   }
 
+  // Needs OS threads, which the browser WASM probe has neither at runtime nor
+  // in its Tokio features.
+  #[cfg(not(target_family = "wasm"))]
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn views_join_while_the_factory_runs_outside_the_lock() {
     let opens = Arc::new(AtomicUsize::new(0));
