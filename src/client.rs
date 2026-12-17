@@ -57,9 +57,9 @@ pub struct RelayFetch<E> {
   /// differently, so such an event may have been signed correctly (field
   /// guide lesson 47).
   pub id_mismatch_control: usize,
-  /// `["EVENT", id, event]` frames for this request whose event failed to
-  /// decode, such as one with a lone surrogate escape. Malformed frames are not
-  /// counted.
+  /// `["EVENT", id, event]` frames for this request or subscription whose
+  /// event failed to decode, such as one with a lone surrogate escape.
+  /// Malformed frames are not counted.
   pub undecodable: usize,
 }
 
@@ -206,8 +206,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 ///
 /// `now` is called for each event a relay sends and returns the caller's Unix
 /// time in seconds. Profiles dated more than 15 minutes after it are refused and
-/// counted in [`RelayFetch::future_dated`]. Unlike a finite request, a live
-/// subscription does not report undecodable frames, so `undecodable` stays 0.
+/// counted in [`RelayFetch::future_dated`].
 pub async fn follow_into<S: TypedRelaySocket>(
   store: &mut EventStore,
   relays: &[PooledRelay<S>],
@@ -235,6 +234,7 @@ pub async fn follow_into<S: TypedRelaySocket>(
       Ok(SubscriptionEvent::Event(event)) => report.ingest(store, filters, event, now()),
       Ok(SubscriptionEvent::Eose) => report.end = Some(FetchEnd::Eose),
       Ok(SubscriptionEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
+      Ok(SubscriptionEvent::UndecodableEvent(_)) => report.undecodable += 1,
       Err(error) => report.end = Some(FetchEnd::Failed(error)),
     }
   }

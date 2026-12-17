@@ -1,7 +1,7 @@
 //! Fetching from scripted relays into a store through the public API.
 
 use futures_util::{StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, fetch_into};
+use rustic_applesauce::client::{FetchEnd, fetch_into, follow_into};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
@@ -243,4 +243,28 @@ async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_part
   assert_eq!(seen_on(&store, OLD_41), Vec::<String>::new());
   let current = store.profile(ALICE).unwrap().current().unwrap();
   assert_eq!(current.as_event().id, id(LOW_42));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_counts_undecodable_frames_for_its_own_subscription() {
+  let r1 = "wss://r1.example/";
+  let script = Script {
+    undecodable: 2,
+    events: vec![event(LOW_42)],
+    silent: false,
+  };
+  let scripts = HashMap::from([(r1.to_owned(), script)]);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  let relays = [pool.relay(r1).unwrap()];
+  let mut store = EventStore::new();
+  let filter: Filter =
+    serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap();
+
+  let stop = tokio::time::sleep(Duration::from_secs(1));
+  let reports = follow_into(&mut store, &relays, &[filter], || NOW, stop).await;
+
+  // The broken frame for another subscription is not counted.
+  let report = &reports[0];
+  assert_eq!((report.accepted, report.undecodable), (1, 2));
+  assert!(report.is_complete());
 }

@@ -471,6 +471,7 @@ pub enum RelayEvent<P> {
 
 /// Values emitted by one live subscription activation.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum SubscriptionEvent {
   /// An event correlated to this activation's subscription identifier.
   Event(Event),
@@ -478,6 +479,10 @@ pub enum SubscriptionEvent {
   Eose,
   /// The relay closed this subscription. The operation completes after this value.
   Closed { message: String },
+  /// A `["EVENT", id, event]` frame for this subscription whose event failed
+  /// to decode, such as one with a lone surrogate escape. Malformed frames, and
+  /// broken frames for other subscriptions, are not reported.
+  UndecodableEvent(Nip01DecodeError),
 }
 
 /// Values emitted by one finite request activation.
@@ -1137,6 +1142,9 @@ impl<S: TypedRelaySocket> Relay<S> {
               cleanup.lock().unwrap().armed = false;
               yield Ok(SubscriptionEvent::Closed { message });
               return;
+            }
+            RelayEvent::DecodeError(error) if undecodable_event_for(&error, &operation_id) => {
+              yield Ok(SubscriptionEvent::UndecodableEvent(error));
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
