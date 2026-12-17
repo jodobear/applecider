@@ -15,6 +15,15 @@ pub trait Sender: Clone + Send + Sync + 'static {
   /// Queues a value, waiting for capacity or readiness as needed.
   fn send(&self, value: Self::Outbound) -> BoxFuture<'static, Result<(), SendError>>;
 
+  /// Sends with a cleanup obligation. Move the token through admission and any
+  /// acknowledgement, arm immediately before the first possible write, and
+  /// return it on success. Dropping an armed token runs cleanup exactly once.
+  fn send_scoped(
+    &self,
+    value: Self::Outbound,
+    cleanup: SendCleanup,
+  ) -> BoxFuture<'static, Result<SendCleanup, SendError>>;
+
   /// Attempts to queue a value immediately, failing rather than waiting.
   fn try_send(&self, value: Self::Outbound) -> Result<(), SendError>;
 }
@@ -51,3 +60,77 @@ impl fmt::Display for SendError {
 }
 
 impl std::error::Error for SendError {}
+
+/// Move-only cleanup obligation carried from send admission into its caller.
+/// Unarmed drops have no effect. Cleanup must be synchronous, bounded and
+/// non-panicking. Capture the originating session, never a handle that can
+/// select a replacement. Queue rejection or failure before arming drops the
+/// obligation silently; failure after arming attempts cleanup on drop.
+pub struct SendCleanup {
+  action: Option<Box<dyn FnOnce() + Send>>,
+  armed: bool,
+}
+
+impl SendCleanup {
+  /// Creates an unarmed obligation without performing I/O.
+  pub fn new(action: impl FnOnce() + Send + 'static) -> Self {
+    Self {
+      action: Some(Box::new(action)),
+      armed: false,
+    }
+  }
+  /// Arms cleanup immediately before a write may become observable.
+  pub fn arm(&mut self) {
+    self.armed = true;
+  }
+  /// Suppresses cleanup when the peer or session has already ended the work.
+  pub fn disarm(&mut self) {
+    self.action = None;
+  }
+  /// Attempts armed cleanup once, including when the bounded queue rejects it.
+  pub fn attempt(&mut self) {
+    if self.armed
+      && let Some(action) = self.action.take()
+    {
+      action();
+    }
+  }
+}
+
+impl Drop for SendCleanup {
+  fn drop(&mut self) {
+    self.attempt();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::SendCleanup;
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  #[test]
+  fn cleanup_requires_arm_and_runs_once_unless_disarmed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    for schedule in 0..4 {
+      let calls = calls.clone();
+      let mut cleanup = SendCleanup::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+      });
+      if schedule > 0 {
+        cleanup.arm();
+      }
+      if schedule == 2 {
+        cleanup.disarm();
+      }
+      if schedule == 3 {
+        cleanup.attempt();
+        cleanup.attempt();
+      }
+      drop(cleanup);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+  }
+}

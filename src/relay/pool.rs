@@ -933,8 +933,12 @@ mod tests {
       _id: String,
       _filters: Vec<Filter>,
       _mode: ReqMode,
-    ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
-      Box::pin(async { Ok(()) })
+      mut cleanup: crate::streams::SendCleanup,
+    ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
+      Box::pin(async move {
+        cleanup.arm();
+        Ok(cleanup)
+      })
     }
 
     fn close_req(&self, _id: String) -> Result<(), SendError> {

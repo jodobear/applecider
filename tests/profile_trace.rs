@@ -61,9 +61,11 @@ impl TypedRelaySocket for ManualSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    mut cleanup: rustic_applesauce::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    cleanup.arm();
     let _ = self.reqs.send(id);
-    Box::pin(async { Ok(()) })
+    Box::pin(async move { Ok(cleanup) })
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
