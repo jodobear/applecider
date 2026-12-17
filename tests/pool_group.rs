@@ -1004,3 +1004,33 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
   assert_eq!(closes.load(Ordering::SeqCst), 1);
   assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+#[ignore = "manual release benchmark"]
+async fn bench_relay_membership() {
+  let (pool, creates, requests) = pool(None);
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let membership = tracked_membership(rx, Arc::new(AtomicUsize::new(0)));
+  let group = DynamicRelayGroup::new(pool, membership, GroupConfig::default());
+  let mut live = group.subscribe(vec![Filter::default()]).activate();
+  let relays: Vec<_> = (0..16)
+    .map(|i| RelayIdentity::try_new(format!("wss://r{i}.example")).unwrap())
+    .collect();
+
+  // Alternate disjoint groups. Wait for every new subscription before switching.
+  let (groups, _) = relays.as_chunks::<8>();
+  let start = std::time::Instant::now();
+  for members in groups.iter().cycle().take(500) {
+    tx.send(Ok(members.to_vec())).unwrap();
+    for _ in members {
+      let reply = live.next().await.unwrap().unwrap();
+      assert!(matches!(
+        reply.outcome,
+        Ok(rustic_applesauce::relay::SubscriptionEvent::Eose)
+      ));
+    }
+  }
+  println!("replace 8 live relays: {:?}/update", start.elapsed() / 500);
+  assert_eq!(creates.load(Ordering::SeqCst), 16);
+  assert_eq!(requests.load(Ordering::SeqCst), 500 * 8);
+}

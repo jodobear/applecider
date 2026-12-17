@@ -26,6 +26,7 @@ Search literals by meaning, spelling, units, nearby conditions. If one requireme
 ## Ownership and behavior
 
 - Borrow to inspect, move into owner, use `Arc` for shared lifetimes. Start concrete. Add trait when real caller needs separate implementation boundary.
+- On hot paths, remove needless copies and temporary collections before adding caches or indexes. Include setup cost when comparing lookups.
 - Pure decisions take explicit inputs, including time. Keep I/O at edges; concurrent updates have one owner. Release locks/transaction guards before callbacks or `.await`.
 - Lazy construction stays inert. Document demand start, cancellation release, last-consumer drop. Distinguish coalescing current value from ordered changes requiring loss reports.
 - Decoded events remain untrusted. Preserve signed fields. Before trusted sighting, check original filter, verify through rust-nostr's `nostr` crate. Post-send timeout can leave outcome unknown.
