@@ -25,10 +25,19 @@ Search literals by meaning, spelling, units, nearby conditions. If one requireme
 - Keep internals private. Existing `mod.rs` boundaries own subsystem exports; `src/lib.rs` owns deliberate crate exports. Import owning module internally. Demos/integration tests consume public library through `rustic_applesauce::`.
 - Keep test-only imports/helpers with tests. Reuse fixtures. Name doubles for role/behavior, such as `FakeTransport`, `PendingConnector`.
 
+## Public APIs
+
+- Prefer `&str`, `&[T]` and `Option<&T>` for borrowed inputs. Return iterators for traversal, owned collections for snapshots.
+- Use newtypes or named fields when callers could swap values. Replace ambiguous boolean arguments with enums.
+- Prefer standard traits such as `TryFrom` and `FromStr`. Derive when bounds fit. Implement `Default` only when a sensible default exists.
+- Use `#[must_use]` when discarding a lazy operation or builder result silently skips work or loses config.
+- Use `#[non_exhaustive]` for reports like `RelayFetch` and errors callers can handle generically. Keep outcomes like `FetchEnd` exhaustive when callers must distinguish each case.
+
 ## Ownership and behavior
 
 - The [library](src/lib.rs) forbids unsafe code. For movable stream wrappers, explain which fields stay pinned and test moving the wrapper between polls. See [Operation](src/streams/operation.rs) and [SharedView](src/streams/share.rs).
-- Borrow to inspect, move into owner, use `Arc` for shared lifetimes. Start concrete. Add trait when real caller needs separate implementation boundary.
+- Borrow to inspect, move into owner, use `Arc` for shared lifetimes.
+- Start concrete. Add a trait when callers need interchangeable implementations. Prefer generic inputs. Use `dyn Trait` for runtime dispatch.
 - On hot paths, remove needless copies and temporary collections before adding caches or indexes. Include setup cost when comparing lookups.
 - Pure decisions take explicit inputs, including time. Keep I/O at edges; concurrent updates have one owner. Release locks/transaction guards before callbacks or `.await`.
 - Lazy construction stays inert. Document demand start, cancellation release, last-consumer drop. Distinguish coalescing current value from ordered changes requiring loss reports.
@@ -38,6 +47,7 @@ Search literals by meaning, spelling, units, nearby conditions. If one requireme
 
 - `Option` for ordinary absence; typed `Result` for failures. Public errors implement `Display`, `std::error::Error`. Preserve useful source errors, categories, relay context. No secrets in diagnostics.
 - Propagate with `?`; translate at boundary adding meaning. Recoverable stream failures use documented item/error channel. Handle malformed peer input without panic.
+- After mutex poisoning, verify or restore protected invariants before reusing state.
 - Validate caller-controlled config. Panics only for documented programmer errors or established invariants. Avoid unchecked `unwrap` in fallible library paths. Justified `expect` names invariant.
 - Ignore failed send only when outcome no longer matters, such as departed waiting caller. Explain unclear reason. Lint exceptions narrow, with local justification.
 - Routine console output belongs to host; library returns values/events/errors. CLI data on stdout, operational diagnostics on stderr.
