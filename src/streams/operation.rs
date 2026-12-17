@@ -160,13 +160,15 @@ enum OperationState<T, E, L> {
   Terminated,
 }
 
+// Inline values and leases are never pinned. The inner stream stays pinned
+// in its own allocation when this wrapper moves.
+impl<T, E, L> Unpin for Operation<T, E, L> {}
+
 impl<T, E, L> Stream for Operation<T, E, L> {
   type Item = Result<T, E>;
 
-  fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-    // Moving states is safe because none of them relies on a stable address;
-    // the inner stream remains pinned in its own allocation.
-    let this = unsafe { self.as_mut().get_unchecked_mut() };
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
 
     loop {
       match &mut this.state {
@@ -211,7 +213,8 @@ impl<T, E, L> FusedStream for Operation<T, E, L> {
 mod tests {
   use super::{OperationSpec, OperationState};
   use futures_util::stream::FusedStream;
-  use futures_util::{StreamExt, stream};
+  use futures_util::{FutureExt, StreamExt, stream};
+  use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -279,6 +282,72 @@ mod tests {
     assert_eq!(operation.next().await, None);
     assert_eq!(acquisitions.load(Ordering::SeqCst), 1);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn non_unpin_items_errors_and_leases_complete_and_release() {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&releases);
+    let spec = OperationSpec::new(move || {
+      Ok((
+        (Lease(Arc::clone(&observed)), PhantomPinned),
+        Box::pin(stream::iter([Ok(PhantomPinned), Err(PhantomPinned)])),
+      ))
+    });
+    let mut operation = std::pin::pin!(spec.activate());
+
+    assert_eq!(operation.next().await, Some(Ok(PhantomPinned)));
+    assert_eq!(operation.next().await, Some(Err(PhantomPinned)));
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(operation.next().await, None);
+    assert!(operation.is_terminated());
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn moving_active_operation_keeps_child_pinned_and_releases_lease() {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&releases);
+    let spec = OperationSpec::new(move || {
+      Ok((
+        (Lease(Arc::clone(&observed)), PhantomPinned),
+        Box::pin(async_stream::stream! {
+          let marker = 7_u8;
+          let borrowed = &marker;
+          let address = std::ptr::from_ref(borrowed) as usize;
+          yield Ok::<_, PhantomPinned>((address, PhantomPinned));
+          assert_eq!(std::ptr::from_ref(&marker) as usize, address);
+          tokio::task::yield_now().await;
+          assert_eq!(*borrowed, 7);
+          yield Ok((std::ptr::from_ref(&marker) as usize, PhantomPinned));
+        }),
+      ))
+    });
+    let mut operations = [spec.activate(), spec.activate()];
+    let original_address = std::ptr::from_ref(&operations[0]);
+    let child_address = operations[0].next().await.unwrap().unwrap();
+
+    operations.swap(0, 1);
+    assert_ne!(original_address, std::ptr::from_ref(&operations[1]));
+    assert!(operations[1].next().now_or_never().is_none());
+    operations.swap(0, 1);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(operations[0].next().await, Some(Ok(child_address)));
+    assert_eq!(operations[0].next().await, None);
+    assert!(operations[0].is_terminated());
+    drop(operations);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn non_unpin_activation_error_is_emitted_once_then_fused() {
+    let spec: OperationSpec<PhantomPinned, PhantomPinned, PhantomPinned> =
+      OperationSpec::new(|| Err(PhantomPinned));
+    let mut operation = std::pin::pin!(spec.activate());
+
+    assert_eq!(operation.next().await, Some(Err(PhantomPinned)));
+    assert!(operation.is_terminated());
+    assert_eq!(operation.next().await, None);
   }
 
   #[tokio::test]
