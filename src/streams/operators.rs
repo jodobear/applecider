@@ -194,7 +194,8 @@ where
 {
   stream! {
     let mut source = Box::pin(source);
-    let mut seen = LruCache::new(
+    // `sparse` grows per key up to the bound instead of reserving it up front.
+    let mut seen = LruCache::sparse(
       NonZeroUsize::new(capacity.get()).expect("Capacity is validated non-zero"),
     );
     while let Some(item) = source.next().await {
@@ -929,6 +930,14 @@ mod tests {
         },
       ]
     );
+  }
+
+  #[tokio::test]
+  async fn dedup_capacity_is_not_preallocated() {
+    // The cache grows per key, so a capacity too large to allocate up front works.
+    let capacity = crate::streams::Capacity::new(usize::MAX).unwrap();
+    let deduped = dedup_lru_by(iter([1u8, 2, 1, 3, 2]), capacity, |value| Some(*value));
+    assert_eq!(deduped.collect::<Vec<_>>().await, vec![1, 2, 3]);
   }
 
   #[tokio::test]

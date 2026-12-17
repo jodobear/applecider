@@ -184,7 +184,8 @@ impl<T: Clone + Send + 'static> Replay<T> {
     let (live, _) = broadcast::channel(live_capacity.get());
     Ok(Self {
       inner: Arc::new(ReplayInner {
-        retained: Mutex::new(VecDeque::with_capacity(depth.get())),
+        // Grows per send up to `depth`; a large depth reserves nothing up front.
+        retained: Mutex::new(VecDeque::new()),
         depth: depth.get(),
         live,
       }),
@@ -377,6 +378,16 @@ mod tests {
 
     source.send("fourth");
     assert_eq!(view.next().await, Some(Ok("fourth")));
+  }
+
+  #[tokio::test]
+  async fn replay_depth_is_not_preallocated() {
+    // Storage grows per send, so a depth too large to allocate up front works.
+    let values = futures_util::stream::iter([1, 2, 3]);
+    let (source, driver) = crate::streams::share_replay(values, usize::MAX, 1);
+    driver.await.unwrap();
+    let replayed: Vec<_> = source.subscribe().take(3).collect().await;
+    assert_eq!(replayed, [Ok(1), Ok(2), Ok(3)]);
   }
 
   #[tokio::test]
