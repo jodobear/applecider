@@ -382,6 +382,10 @@ impl ConstructionBackoff {
   }
 }
 
+/// Tokio's bounded mpsc limit (`Semaphore::MAX_PERMITS` in tokio 1.54.2);
+/// `mpsc::channel` panics above it. The channel reserves nothing up front.
+const MAX_COMMAND_CAPACITY: usize = usize::MAX >> 3;
+
 #[derive(Clone, Debug)]
 /// Demand, buffering, timeout, and cooldown settings for a managed connection.
 pub struct ConnectionConfig {
@@ -390,6 +394,9 @@ pub struct ConnectionConfig {
   /// Maximum duration of one connector attempt.
   pub connect_timeout: Duration,
   /// Number of outbound commands buffered by the driver.
+  ///
+  /// Values above `usize::MAX >> 3`, Tokio's bounded-channel limit, are
+  /// capped at that limit. No process can hold that many frames.
   pub command_capacity: usize,
   /// Number of multicast events retained for slow subscribers.
   pub event_capacity: usize,
@@ -1196,7 +1203,8 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
     }
   };
 
-  let (command_tx, mut command_rx) = mpsc::channel(config.command_capacity);
+  let (command_tx, mut command_rx) =
+    mpsc::channel(config.command_capacity.min(MAX_COMMAND_CAPACITY));
   let commands = SessionSender {
     commands: command_tx,
     terminal: Arc::new(Mutex::new(None)),
@@ -2259,6 +2267,26 @@ mod tests {
       waiting.await.unwrap(),
       Err(LeaseSendError::DriverStopped)
     ));
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test]
+  async fn command_capacity_beyond_tokio_limit_still_opens() {
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(transport)]);
+    let mut config = config();
+    config.command_capacity = usize::MAX;
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    lease.send(SocketFrame::Text("sent".into())).await.unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("sent".into()))
+    );
+    socket.shutdown();
     driver.await.unwrap().unwrap();
   }
 
