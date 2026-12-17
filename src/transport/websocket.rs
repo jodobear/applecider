@@ -398,6 +398,98 @@ mod tests {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
+  // Preserve real duplex reads/writes while withholding flush completion.
+  struct PendingFlush(tokio::io::DuplexStream);
+
+  impl tokio::io::AsyncRead for PendingFlush {
+    fn poll_read(
+      mut self: std::pin::Pin<&mut Self>,
+      cx: &mut std::task::Context<'_>,
+      buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+  }
+
+  impl tokio::io::AsyncWrite for PendingFlush {
+    fn poll_write(
+      mut self: std::pin::Pin<&mut Self>,
+      cx: &mut std::task::Context<'_>,
+      buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+      std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(
+      self: std::pin::Pin<&mut Self>,
+      _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+      std::task::Poll::Pending
+    }
+    fn poll_shutdown(
+      mut self: std::pin::Pin<&mut Self>,
+      cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+  }
+
+  struct DuplexConnector(std::sync::Mutex<Option<super::BoxTransport>>);
+
+  impl crate::transport::TransportConnector for DuplexConnector {
+    fn connect(
+      &self,
+      _: Arc<str>,
+    ) -> futures_util::future::BoxFuture<'static, Result<super::BoxTransport, super::ConnectionError>>
+    {
+      let transport = self.0.lock().unwrap().take().unwrap();
+      Box::pin(async move { Ok(transport) })
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn managed_native_duplex_reads_during_pending_flush() {
+    use crate::transport::{
+      ConnectionConfig, ConnectionEvent, SocketFrame, managed_socket_with_connector,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+      WebSocketStream,
+      tungstenite::{Message, protocol::Role},
+    };
+
+    let (client, server) = tokio::io::duplex(1024);
+    let client = WebSocketStream::from_raw_socket(PendingFlush(client), Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let connector = Arc::new(DuplexConnector(std::sync::Mutex::new(Some(
+      super::adapt_stream(client),
+    ))));
+    let (socket, driver) =
+      managed_socket_with_connector("ws://example.test", ConnectionConfig::default(), connector)
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let mut events = socket.subscribe();
+    events.wait_open().await.unwrap();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    socket
+      .try_send(SocketFrame::Text("outbound".into()))
+      .unwrap();
+    assert_eq!(
+      server.next().await.unwrap().unwrap(),
+      Message::Text("outbound".into())
+    );
+    server.send(Message::Text("inbound".into())).await.unwrap();
+    assert!(matches!(
+      tokio::time::timeout(Duration::from_secs(1), events.next()).await.unwrap(),
+      Some(Ok(ConnectionEvent::Frame { frame })) if *frame == SocketFrame::Text("inbound".into())
+    ));
+    socket.shutdown();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    driver.await.unwrap().unwrap();
+  }
+
   #[test]
   fn invalid_endpoints_fail_before_connector_or_transport_allocation() {
     let calls = Arc::new(AtomicUsize::new(0));

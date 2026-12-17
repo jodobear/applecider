@@ -399,6 +399,9 @@ const MAX_COMMAND_CAPACITY: usize = usize::MAX >> 3;
 /// Demand, buffering, timeout, and cooldown settings for a managed connection.
 ///
 /// Durations beyond about 30 years, including `Duration::MAX`, never elapse.
+/// Each dequeued write has a separate private 30-second deadline covering
+/// readiness through flush. Expiry retires the session without replay. Request
+/// and publication deadlines belong to their callers; close has its own bound.
 pub struct ConnectionConfig {
   /// Time the last released demand keeps an open connection alive.
   pub idle_timeout: Duration,
@@ -1140,6 +1143,36 @@ impl Drop for DriverRunner {
   }
 }
 
+// Active writes have their own bound, independent of caller and idle timeouts.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum SocketProgress {
+  Incoming(Option<Result<SocketFrame, ConnectionError>>),
+  Written(Result<(), ConnectionError>),
+}
+
+struct InFlightWrite {
+  frame: Option<SocketFrame>,
+  result: oneshot::Sender<Result<(), LeaseSendError>>,
+  deadline: Instant,
+}
+
+impl InFlightWrite {
+  fn poll(
+    &mut self,
+    transport: &mut BoxTransport,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<(), ConnectionError>> {
+    if self.frame.is_some() {
+      std::task::ready!(transport.as_mut().poll_ready(cx))?;
+      transport
+        .as_mut()
+        .start_send(self.frame.take().expect("ready frame"))?;
+    }
+    transport.as_mut().poll_flush(cx)
+  }
+}
+
 async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   let config = shared.config.clone();
   let backoff = shared.construction_backoff.clone();
@@ -1232,6 +1265,9 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   let stable_at = deadline_after(config.stable_interval);
   let mut stability_recorded = false;
   let mut idle_until = None;
+  let mut in_flight: Option<InFlightWrite> = None;
+  // Alternate ready reads and completed writes under sustained traffic.
+  let mut read_first = false;
   let terminal = loop {
     let changed = shared.changed.notified();
     if shared.should_stop() {
@@ -1254,35 +1290,63 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       }
       _ => {}
     }
+    // One mutable transport borrow polls both directions. A pending write never
+    // hides reads, demand changes or deadlines, and start_send runs only once.
+    let write_deadline = in_flight.as_ref().map(|write| write.deadline);
+    let accepting = in_flight.is_none();
+    let io = futures_util::future::poll_fn(|cx| {
+      if read_first && let Poll::Ready(incoming) = transport.as_mut().poll_next(cx) {
+        return Poll::Ready(SocketProgress::Incoming(incoming));
+      }
+      if let Some(write) = in_flight.as_mut()
+        && let Poll::Ready(outcome) = write.poll(&mut transport, cx)
+      {
+        return Poll::Ready(SocketProgress::Written(outcome));
+      }
+      transport
+        .as_mut()
+        .poll_next(cx)
+        .map(SocketProgress::Incoming)
+    });
     tokio::select! {
-      incoming = transport.next() => match incoming {
-        Some(Ok(frame)) => { scope.events.send(ConnectionEvent::Frame { frame: Arc::new(frame) }); }
-        Some(Err(error)) => break LeaseSendError::Write(error),
-        None => break LeaseSendError::NotOpen,
-      },
-      command = command_rx.recv() => match command {
-        Some(Command::Send { frame, result }) => {
-          let write = transport.send(frame);
-          tokio::pin!(write);
-          let outcome = loop {
-            let changed = shared.changed.notified();
-            if shared.should_stop() { break Err(LeaseSendError::DriverStopped); }
-            tokio::select! {
-              result = &mut write => break result.map_err(LeaseSendError::Write),
-              _ = changed => {}
-            }
-          };
-          let _ = result.send(outcome.clone());
-          if let Err(error) = outcome { break error; }
-        },
-        None => break LeaseSendError::DriverStopped,
-      },
-      _ = changed => {}
-      _ = wait_for_session_idle(idle_until) => break LeaseSendError::NotOpen,
+      biased;
+      _ = wait_for_deadline(idle_until) => break LeaseSendError::NotOpen,
+      _ = wait_for_deadline(write_deadline) => {
+        break LeaseSendError::Write(ConnectionError::Write("active write timed out".into()));
+      }
       _ = tokio::time::sleep_until(stable_at), if !stability_recorded => {
         backoff.refresh_stability();
         stability_recorded = true;
       }
+      command = command_rx.recv(), if accepting => match command {
+        Some(Command::Send { frame, result }) => {
+          in_flight = Some(InFlightWrite {
+            frame: Some(frame), result, deadline: deadline_after(WRITE_TIMEOUT),
+          });
+        }
+        None => break LeaseSendError::DriverStopped,
+      },
+      progress = io => match progress {
+        SocketProgress::Incoming(incoming) => {
+          read_first = false;
+          match incoming {
+            Some(Ok(frame)) => { scope.events.send(ConnectionEvent::Frame { frame: Arc::new(frame) }); }
+            Some(Err(error)) => break LeaseSendError::Write(error),
+            None => break LeaseSendError::NotOpen,
+          }
+        }
+        SocketProgress::Written(outcome) => {
+          read_first = true;
+          match outcome {
+            Ok(()) => {
+              let write = in_flight.take().expect("completed write");
+              let _ = write.result.send(Ok(()));
+            }
+            Err(error) => break LeaseSendError::Write(error),
+          }
+        }
+      },
+      _ = changed => {}
     }
   };
   // Publish the retained outcome before teardown can block on peer I/O.
@@ -1296,6 +1360,9 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
     });
   }
   shared.finish(&scope, terminal.clone());
+  if let Some(write) = in_flight {
+    let _ = write.result.send(Err(terminal.clone()));
+  }
   command_rx.close();
   while let Ok(command) = command_rx.try_recv() {
     let Command::Send { result, .. } = command;
@@ -1304,7 +1371,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
 }
 
-async fn wait_for_session_idle(deadline: Option<Instant>) {
+async fn wait_for_deadline(deadline: Option<Instant>) {
   match deadline {
     Some(deadline) => tokio::time::sleep_until(deadline).await,
     None => std::future::pending().await,
@@ -1318,6 +1385,10 @@ mod runtime_tests {
 
   enum Block {
     Flush,
+    Ready(Arc<AtomicBool>),
+    FlushAndClose,
+    FlushUntil(Arc<AtomicBool>),
+    Busy(Arc<(AtomicUsize, AtomicUsize)>),
     Close,
   }
 
@@ -1372,30 +1443,307 @@ mod runtime_tests {
   impl Stream for BlockedTransport {
     type Item = Result<SocketFrame, ConnectionError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-      self.inner.as_mut().poll_next(cx)
+      let incoming = self.inner.as_mut().poll_next(cx);
+      if matches!(incoming, Poll::Ready(Some(Ok(_))))
+        && let Block::Busy(counts) = &self.at
+        && counts.0.fetch_add(1, Ordering::SeqCst) == 0
+      {
+        assert!(
+          counts.1.load(Ordering::SeqCst) < 32,
+          "reads starved behind writes"
+        );
+      }
+      incoming
     }
   }
 
   impl Sink<SocketFrame> for BlockedTransport {
     type Error = ConnectionError;
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+      if let Block::Ready(polled) = &self.at {
+        polled.store(true, Ordering::Release);
+        return Poll::Pending;
+      }
       self.inner.as_mut().poll_ready(cx)
     }
     fn start_send(mut self: Pin<&mut Self>, frame: SocketFrame) -> Result<(), Self::Error> {
+      if let Block::Busy(counts) = &self.at
+        && counts.1.fetch_add(1, Ordering::SeqCst) == 0
+      {
+        assert!(
+          counts.0.load(Ordering::SeqCst) < 128,
+          "write admission starved behind reads"
+        );
+      }
       self.inner.as_mut().start_send(frame)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-      match self.at {
-        Block::Flush => Poll::Pending,
-        Block::Close => self.inner.as_mut().poll_flush(cx),
+      match &self.at {
+        Block::Flush | Block::FlushAndClose => Poll::Pending,
+        Block::FlushUntil(open) if !open.load(Ordering::Acquire) => Poll::Pending,
+        _ => self.inner.as_mut().poll_flush(cx),
       }
     }
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-      match self.at {
-        Block::Close => Poll::Pending,
-        Block::Flush => self.inner.as_mut().poll_close(cx),
+      match &self.at {
+        Block::Close | Block::FlushAndClose | Block::Ready(_) => Poll::Pending,
+        _ => self.inner.as_mut().poll_close(cx),
       }
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn blocked_flush_preserves_reads_and_expires() {
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::Flush,
+    }))]);
+    let config = ConnectionConfig {
+      idle_timeout: Duration::from_secs(5),
+      ..ConnectionConfig::default()
+    };
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut sibling = socket.subscribe();
+    sibling.wait_open().await.unwrap();
+    assert!(matches!(
+      sibling.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    socket
+      .try_send(SocketFrame::Text("blocked".into()))
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("blocked".into()))
+    );
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("inbound".into())))
+      .unwrap();
+    assert!(matches!(
+      timeout(Duration::from_secs(1), sibling.next()).await.expect("read blocked behind flush"),
+      Some(Ok(ConnectionEvent::Frame { frame })) if *frame == SocketFrame::Text("inbound".into())
+    ));
+    drop(sibling);
+    tokio::time::advance(Duration::from_secs(5) - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(!peer.closed.load(Ordering::Acquire));
+    assert!(matches!(
+      socket.current_state(),
+      ConnectionState::KeepingAlive { .. }
+    ));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+      peer.closed.load(Ordering::Acquire),
+      "idle expiry blocked behind flush"
+    );
+    assert!(peer.outgoing.try_recv().is_err());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn blocked_write_deadline_resolves_active_and_queued_senders() {
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::FlushAndClose,
+    }))]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+        .unwrap();
+    let mut driver = tokio::spawn(driver);
+    let mut events = socket.subscribe();
+    events.wait_open().await.unwrap();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let first = lease.send(SocketFrame::Text("first".into()));
+    tokio::pin!(first);
+    assert!(first.as_mut().now_or_never().is_none());
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("first".into()))
+    );
+    let second = lease.send(SocketFrame::Text("queued".into()));
+    tokio::pin!(second);
+    assert!(second.as_mut().now_or_never().is_none());
+    tokio::time::advance(WRITE_TIMEOUT - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    let expected = Err(LeaseSendError::Write(ConnectionError::Write(
+      "active write timed out".into(),
+    )));
+    assert_eq!(first.as_mut().now_or_never(), Some(expected.clone()));
+    assert_eq!(second.as_mut().now_or_never(), Some(expected.clone()));
+    assert_eq!(
+      lease.send(SocketFrame::Text("stale".into())).await,
+      expected
+    );
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Disconnected { .. }))
+    ));
+    assert!(events.next().await.is_none());
+    assert!(peer.outgoing.try_recv().is_err());
+    socket.shutdown();
+    assert!((&mut driver).now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(5) - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!((&mut driver).now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn pending_readiness_has_write_deadline_and_bounded_shutdown() {
+    for shutdown in [false, true] {
+      let (transport, mut peer) = fake_transport();
+      let polled = Arc::new(AtomicBool::new(false));
+      let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+        inner: transport,
+        at: Block::Ready(polled.clone()),
+      }))]);
+      let (socket, driver) =
+        managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+          .unwrap();
+      let mut driver = tokio::spawn(driver);
+      let lease = socket.lease();
+      lease.wait_open().await.unwrap();
+      let sending = lease.send(SocketFrame::Text("never started".into()));
+      tokio::pin!(sending);
+      assert!(sending.as_mut().now_or_never().is_none());
+      tokio::task::yield_now().await;
+      assert!(polled.load(Ordering::Acquire));
+      if shutdown {
+        socket.shutdown();
+      } else {
+        tokio::time::advance(WRITE_TIMEOUT - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(sending.as_mut().now_or_never().is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
+      }
+      tokio::task::yield_now().await;
+      let expected = if shutdown {
+        LeaseSendError::DriverStopped
+      } else {
+        LeaseSendError::Write(ConnectionError::Write("active write timed out".into()))
+      };
+      assert_eq!(sending.as_mut().now_or_never(), Some(Err(expected)));
+      assert!(peer.outgoing.try_recv().is_err());
+      socket.shutdown();
+      assert!((&mut driver).now_or_never().is_none());
+      tokio::time::advance(Duration::from_secs(5)).await;
+      driver.await.unwrap().unwrap();
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn blocked_flush_release_preserves_fifo_and_queue_bound() {
+    let (transport, mut peer) = fake_transport();
+    let open = Arc::new(AtomicBool::new(false));
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::FlushUntil(open.clone()),
+    }))]);
+    let config = ConnectionConfig {
+      command_capacity: 1,
+      ..ConnectionConfig::default()
+    };
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut events = socket.subscribe();
+    events.wait_open().await.unwrap();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    socket.try_send(SocketFrame::Text("first".into())).unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("first".into()))
+    );
+    socket.try_send(SocketFrame::Text("second".into())).unwrap();
+    assert_eq!(
+      socket.try_send(SocketFrame::Text("overflow".into())),
+      Err(LeaseSendError::Saturated)
+    );
+    open.store(true, Ordering::Release);
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("wake".into())))
+      .unwrap();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Frame { .. }))
+    ));
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("second".into()))
+    );
+    assert!(peer.outgoing.try_recv().is_err());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn busy_reads_and_queued_writes_both_progress() {
+    let (transport, mut peer) = fake_transport();
+    let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::Busy(counts.clone()),
+    }))]);
+    let config = ConnectionConfig {
+      command_capacity: 32,
+      event_capacity: 256,
+      ..ConnectionConfig::default()
+    };
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+    let driver = tokio::spawn(driver);
+    let mut events = socket.subscribe();
+    events.wait_open().await.unwrap();
+    assert!(matches!(
+      events.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    for i in 0..128 {
+      peer
+        .incoming
+        .send(Ok(SocketFrame::Text(i.to_string())))
+        .unwrap();
+    }
+    for i in 0..32 {
+      socket.try_send(SocketFrame::Text(i.to_string())).unwrap();
+    }
+    for i in 0..32 {
+      assert_eq!(
+        peer.outgoing.recv().await,
+        Some(SocketFrame::Text(i.to_string()))
+      );
+    }
+    for i in 0..128 {
+      assert!(
+        matches!(events.next().await, Some(Ok(ConnectionEvent::Frame { frame })) if *frame == SocketFrame::Text(i.to_string()))
+      );
+    }
+    assert_eq!(counts.0.load(Ordering::SeqCst), 128);
+    assert_eq!(counts.1.load(Ordering::SeqCst), 32);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
   }
 
   #[tokio::test(start_paused = true)]
