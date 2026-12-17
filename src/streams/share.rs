@@ -93,13 +93,6 @@ impl ShareConfig {
 }
 
 #[derive(Clone)]
-enum Fanout<T, E> {
-  Item(T),
-  Error(E),
-  Complete,
-}
-
-#[derive(Clone)]
 enum Terminal<E> {
   Error(E),
   Complete,
@@ -127,13 +120,19 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for ShareError<E> {}
 
 type Factory<T, E> = dyn Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static;
 
+/// Records how a generation ended for every view attached to it, including
+/// views that outlive a reset. The terminal travels outside the bounded data
+/// channel, so it never displaces a value a view has yet to read.
+type TerminalCell<E> = Arc<Mutex<Option<Terminal<E>>>>;
+
 struct Generation<T, E> {
   id: u64,
   reset_token: u64,
   refs: usize,
-  sender: broadcast::Sender<Fanout<T, E>>,
+  /// Dropped when the source ends, so views drain buffered values, then stop.
+  sender: Option<broadcast::Sender<T>>,
   latest: Option<T>,
-  terminal: Option<Terminal<E>>,
+  terminal: TerminalCell<E>,
   source_task: Option<JoinHandle<()>>,
   reset_task: Option<JoinHandle<()>>,
 }
@@ -227,9 +226,9 @@ where
 enum ViewState<T, E> {
   Cold,
   Live {
-    receiver: BroadcastStream<Fanout<T, E>>,
+    receiver: Option<BroadcastStream<T>>,
     pending_replay: Option<T>,
-    initial_terminal: Option<Terminal<E>>,
+    terminal: TerminalCell<E>,
   },
   Done,
 }
@@ -257,15 +256,20 @@ where
       if let Some(task) = generation.reset_task.take() {
         task.abort();
       }
+      // A late view after an error sees the error first, without a replay.
+      let failed = matches!(
+        *generation.terminal.lock().expect("share terminal poisoned"),
+        Some(Terminal::Error(_))
+      );
       self.state = ViewState::Live {
-        receiver: BroadcastStream::new(generation.sender.subscribe()),
-        pending_replay: self
-          .inner
-          .config
-          .replay_latest
+        receiver: generation
+          .sender
+          .as_ref()
+          .map(|sender| BroadcastStream::new(sender.subscribe())),
+        pending_replay: (self.inner.config.replay_latest && !failed)
           .then(|| generation.latest.clone())
           .flatten(),
-        initial_terminal: generation.terminal.clone(),
+        terminal: Arc::clone(&generation.terminal),
       };
       self.lease_generation = Some(generation.id);
       drop(state);
@@ -285,29 +289,28 @@ where
         match item {
           Ok(value) => Inner::fanout_item(&inner, id, value),
           Err(error) => {
-            Inner::fanout_terminal(&inner, id, Fanout::Error(error.clone()));
             Inner::terminal(&inner, id, Terminal::Error(error));
             return;
           }
         }
       }
-      Inner::fanout_terminal(&inner, id, Fanout::Complete);
       Inner::terminal(&inner, id, Terminal::Complete);
     });
+    let terminal = TerminalCell::default();
     state.generation = Some(Generation {
       id,
       reset_token: 0,
       refs: 1,
-      sender,
+      sender: Some(sender),
       latest: None,
-      terminal: None,
+      terminal: Arc::clone(&terminal),
       source_task: Some(task),
       reset_task: None,
     });
     self.state = ViewState::Live {
-      receiver: BroadcastStream::new(receiver),
+      receiver: Some(BroadcastStream::new(receiver)),
       pending_replay: None,
-      initial_terminal: None,
+      terminal,
     };
     self.lease_generation = Some(id);
     drop(state);
@@ -330,36 +333,30 @@ where
     let ViewState::Live {
       receiver,
       pending_replay,
-      initial_terminal,
-      ..
+      terminal,
     } = &mut this.state
     else {
       return Poll::Ready(None);
     };
-    if let Some(terminal) = initial_terminal.take() {
-      this.state = ViewState::Done;
-      return match terminal {
-        Terminal::Error(error) => Poll::Ready(Some(Err(ShareError::Source(error)))),
-        Terminal::Complete => Poll::Ready(None),
-      };
-    }
     if let Some(value) = pending_replay.take() {
       return Poll::Ready(Some(Ok(value)));
     }
-    match Pin::new(receiver).poll_next(cx) {
-      Poll::Ready(Some(Ok(Fanout::Item(value)))) => Poll::Ready(Some(Ok(value))),
-      Poll::Ready(Some(Ok(Fanout::Error(error)))) => {
-        this.state = ViewState::Done;
-        Poll::Ready(Some(Err(ShareError::Source(error))))
+    if let Some(receiver) = receiver {
+      match Pin::new(receiver).poll_next(cx) {
+        Poll::Ready(Some(Ok(value))) => return Poll::Ready(Some(Ok(value))),
+        Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(missed)))) => {
+          return Poll::Ready(Some(Err(ShareError::Lagged { missed })));
+        }
+        Poll::Pending => return Poll::Pending,
+        // The source ended and every buffered value has been read.
+        Poll::Ready(None) => {}
       }
-      Poll::Ready(Some(Ok(Fanout::Complete))) | Poll::Ready(None) => {
-        this.state = ViewState::Done;
-        Poll::Ready(None)
-      }
-      Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(missed)))) => {
-        Poll::Ready(Some(Err(ShareError::Lagged { missed })))
-      }
-      Poll::Pending => Poll::Pending,
+    }
+    let terminal = terminal.lock().expect("share terminal poisoned").clone();
+    this.state = ViewState::Done;
+    match terminal {
+      Some(Terminal::Error(error)) => Poll::Ready(Some(Err(ShareError::Source(error)))),
+      Some(Terminal::Complete) | None => Poll::Ready(None),
     }
   }
 }
@@ -385,13 +382,8 @@ where
     if inner.config.replay_latest {
       generation.latest = Some(value.clone());
     }
-    let _ = generation.sender.send(Fanout::Item(value));
-  }
-
-  fn fanout_terminal(inner: &Arc<Self>, id: u64, value: Fanout<T, E>) {
-    let state = inner.state.lock().expect("share state poisoned");
-    if let Some(generation) = state.generation.as_ref().filter(|value| value.id == id) {
-      let _ = generation.sender.send(value);
+    if let Some(sender) = &generation.sender {
+      let _ = sender.send(value);
     }
   }
 
@@ -401,7 +393,8 @@ where
       let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
         return;
       };
-      generation.terminal = Some(terminal.clone());
+      *generation.terminal.lock().expect("share terminal poisoned") = Some(terminal.clone());
+      generation.sender = None;
       match terminal {
         Terminal::Error(_) => inner.config.reset_on_error,
         Terminal::Complete => inner.config.reset_on_complete,
@@ -468,7 +461,7 @@ where
       let matches = state.generation.as_ref().is_some_and(|generation| {
         generation.id == id
           && token.is_none_or(|token| generation.reset_token == token)
-          && (generation.refs == 0 || generation.terminal.is_some())
+          && (generation.refs == 0 || generation.sender.is_none())
       });
       matches.then(|| state.generation.take()).flatten()
     };
@@ -536,6 +529,21 @@ mod tests {
       Some(Err(ShareError::Source(PhantomPinned)))
     );
     assert_eq!(late.next().await, None);
+  }
+
+  #[tokio::test]
+  async fn completion_preserves_last_value_and_late_replay() {
+    let shared = Shared::new(
+      || Box::pin(stream::iter([Ok::<u8, ()>(42)])) as BoxStream<_>,
+      ShareConfig::new(1)
+        .with_replay_latest()
+        .with_complete_reset(ResetPolicy::Never),
+    )
+    .unwrap();
+    let first: Vec<_> = shared.events().collect().await;
+    assert_eq!(first, [Ok(42u8)]);
+    let late: Vec<_> = shared.events().collect().await;
+    assert_eq!(late, [Ok(42u8)]);
   }
 
   #[tokio::test]
