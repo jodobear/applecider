@@ -2,6 +2,7 @@
 
 use rustic_applesauce::event;
 
+mod fanout;
 mod filters;
 #[allow(dead_code)]
 #[path = "../../src/fixtures.rs"]

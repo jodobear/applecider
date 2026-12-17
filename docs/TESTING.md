@@ -8,6 +8,7 @@
 |---|---|---|
 | Does a module keep its contract? | Unit and integration tests with scripted sockets and paused Tokio time | `cargo test --locked --all-targets` |
 | How long do EVENT decoding, verified duplicate ingestion and group membership changes take? | Offline benchmarks with scripted sockets | `cargo test --locked --release --test verified_fetch --test pool_group bench_relay -- --ignored --nocapture` |
+| When do prepared filters or shared decoding help? | Offline benchmarks | See [Relay comparisons](#relay-comparisons) |
 | Below capacity at fixed time, do [current profile IDs and relay sightings](../tests/store_convergence.rs) agree after shuffling arrivals? | proptest | `cargo test --locked --test store_convergence` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |
@@ -28,6 +29,51 @@ nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `
 3. Add a local-relay test when the behavior depends on what a real relay does: replaceable events, `OK` and `CLOSED` prefixes, limits. Both local relays keep only an author's newest kind-0 event, but implementations differ in the wording of `OK` and `CLOSED` messages, for example strfry's `replaced: have newer event`.
 4. Use toxiproxy for network failures that a scripted socket cannot fake well, such as a TCP connection that stops answering without closing.
 5. Use public relays only for manual checks and surveys. Their contents and availability change, so no test depends on them.
+
+## Relay comparisons
+
+Both optimizations remain deferred. The [benchmark target](../tests/relay_benchmarks/main.rs) keeps the alternatives outside the library. Ordinary tests check agreement and delivery without timing thresholds. Run both timing tests serially with
+
+```sh
+cargo test --locked --release --test relay_benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+Each case rotates method order across nine runs. Output gives median microseconds, minimum and maximum, then how often each alternative beat the baseline in the same run.
+
+The tables show selected medians from the original probes on [82ff588](https://github.com/jodobear/rustic-applesauce/commit/82ff5882706ebfcc546cc709cb2d48117d40462c), Rust 1.100.1, release mode, one pinned Linux x86-64 CPU. Rerun on the target workload before choosing a cutoff.
+
+### Prepared filters
+
+The [filter benchmark](../tests/relay_benchmarks/filters.rs) compares `Filter::matches` with borrowed `HashSet` indexes for authors and IDs. It builds the indexes once per timed batch and leaves all other constraints to the original matcher. Half the synthetic events match.
+
+| Selector | Events | Scan µs/batch | Prepared µs/batch | Prepared faster |
+|---|---:|---:|---:|---:|
+| 1 author | 256 | 4.82 | 20.02 | 0/9 |
+| 64 authors | 8 | 3.25 | 6.50 | 0/9 |
+| 64 authors | 256 | 96.29 | 27.26 | 9/9 |
+| 64 IDs | 256 | 98.26 | 23.77 | 9/9 |
+| 1,024 authors | 256 | 1,311.23 | 93.95 | 9/9 |
+
+The signed workload decodes a profile and checks the filter before verification and duplicate insertion. With 1,024 authors and 256 events, misses fell from 11.95 to 3.86 µs/frame. Matches at the end of the list showed no consistent gain after verification. The prepared path won 5/9 runs.
+
+Keep scans for single-author profiles and short batches. Revisit indexing when a feed repeatedly checks a large list and matching costs matter. Preserve the original wire filter, empty selectors and NIP-91 tag semantics.
+
+### Shared decoding
+
+The [fan-out benchmark](../tests/relay_benchmarks/fanout.rs) runs independent `Relay::subscribe` operations on one in-memory socket. The baseline runs `Nip01Codec` per view. Both alternatives decode once per incoming frame. The shared variant gives every view an owned reply. The routed variant checks the subscription ID before copying a reply. Both still broadcast to every view.
+
+| Workload | Subscriptions | Per view µs/frame | Shared µs/frame | Routed µs/frame | Routed faster than baseline |
+|---|---:|---:|---:|---:|---:|
+| Profile | 1 | 3.79 | 4.35 | 4.14 | 2/9 |
+| Profile | 2 | 9.10 | 5.65 | 4.64 | 9/9 |
+| Profile | 8 | 28.65 | 9.98 | 6.30 | 9/9 |
+| Synthetic 64-tag event | 8 | 432.50 | 215.27 | 67.94 | 9/9 |
+| Profile with verification and duplicate insert | 8 | 144.11 | 128.78 | 128.12 | 9/9 |
+| Profile with verification and duplicate insert | 16 | 176.27 | 149.46 | 144.83 | 8/9 |
+
+Timings include delivery to all views and exclude setup, network I/O and reconnects. Only the verified workload checks signatures and writes to the store. At eight subscriptions, routing cut profile delivery time by 78%, but only 11% with verification and insertion.
+
+Revisit shared decoding when several sustained subscriptions share one socket and repeated decoding costs matter. Check immediate replies, independent cancellation, lag, diagnostics and session boundaries through the real driver before adoption.
 
 ## Local relays
 
