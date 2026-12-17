@@ -452,13 +452,11 @@ async fn a_lagging_subscription_is_closed_before_its_reconnect() {
     let r1 = &mut remotes[0];
     r1.accept().await;
     let lagged = r1.sub.clone();
+    // A burst, then silence: the lag alone must close the old subscription.
     for _ in 0..8 {
       r1.send(event(OLD_41));
     }
-    r1.eose();
     r1.accept().await;
-    // The old subscription was closed, and its EOSE did not count for the
-    // new one.
     assert_eq!(*r1.closed.lock().unwrap(), [lagged]);
     r1.send(event(HIGH_42));
     tokio::time::sleep(second).await;

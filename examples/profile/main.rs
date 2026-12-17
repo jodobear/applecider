@@ -29,8 +29,8 @@ usage: cargo run --example profile -- <command> <pubkey> [options]
 
 commands:
   read     print the current profile from imported events
-  fetch    fetch from relays until each answers or Ctrl-C, then print the
-           profile and one report per relay
+  fetch    fetch from relays until each answers, its --timeout passes or
+           Ctrl-C, then print the profile and one report per relay
   follow   print the profile whenever it changes until Ctrl-C or --seconds,
            then the profile with its relays and one report per relay; a burst
            of updates prints only the latest

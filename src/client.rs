@@ -338,17 +338,17 @@ pub async fn follow_into<S: TypedRelaySocket>(
   reports
 }
 
-/// Ends `replies` after its first error. A pooled view keeps going after it
-/// falls behind, and a later EOSE must not hide the values it lost.
+/// Ends `replies` at its first error and drops it there. A pooled view keeps
+/// going after it falls behind; dropping it closes its request at once, and
+/// a later EOSE cannot hide the values it lost.
 fn until_error<T, E>(
   replies: impl Stream<Item = Result<T, E>>,
 ) -> impl Stream<Item = Result<T, E>> {
-  replies.scan(false, |failed, item| {
-    let next = (!*failed).then(|| {
-      *failed = item.is_err();
-      item
-    });
-    future::ready(next)
+  stream::unfold(Some(Box::pin(replies)), |replies| async move {
+    let mut replies = replies?;
+    let item = replies.next().await?;
+    let rest = item.is_ok().then_some(replies);
+    Some((item, rest))
   })
 }
 
