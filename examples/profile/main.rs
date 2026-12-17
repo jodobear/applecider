@@ -10,7 +10,8 @@ use rustic_applesauce::client::{
 use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::profile::ProfileContent;
 use rustic_applesauce::relay::{
-  PoolConfig, PooledRelay, RelayIdentity, RelayPool, TypedRelaySocket, WebSocketRelayFactory,
+  PoolConfig, PooledRelay, RelayFactory, RelayIdentity, RelayPool, TypedRelaySocket,
+  WebSocketRelayFactory,
 };
 use rustic_applesauce::store::{EventStore, ProfileView};
 use rustic_applesauce::streams::BoxStream;
@@ -180,28 +181,7 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
   let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default())
     .expect("the default pool config is valid");
   let driver = tokio::spawn(driver);
-  let (mut relays, mut bad_relay) = (Vec::new(), false);
-  for url in &args.relays {
-    match pool.relay(url) {
-      // The pool keeps one entry per identity, so a repeat is the same relay.
-      Ok(relay)
-        if relays
-          .iter()
-          .any(|known: &PooledRelay<_>| known.identity() == relay.identity()) =>
-      {
-        eprintln!("relay {url}: given twice, asking it once")
-      }
-      Ok(relay) => relays.push(relay),
-      Err(error) => {
-        eprintln!("relay {url}: {error}");
-        bad_relay = true;
-      }
-    }
-  }
-
-  let code = if bad_relay {
-    ExitCode::from(1)
-  } else {
+  let code = if let Some(relays) = pooled_relays(&pool, &args.relays, |line| eprintln!("{line}")) {
     let filters = [Filter {
       authors: Some(vec![args.pubkey.clone()]),
       kinds: Some(vec![0]),
@@ -221,6 +201,8 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       Ok(reports.iter().all(RelayFetch::is_complete))
     });
     exit_code(written)
+  } else {
+    ExitCode::from(1)
   };
 
   pool.shutdown();
@@ -233,6 +215,37 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
     Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted while closing relays"),
   }
   code
+}
+
+/// Looks up each `--relay` argument in `pool`, asking a repeated relay once.
+/// `warn` receives one message per repeated or unusable argument, naming it by
+/// position because a URL can carry credentials or an access token. Returns
+/// `None`, before any request starts, if any argument is unusable.
+fn pooled_relays<F: RelayFactory>(
+  pool: &RelayPool<F>,
+  urls: &[String],
+  mut warn: impl FnMut(String),
+) -> Option<Vec<PooledRelay<F::Socket>>> {
+  let (mut relays, mut bad_relay) = (Vec::<(usize, PooledRelay<_>)>::new(), false);
+  for (number, url) in (1..).zip(urls) {
+    match pool.relay(url) {
+      // The pool keeps one entry per identity, so a repeat is the same relay.
+      Ok(relay) => match relays
+        .iter()
+        .find(|(_, known)| known.identity() == relay.identity())
+      {
+        Some((first, _)) => warn(format!(
+          "relay argument {number}: same relay as argument {first}, asking it once"
+        )),
+        None => relays.push((number, relay)),
+      },
+      Err(error) => {
+        warn(format!("relay argument {number}: {error}"));
+        bad_relay = true;
+      }
+    }
+  }
+  (!bad_relay).then(|| relays.into_iter().map(|(_, relay)| relay).collect())
 }
 
 /// Follows `relays` until Ctrl-C or `--seconds`, printing the profile each
@@ -456,6 +469,10 @@ mod event {
 mod tests {
   use super::*;
   use crate::fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, id, verified};
+  use rustic_applesauce::relay::Relay;
+  use rustic_applesauce::streams::Driver;
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
 
   fn args(line: &str) -> Result<Args, String> {
     parse_args(line.split_whitespace().map(str::to_owned))
@@ -491,6 +508,71 @@ mod tests {
       "follow abc --relay=r --seconds=-1",
     ] {
       assert!(args(bad).is_err(), "{bad:?}");
+    }
+  }
+
+  /// Counts the relays the pool builds, so a test can see that a rejected
+  /// argument never reaches a socket.
+  struct CountingFactory(Arc<AtomicUsize>);
+
+  impl RelayFactory for CountingFactory {
+    type Socket = <WebSocketRelayFactory as RelayFactory>::Socket;
+    type Error = <WebSocketRelayFactory as RelayFactory>::Error;
+
+    fn create(
+      &self,
+      identity: &RelayIdentity,
+      config: &PoolConfig,
+    ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
+      self.0.fetch_add(1, Ordering::SeqCst);
+      WebSocketRelayFactory.create(identity, config)
+    }
+  }
+
+  #[tokio::test]
+  async fn rejected_relay_never_echoes_credentials() {
+    let credentials = "invalid relay identity: relay URL must not include credentials";
+    let cases: [(&[&str], usize, &[&str]); 3] = [
+      (
+        &["wss://test:dummy@relay.invalid"],
+        0,
+        &[&format!("relay argument 1: {credentials}")],
+      ),
+      (
+        &[
+          "wss://relay.invalid/?token=SECRET",
+          "wss://relay.invalid/?token=SECRET",
+          "wss://u:dummy@relay.invalid",
+        ],
+        1,
+        &[
+          "relay argument 2: same relay as argument 1, asking it once",
+          &format!("relay argument 3: {credentials}"),
+        ],
+      ),
+      (
+        &["wss://relay.invalid/?token=SECRET x"],
+        1,
+        &[
+          "relay argument 1: relay factory failed: WebSocket relay setup failed: \
+           invalid WebSocket URL: invalid WebSocket endpoint: HTTP format error: \
+           invalid uri character",
+        ],
+      ),
+    ];
+    for (urls, built, expected) in cases {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let factory = CountingFactory(Arc::clone(&calls));
+      let (pool, _driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+      let urls: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
+      let mut warnings = Vec::new();
+      // `None` makes the command exit with 1 before it starts any request.
+      assert!(pooled_relays(&pool, &urls, |line| warnings.push(line)).is_none());
+      assert_eq!(calls.load(Ordering::SeqCst), built, "{urls:?}");
+      assert_eq!(warnings, expected);
+      for secret in ["dummy", "SECRET"] {
+        assert!(!warnings.concat().contains(secret), "{warnings:?}");
+      }
     }
   }
 
