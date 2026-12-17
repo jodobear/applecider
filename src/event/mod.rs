@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 /// A Nostr event in wire format. Decoding alone does not verify its ID or signature;
-/// [`VerifiedEvent::try_from`] checks both.
+/// [`VerifiedEvent::try_from`] checks both. Deserialization requires an object
+/// with each known field exactly once. Unknown extensions are validated and ignored.
 pub struct Event {
   pub id: String,
   pub pubkey: String,
@@ -22,6 +23,56 @@ pub struct Event {
   pub tags: Vec<Vec<String>>,
   pub content: String,
   pub sig: String,
+}
+
+impl<'de> Deserialize<'de> for Event {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Object;
+    impl<'de> Visitor<'de> for Object {
+      type Value = Event;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an event object")
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Event, A::Error> {
+        let (mut id, mut pubkey, mut created_at, mut kind, mut tags, mut content, mut sig) =
+          (None, None, None, None, None, None, None);
+        macro_rules! field {
+          ($slot:ident) => {{
+            if $slot.is_some() {
+              return Err(A::Error::duplicate_field(stringify!($slot)));
+            }
+            $slot = Some(map.next_value()?);
+          }};
+        }
+        while let Some(key) = map.next_key::<String>()? {
+          match key.as_str() {
+            "id" => field!(id),
+            "pubkey" => field!(pubkey),
+            "created_at" => field!(created_at),
+            "kind" => field!(kind),
+            "tags" => field!(tags),
+            "content" => field!(content),
+            "sig" => field!(sig),
+            _ => {
+              // Validate extension strings too; IgnoredAny accepts lone surrogates.
+              map.next_value::<serde_json::Value>()?;
+            }
+          }
+        }
+        Ok(Event {
+          id: id.ok_or_else(|| A::Error::missing_field("id"))?,
+          pubkey: pubkey.ok_or_else(|| A::Error::missing_field("pubkey"))?,
+          created_at: created_at.ok_or_else(|| A::Error::missing_field("created_at"))?,
+          kind: kind.ok_or_else(|| A::Error::missing_field("kind"))?,
+          tags: tags.ok_or_else(|| A::Error::missing_field("tags"))?,
+          content: content.ok_or_else(|| A::Error::missing_field("content"))?,
+          sig: sig.ok_or_else(|| A::Error::missing_field("sig"))?,
+        })
+      }
+    }
+    deserializer.deserialize_map(Object)
+  }
 }
 
 /// Identifies one replaceable event slot as `(kind, pubkey, d_tag)`.

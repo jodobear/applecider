@@ -629,6 +629,35 @@ mod tests {
   }
 
   #[test]
+  fn import_rejects_event_arrays_and_duplicate_signed_fields() {
+    let value: serde_json::Value = serde_json::from_str(OLD_41).unwrap();
+    let fields = [
+      "id",
+      "pubkey",
+      "created_at",
+      "kind",
+      "tags",
+      "content",
+      "sig",
+    ];
+    let mut lines = vec![
+      serde_json::Value::Array(fields.iter().map(|key| value[key].clone()).collect()).to_string(),
+    ];
+    for key in fields {
+      lines.push(format!("{{\"{key}\":{},{}", value[key], &OLD_41[1..]));
+    }
+    lines.push(OLD_41.into());
+    let mut store = EventStore::new();
+    let mut warnings = Vec::new();
+    let file = lines.join("\n");
+    let counts = import(&mut store, file.as_bytes(), NOW, |line| warnings.push(line)).unwrap();
+    assert_eq!((counts.stored, counts.rejected, counts.repeated), (1, 8, 0));
+    assert_eq!(warnings.len(), 8);
+    assert_eq!(store.len(), 1);
+    assert!(store.seen_on(&id(OLD_41)).unwrap().is_empty());
+  }
+
+  #[test]
   fn a_line_that_is_not_utf8_is_rejected_and_the_rest_imported() {
     let mut store = EventStore::new();
     let mut warnings = Vec::new();

@@ -232,6 +232,43 @@ fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01EncodeError> {
   Ok(())
 }
 
+/// Decode EVENT payloads before a JSON map can discard duplicate signed fields.
+/// Other message fields retain the existing Value-based structural checks.
+fn decode_frame(
+  raw: &str,
+  event_index: usize,
+) -> Result<(Vec<Value>, Option<Event>), serde_json::Error> {
+  struct Frame(usize);
+  impl<'de> Visitor<'de> for Frame {
+    type Value = (Vec<Value>, Option<Event>);
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("a NIP-01 message array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let mut values = Vec::new();
+      let mut event = None;
+      loop {
+        if values.len() == self.0 && values.first().and_then(Value::as_str) == Some("EVENT") {
+          event = seq.next_element::<Event>()?;
+          if event.is_none() {
+            break;
+          }
+          values.push(Value::Null);
+        } else if let Some(value) = seq.next_element::<Value>()? {
+          values.push(value);
+        } else {
+          break;
+        }
+      }
+      Ok((values, event))
+    }
+  }
+  let mut deserializer = serde_json::Deserializer::from_str(raw);
+  let frame = deserializer.deserialize_seq(Frame(event_index))?;
+  deserializer.end()?;
+  Ok(frame)
+}
+
 /// Parses and structurally validates one client-to-relay JSON message.
 pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeError> {
   fn failure(raw: &str, error: impl Into<String>) -> Nip01DecodeError {
@@ -241,10 +278,7 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
     }
   }
 
-  let value: Value = serde_json::from_str(raw).map_err(|error| failure(raw, error.to_string()))?;
-  let values = value
-    .as_array()
-    .ok_or_else(|| failure(raw, "client message is not a JSON array"))?;
+  let (values, event) = decode_frame(raw, 1).map_err(|error| failure(raw, error.to_string()))?;
   let label = values
     .first()
     .and_then(Value::as_str)
@@ -287,8 +321,7 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
       if values.len() != 2 {
         return Err(failure(raw, "EVENT requires exactly one event object"));
       }
-      let event = serde_json::from_value(values[1].clone())
-        .map_err(|error| failure(raw, error.to_string()))?;
+      let event = event.ok_or_else(|| failure(raw, "EVENT requires an event object"))?;
       Ok(ClientMessage::Event(event))
     }
     other => Err(failure(raw, format!("unsupported client message {other}"))),
@@ -426,11 +459,7 @@ pub fn decode_relay_message_with_metadata(
     }
   }
 
-  let mut value: Value =
-    serde_json::from_str(raw).map_err(|error| failure(raw, error.to_string()))?;
-  let values = value
-    .as_array_mut()
-    .ok_or_else(|| failure(raw, "relay message is not a JSON array"))?;
+  let (values, event) = decode_frame(raw, 2).map_err(|error| failure(raw, error.to_string()))?;
   let label = values
     .first()
     .and_then(Value::as_str)
@@ -469,8 +498,7 @@ pub fn decode_relay_message_with_metadata(
         ));
       }
       let id = subscription_id_at(1)?;
-      let event = serde_json::from_value(values[2].take())
-        .map_err(|error| failure(raw, error.to_string()))?;
+      let event = event.ok_or_else(|| failure(raw, "EVENT requires an event object"))?;
       Ok(RelayMessage::Event { id, event })
     }
     "OK" if matches!(values.len(), 4 | 5) => {

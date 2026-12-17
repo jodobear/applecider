@@ -22,6 +22,13 @@ use std::{
 };
 use tokio::time::{Sleep, timeout};
 
+#[allow(dead_code)]
+#[path = "../src/fixtures.rs"]
+mod fixtures;
+mod event {
+  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+}
+
 const LIMIT: Duration = Duration::from_secs(2);
 
 struct Script {
@@ -33,6 +40,7 @@ struct Script {
 #[derive(Clone, Copy, Debug)]
 enum Reply {
   Eose,
+  InvalidEvents,
   EoseHints,
   Event,
   Closed,
@@ -113,6 +121,22 @@ impl Sink<SocketFrame> for Peer {
     }
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
+        Reply::InvalidEvents => {
+          let id = &message[1];
+          let duplicate = format!("{{\"kind\":0,{}", &fixtures::OLD_41[1..]);
+          for raw in [
+            format!(r#"["EVENT",{id},{duplicate}]"#),
+            format!(r#"["EVENT",{id},{{"content":"\ud800"}}]"#),
+            format!(r#"["EVENT","elsewhere",{duplicate}]"#),
+            format!(r#"["EVENT",{id},null]"#),
+            format!(r#"["EVENT",{id},[]]"#),
+            format!(r#"["EVENT",{id},{{}},42]"#),
+            format!(r#"["EVENT",{id},{{}}]trailing"#),
+          ] {
+            self.replies.push_back(SocketFrame::Text(raw));
+          }
+          json!(["EOSE", id])
+        }
         Reply::Eose | Reply::EoseThenEof => json!(["EOSE", message[1]]),
         Reply::EoseHints => json!(["EOSE", message[1], ["finish", "future-hint"]]),
         Reply::Event => json!(["EVENT", message[1], event()]),
@@ -213,6 +237,141 @@ async fn observed_reply(observer: &mut SocketEvents) -> Value {
   })
   .await
   .expect("driver never received the scripted reply")
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_event_objects_count_once_but_malformed_envelopes_do_not() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::InvalidEvents);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut request = relay.request(vec![Filter::default()]).activate();
+  let items = timeout(LIMIT, async {
+    let mut items = Vec::new();
+    while let Some(item) = request.next().await {
+      items.push(item.unwrap());
+    }
+    items
+  })
+  .await
+  .expect("invalid-frame request stalled");
+  assert_eq!(items.len(), 3);
+  assert!(matches!(items[0], RequestEvent::UndecodableEvent(_)));
+  assert!(matches!(items[1], RequestEvent::UndecodableEvent(_)));
+  assert!(matches!(items[2], RequestEvent::Eose));
+  if let RequestEvent::UndecodableEvent(error) = &items[0] {
+    assert!(error.raw.contains(r#""kind":0,"id""#));
+    assert!(error.error.contains("duplicate field"));
+  }
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[test]
+fn event_shape_is_consistent_across_ingress() {
+  use rustic_applesauce::{
+    VerifiedEvent,
+    relay::{ClientMessage, decode_client_message, decode_relay_message},
+  };
+  let original = fixtures::OLD_41;
+  let value: Value = serde_json::from_str(original).unwrap();
+  let fields = [
+    "id",
+    "pubkey",
+    "created_at",
+    "kind",
+    "tags",
+    "content",
+    "sig",
+  ];
+  let mut invalid =
+    vec![Value::Array(fields.iter().map(|key| value[key].clone()).collect()).to_string()];
+  for key in fields {
+    invalid.push(format!("{{\"{key}\":{},{}", value[key], &original[1..]));
+  }
+  for raw in invalid {
+    assert!(serde_json::from_str::<Event>(&raw).is_err(), "direct {raw}");
+    assert!(
+      decode_client_message(&format!(r#"["EVENT",{raw}]"#)).is_err(),
+      "client {raw}"
+    );
+    let frame = format!(r#"["EVENT","s",{raw}]"#);
+    assert_eq!(decode_relay_message(&frame).unwrap_err().raw, frame);
+  }
+  let checked = VerifiedEvent::try_from(serde_json::from_str::<Event>(original).unwrap()).unwrap();
+  let client = ClientMessage::Event(checked.as_event().clone())
+    .to_json()
+    .unwrap();
+  let ClientMessage::Event(decoded) = decode_client_message(&client).unwrap() else {
+    panic!("EVENT")
+  };
+  assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+  let relay = RelayMessage::Event {
+    id: "s".into(),
+    event: checked.as_event().clone(),
+  }
+  .to_json()
+  .unwrap();
+  assert!(matches!(
+    decode_relay_message(&relay),
+    Ok(RelayMessage::Event { .. })
+  ));
+}
+
+#[test]
+fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
+  let original = fixtures::OLD_41;
+  let valid = format!(
+    r#"{{"extension":{{"nested":["é",1,true,null]}},{}"#,
+    &original[1..]
+  );
+  let event: Event = serde_json::from_str(&valid).unwrap();
+  rustic_applesauce::VerifiedEvent::try_from(event.clone()).unwrap();
+  assert_eq!(
+    serde_json::to_value(event).unwrap(),
+    serde_json::from_str::<Value>(original).unwrap()
+  );
+  for raw in [
+    format!(r#"{{"extension":"\ud800",{}"#, &original[1..]),
+    original.replace("alice-old", r"\ud800"),
+    format!("{original} trailing"),
+  ] {
+    assert!(serde_json::from_str::<Event>(&raw).is_err());
+    assert!(
+      rustic_applesauce::relay::decode_client_message(&format!(r#"["EVENT",{raw}]"#)).is_err()
+    );
+    assert!(
+      rustic_applesauce::relay::decode_relay_message(&format!(r#"["EVENT","s",{raw}]"#)).is_err()
+    );
+  }
+  let mut value: Event = serde_json::from_str(original).unwrap();
+  value.content = "é\\\"\n\u{0}".into();
+  value.tags = vec![
+    vec!["p".into(), "é".into(), "".into()],
+    vec!["t".into(), "z".into()],
+    vec!["p".into(), "a".into()],
+  ];
+  let expected = serde_json::to_value(&value).unwrap();
+  let client = rustic_applesauce::relay::ClientMessage::Event(value.clone())
+    .to_json()
+    .unwrap();
+  let rustic_applesauce::relay::ClientMessage::Event(decoded) =
+    rustic_applesauce::relay::decode_client_message(&client).unwrap()
+  else {
+    panic!("EVENT")
+  };
+  assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+  let relay = RelayMessage::Event {
+    id: "s".into(),
+    event: value,
+  }
+  .to_json()
+  .unwrap();
+  let RelayMessage::Event { event: decoded, .. } =
+    rustic_applesauce::relay::decode_relay_message(&relay).unwrap()
+  else {
+    panic!("EVENT")
+  };
+  assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
 }
 
 #[tokio::test(start_paused = true)]
