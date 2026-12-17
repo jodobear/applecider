@@ -56,7 +56,7 @@ Sources: [NIP-01](https://github.com/nostr-protocol/nips/blob/8efedb126340e6e04f
 
 Signed profile can contain broken JSON or wrong field types. Verify signed event, parse separate fallible view, preserve unknown fields. Display name grants no authority.
 
-Test absent event, broken JSON, wrong field type, unknown fields, fetch timeout. Unreadable winner's fallback remains open.
+Test absent event, broken JSON, wrong field type, unknown fields, fetch timeout. Under [decision 27](DECISIONS.md#profiles-and-store), the caller may show an older readable profile marked stale. Check that [the store keeps it accessible](../src/store.rs).
 
 Sources: [profile helper](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/profile.ts#L55-L84), [JSON helper](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/json.ts#L1-L8).
 

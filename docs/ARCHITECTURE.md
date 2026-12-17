@@ -74,7 +74,7 @@ Finite requests retain failed-identity and eligible EOSE contributor histories u
 
 ## Target design
 
-[Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.
+[Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. See [product responsibilities](PRODUCT.md) and [Rust library reuse](#rust-library-reuse) before choosing dependencies.
 
 | Responsibility | Owns | Dependencies |
 |---|---|---|
@@ -86,6 +86,41 @@ Finite requests retain failed-identity and eligible EOSE contributor histories u
 | Client | Fetch/watch coordination, route planning, network policy, ingestion | Models, store, relay ops |
 | Account | Identity, signer capabilities, permissions, private state | Explicit client/signer handles |
 | SDK/bindings | Convenient compositions, host integration | Assemble existing responsibilities; host-specific adapters |
+
+### First SDK workflow
+
+**Proposal.** Design the SDK around the application call, then replace individual modules where their interfaces get in the way. Keep the checked event, local store and individual relay operations as the starting implementation. Reusing the current client unchanged would leave every application coordinating concurrent work. A full rewrite would have to recover the same [reply ordering](../tests/relay_replies.rs), [verified ingestion](../tests/verified_fetch.rs) and [cancellation](../tests/profile_trace.rs) guarantees. The [reuse checks](#rust-library-reuse) below identify narrower changes to try first.
+
+The [profile CLI](../examples/profile/main.rs) opens a local watch before calling [`follow_into`](../src/client.rs). A running follow holds `&mut EventStore` until it finishes. An existing watch can keep reading, but the caller cannot borrow that store again to open a second profile or start a concurrent history fetch. A timeline that opens an author while notes keep arriving exposes the problem.
+
+Give the SDK one owner of the store. Start by separating the existing client's relay polling from its short ingest step. Let the owner interleave bounded work from independent operations, local queries and watch registration. Keep matching, verification and insertion on one shared path. Never hold the store across a network wait. Preserve direct synchronous library use for file imports. The host still starts and stops the driver. Add a task or channel only where concurrent callers require one.
+
+Test through the public interface. Follow Alice, open Bob after Alice's first update, refresh Bob while Alice changes again, then release Bob. Alice must keep updating. A timeout on Bob's second relay must leave his verified result and the incomplete report visible. Check that local observation sends no requests and that shutdown releases demand. Repeat with two differently authorized consumers before sharing network work across them.
+
+The first packaging test is an offline CLI that verifies events and resolves profiles. Today the [manifest](../Cargo.toml) pulls in native networking even for this job. The [WASM probe](../.github/wasm-probe/src/lib.rs) imports selected source files directly. Try isolating native transport dependencies first. Confirm that an external consumer can use the public library without WebSockets or TLS, then check the actual portable build. Split crates only if the dependency graph or target support warrants it.
+
+### Rust library reuse
+
+Recommendations below apply to the inspected versions. The production [manifest](../Cargo.toml) uses `nostr` with only `std`. Keep optional integrations out of the default build until a caller needs them.
+
+| Need | Recommendation and evidence |
+|---|---|
+| Event verification and CLI identifiers | Keep [`VerifiedEvent`](../src/event/verified.rs) and rust-nostr's ID and signature checks. Use [NIP-19](https://github.com/nostrdevkit/nostr/blob/603803770441fff34866aad1a06ba60d5a10f9ef/nostr/src/nips/nip19.rs) from the same dependency for `npub` and `note`. Both round-tripped with the locked features. A second type family such as [nostr-types](https://github.com/mikedilger/nostr-types) would require conversions without filling a demonstrated gap here. |
+| Filter matching | Keep [Rustic selectors](../src/event/mod.rs). The [0.45.8 matcher and decoder](https://github.com/nostrdevkit/nostr/blob/603803770441fff34866aad1a06ba60d5a10f9ef/nostr/src/filter/mod.rs) differ on empty authors and extended tags. Require a lossless conversion or reject the filter before sending. |
+| Relay operations | Retain per-relay reports. In `nostr-sdk` 0.45.7, [client fetch](https://github.com/nostrdevkit/nostr/blob/603803770441fff34866aad1a06ba60d5a10f9ef/nostr-sdk/src/client/api/fetch_events.rs#L68-L105) collects a set and logs individual stream errors. [Client streaming](https://github.com/nostrdevkit/nostr/blob/603803770441fff34866aad1a06ba60d5a10f9ef/nostr-sdk/src/client/api/stream_events.rs#L75-L99) preserves source and errors but filters out completion items. Neither interface alone supplies Rustic's completion evidence. |
+| CLI development relay | Trial [`LocalRelay`](https://github.com/nostrdevkit/nostr/blob/603803770441fff34866aad1a06ba60d5a10f9ef/nostr-sdk/src/local_relay/builder.rs) behind an optional CLI feature. Keep scripted peers for precise frame order and injected faults. The trial resolved both 0.28 and 0.30 of `tokio-tungstenite`. |
+| Storage | Keep [`EventStore`](../src/store.rs) for profile history. [`nostr-memory` 0.45.2](https://github.com/nostrdevkit/nostr/blob/2b89c14404428306e10cf01b08f488c595162059/database/nostr-memory/src/store.rs#L219-L230) discards superseded profiles. [`NostrDatabase` 0.45.2](https://github.com/nostrdevkit/nostr/blob/2b89c14404428306e10cf01b08f488c595162059/database/nostr-database/src/lib.rs#L133-L200) assumes verified input and lacks an atomic snapshot with a revisioned change feed. For persistence, test restart, retained ranks, sightings and lag before choosing a backend. Review native build and [GPL-3.0-or-later license](https://github.com/damus-io/nostrdb-rs/blob/2e90bce0f9a81e6d535f8f28665710d302ec9c13/Cargo.toml) before considering `nostrdb` 0.9.0. |
+| Routing and synchronization | Evaluate [`NostrGossip` 0.45.1](https://github.com/nostrdevkit/nostr/blob/2b89c14404428306e10cf01b08f488c595162059/gossip/nostr-gossip/src/lib.rs#L200-L240) for relay recommendations. Apply host policy to each final destination. Try [negentropy 0.5.3](https://crates.io/crates/negentropy/0.5.3) for ID reconciliation. Fetch and verify missing bodies separately. |
+| Durable writes | Compare [NMP's write intents](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md) against cancel, restart and lost acknowledgment cases. Embedding its engine alongside Rustic would add a second owner of routing and publication. Keep it as a reference. |
+
+#### Reproducing the comparisons
+
+Native Rust consumers in temporary projects used Rust 1.100.1 and [signed fixtures](../src/fixtures.rs) at Rustic `bb443fb`. The following observations cover only these cases. Other recommendations above come from source review.
+
+- Decode `LOW_42` in both libraries. Round-trip its author and ID through Bech32. Compare local `Filter::matches` with `nostr::filter::Filter::match_event` under default options after JSON decoding. Both accept a kind-0 filter and reject a kind-1 filter and a missing `#t` value. Only rust-nostr matches `{"authors":[]}`, `{"#topic":["x"]}` and `{"&t":["x"]}`. Its last two filters serialize back to `{}`.
+- Insert verified `LOW_42` then `BROKEN_43` into a fresh Rustic store at time 1000 and an unbounded `MemoryDatabase`. Both retain the newer event. Only Rustic still returns the older one by ID, needed for [explicit stale display](DECISIONS.md#profiles-and-store).
+- Enable `local-relay`, `aws_lc_rs` and `rustls-tls-webpki-roots` on `nostr-sdk` 0.45.7 with defaults off. Bind an explicit loopback port, seed `LOW_42` via `add_event`, then use Rustic's native pool and `fetch_into` for that author and kind. Verified one accepted event, winner ID, relay sighting, EOSE and pool shutdown. This exercised plaintext loopback only.
+- Reconcile two sealed negentropy vectors at timestamp 42 with one shared ID and one distinct ID per side. Both differences matched. This leaves relay interoperability and full NIP-77 recovery untested.
 
 ### Runtime boundary
 

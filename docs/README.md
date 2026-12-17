@@ -4,6 +4,7 @@
 |---|---|
 | Library and SDK responsibilities, first applications, success criteria | [Product](PRODUCT.md) |
 | Existing client, limits, runtime boundaries, proposed call patterns | [Architecture](ARCHITECTURE.md) |
+| Proposed concurrent reads and evidence for reusing Rust crates | [First SDK workflow](ARCHITECTURE.md#first-sdk-workflow) and [Rust library reuse](ARCHITECTURE.md#rust-library-reuse) |
 | Fork agreements, rationale, open choices | [Decisions](DECISIONS.md) |
 | Nostr failure cases, porting examples, pinned sources and evidence limits | [Nostr field guide](NOSTR-FIELD-GUIDE.md) |
 | Which test tool answers which question, local relays, network faults | [Testing](TESTING.md) |
