@@ -1,7 +1,9 @@
 //! Fetching from scripted relays into a store through the public API.
 
 use futures_util::{StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, Reconnect, fetch_into, follow_into};
+use rustic_applesauce::client::{
+  FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into,
+};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
@@ -13,6 +15,10 @@ use rustic_applesauce::{Event, Filter};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::pending;
+use std::sync::{
+  Arc,
+  atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -44,6 +50,7 @@ struct Script {
 struct ScriptedSocket {
   replies: broadcast::Sender<RelayEvent<Parent>>,
   script: Script,
+  sends: Arc<AtomicUsize>,
 }
 
 impl TypedRelaySocket for ScriptedSocket {
@@ -61,6 +68,7 @@ impl TypedRelaySocket for ScriptedSocket {
     _: ReqMode,
     mut cleanup: rustic_applesauce::streams::SendCleanup,
   ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    self.sends.fetch_add(1, Ordering::Relaxed);
     let (replies, script) = (self.replies.clone(), self.script.clone());
     Box::pin(async move {
       cleanup.arm();
@@ -119,8 +127,109 @@ impl RelayFactory for ScriptedFactory {
   ) -> Result<(Relay<ScriptedSocket>, Driver), Infallible> {
     let (replies, _) = broadcast::channel(16);
     let script = self.0[identity.as_str()].clone();
-    let socket = ScriptedSocket { replies, script };
+    let socket = ScriptedSocket {
+      replies,
+      script,
+      sends: Arc::default(),
+    };
     Ok((Relay::new(socket), Box::pin(async { Ok(()) })))
+  }
+}
+
+async fn request_bob(
+  filters: &[Filter],
+  follow: bool,
+) -> (RelayFetch<FetchError<ScriptedSocket>>, EventStore, usize) {
+  #[derive(Clone)]
+  struct Factory(ScriptedSocket);
+  impl RelayFactory for Factory {
+    type Socket = ScriptedSocket;
+    type Error = Infallible;
+    fn create(
+      &self,
+      _: &RelayIdentity,
+      _: &PoolConfig,
+    ) -> Result<(Relay<ScriptedSocket>, Driver), Infallible> {
+      Ok((Relay::new(self.0.clone()), Box::pin(async { Ok(()) })))
+    }
+  }
+  let sends = Arc::new(AtomicUsize::new(0));
+  let socket = ScriptedSocket {
+    replies: broadcast::channel(16).0,
+    script: Script {
+      undecodable: 0,
+      events: vec![event(BOB_50)],
+      silent: false,
+    },
+    sends: sends.clone(),
+  };
+  let (pool, _driver) = RelayPool::new(Factory(socket), PoolConfig::default()).unwrap();
+  let relays = [pool.relay("wss://bob.example/").unwrap()];
+  let mut store = EventStore::new();
+  let mut reports = if follow {
+    follow_into(
+      &mut store,
+      &relays,
+      filters,
+      Reconnect::NEVER,
+      || NOW,
+      tokio::time::sleep(Duration::from_secs(1)),
+    )
+    .await
+  } else {
+    fetch_into(
+      &mut store,
+      &relays,
+      filters,
+      Duration::from_secs(1),
+      NOW,
+      pending(),
+    )
+    .await
+  };
+  assert_eq!(reports.len(), 1);
+  (reports.remove(0), store, sends.load(Ordering::Relaxed))
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_filter_never_sends_or_credits_bob_in_fetch_or_follow() {
+  for follow in [false, true] {
+    for mixed in [false, true] {
+      let mut filters = vec![serde_json::from_str(r#"{"author":["alice"]}"#).unwrap()];
+      if mixed {
+        filters.push(Filter::default());
+      }
+      let (report, store, sends) = request_bob(&filters, follow).await;
+      assert!(
+        matches!(
+          &report.end,
+          Some(FetchEnd::Failed(PooledRelayError::Relay(
+            RelayOperationError::InvalidInput(_)
+          )))
+        ),
+        "{report:?}"
+      );
+      assert_eq!(sends, 0);
+      assert_eq!(report.accepted, 0);
+      assert!(store.is_empty());
+      assert_eq!(store.revision(), 0);
+      assert!(store.seen_on(&id(BOB_50)).is_none());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_selector_branch_allows_matching_alternative_in_fetch_and_follow() {
+  for follow in [false, true] {
+    let filters = [
+      serde_json::from_str(r##"{"#p":[]}"##).unwrap(),
+      Filter::default(),
+    ];
+    let (report, store, sends) = request_bob(&filters, follow).await;
+    assert_eq!(sends, 1);
+    assert_eq!(report.accepted, 1);
+    assert_eq!(store.revision(), 1);
+    assert_eq!(seen_on(&store, BOB_50), ["wss://bob.example/"]);
   }
 }
 

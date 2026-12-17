@@ -67,16 +67,29 @@ fn prepared_matches_original_with_empty_duplicate_and_overlapping_selectors() {
       for tags in [
         r#"{}"#,
         r##"{"#t":[]}"##,
+        r##"{"&t":["a"],"#t":[]}"##,
+        r#"{"&t":[]}"#,
+        r#"{"author":["alice"]}"#,
+        r#"{"authors":[]}"#,
+        r##"{"#":[]}"##,
+        r#"{"&":[]}"#,
+        r##"{"&long-name":[]}"##,
         r##"{"&t":["a"],"#t":["a","b"]}"##,
         r##"{"&t":["a"],"#t":["a","missing"]}"##,
         r##"{"&t":["a"],"#t":["a"]}"##,
       ] {
-        for since in [None, Some(event.created_at), Some(event.created_at + 1)] {
+        for (since, until) in [
+          (None, None),
+          (Some(event.created_at), Some(event.created_at)),
+          (Some(event.created_at + 1), None),
+          (None, Some(event.created_at - 1)),
+        ] {
           let filter = Filter {
             authors: authors.clone(),
             ids: ids.clone(),
             tags: serde_json::from_str(tags).unwrap(),
             since,
+            until,
             limit: Some(0),
             ..Filter::default()
           };
