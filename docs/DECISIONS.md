@@ -1,6 +1,6 @@
 # Design decisions
 
-30 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
+31 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
 
 Goal: answer question from file of events, keep same answer current over live relays. CLI, TUI, browser, Android should agree on winner and missing evidence.
 
@@ -53,6 +53,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale, found through `EventStore::profiles_of`; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
 | 28 | The store holds a bounded number of events (65,536 by default). Past it, the earliest-stored events are evicted with their sightings, regardless of `created_at`. A current profile someone is watching is never evicted; evicting an unwatched one clears its author's slot but keeps its rank, so an older profile cannot become current again (ranks are kept for as many authors as the capacity). When only watched profiles remain, the new event is dropped and reported. | Relay input cannot exhaust memory or fill the store with profiles that never leave, watched profiles stay put, and eviction cannot roll a profile back while its rank is kept. |
 | 29 | A profile dated more than 15 minutes after the caller's `now` is refused at insert, sighting included, and counted. Every insert takes `now` from the caller, so file import and network fetch apply the same cutoff and tests control the clock. Other kinds are not checked. | A far-future profile would otherwise stay current over every later real update. The slack allows ordinary clock skew. |
+| 31 | Keep relay sightings per exact verified event ID. Replacing a profile never transfers older versions' sightings onto winner. Intentional TypeScript deviation; [field-guide case 1](NOSTR-FIELD-GUIDE.md#1-profile-identity-and-sightings) records upstream behavior and rationale. Profile discovery may aggregate relays across retained versions separately; dedicated API remains follow-up. | `seen_on(id)` records receipt of that exact event. Broader discovery yields candidate relays; inclusion alone establishes neither receipt of current winner nor continued relay storage. Aggregation must expose retention limits and preserve per-ID sightings. |
 
 ## Clarifications and open choices
 

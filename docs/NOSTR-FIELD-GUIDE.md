@@ -28,9 +28,13 @@ Historical scripted peer answered REQ before initiating operation polled its rec
 
 ### 1. Profile identity and sightings
 
-X seen at R1/R2; newer profile Y seen at R3. Current profile Y has evidence at R3 only. Distinguish exact verified ID, replacement slot, per-ID relay sighting, account/policy scope.
+X seen at R1/R2; newer profile Y seen at R3. Current profile Y has evidence at R3 only. Distinguish exact verified ID, replacement slot, per-ID relay sighting, account/policy scope. Rust keeps exact-ID sightings by [decision 31](DECISIONS.md#profiles-and-store).
 
-Test reverse arrivals, replay X. Winner/source sets converge; never transfer X's sightings to Y.
+Intentional difference from pinned TypeScript Applesauce: when X arrives after Y, its rejection path merges X's relay sightings onto Y. When Y arrives after X, cleanup removes X without transferring its sightings, so Y's relay set depends on arrival order. [Upstream fix 200d9a8](https://github.com/hzrd149/applesauce/commit/200d9a857eeb6049103c9b8bdf702e3f9e5d9ecb) explicitly preserves cross-version relay merging as delivery provenance while restricting signature verdicts and decrypted content to matching IDs. This establishes deliberate preservation; original product motivation remains unconfirmed.
+
+Discovery can use relays that supplied any retained profile version. Current callers can union `seen_on(id)` across `profiles_of(pubkey)`; dedicated discovery API remains follow-up. Result supplies fetch candidates only. Local imports contribute no relay; eviction removes events and their sightings, so this union covers retained history only. Discovery starts no network work and grants no connection authority under decision 22.
+
+Test reverse arrivals, replay X. Below retention capacity, winner/source sets converge; never transfer X's sightings to Y. Current [store regression](../src/store.rs) and [arrival-order property test](../tests/store_convergence.rs) cover exact-ID sightings.
 
 Sources: [NIP-01](https://github.com/nostr-protocol/nips/blob/8efedb126340e6e04fe23f79ce733ad525e3e9dc/01.md#L94-L105), [Applesauce identity helper](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/event.ts#L118-L151), [sighting merge logic](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/event-store/event-store.ts#L206-L268).
 
