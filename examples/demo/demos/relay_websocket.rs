@@ -1,4 +1,4 @@
-use super::relay_common::{short_id, stamp, url_host};
+use super::relay_common::{printable, short_id, stamp, url_host};
 use futures_util::StreamExt;
 use rustic_applesauce::Filter;
 use rustic_applesauce::relay::{Nip01Codec, Relay, RelayOperationError, SubscriptionEvent};
@@ -52,8 +52,9 @@ pub async fn run(url: Option<String>, seconds: Option<u64>) {
           if let Err(error) = item {
             let session = sessions.fetch_add(1, Ordering::Relaxed) + 1;
             println!(
-              "[sub {}] session {session} ended: {error}",
-              stamp(started.elapsed())
+              "[sub {}] session {session} ended: {}",
+              stamp(started.elapsed()),
+              printable(error)
             );
           }
         }
@@ -80,12 +81,14 @@ pub async fn run(url: Option<String>, seconds: Option<u64>) {
         Ok(SubscriptionEvent::Eose) => {
           println!("[sub {at}] EOSE — stored events done, live from here")
         }
-        Ok(SubscriptionEvent::Closed { message }) => println!("[sub {at}] CLOSED: {message}"),
+        Ok(SubscriptionEvent::Closed { message }) => {
+          println!("[sub {at}] CLOSED: {}", printable(message))
+        }
         Ok(SubscriptionEvent::UndecodableEvent(error)) => {
-          println!("[sub {at}] undecodable event: {error}")
+          println!("[sub {at}] undecodable event: {}", printable(error))
         }
         Ok(other) => println!("[sub {at}] {other:?}"),
-        Err(error) => println!("[sub {at}] unrecoverable: {error}"),
+        Err(error) => println!("[sub {at}] unrecoverable: {}", printable(error)),
       }
     }
   };
@@ -141,9 +144,10 @@ async fn report_backoff(socket: ManagedSocket, started: Instant) {
     } = state
     {
       println!(
-        "[conn {}] cooling down {:?} after {failed_attempts} failed attempt(s): {cause}",
+        "[conn {}] cooling down {:?} after {failed_attempts} failed attempt(s): {}",
         stamp(started.elapsed()),
-        retry_at.saturating_duration_since(tokio::time::Instant::now())
+        retry_at.saturating_duration_since(tokio::time::Instant::now()),
+        printable(cause)
       );
     }
   }
@@ -166,8 +170,9 @@ async fn report_states(socket: ManagedSocket, started: Instant) {
         retry_at,
         error,
       } => println!(
-        "[conn {at}] backing off {:?} after attempt {attempt}: {error}",
-        retry_at.saturating_duration_since(tokio::time::Instant::now())
+        "[conn {at}] backing off {:?} after attempt {attempt}: {}",
+        retry_at.saturating_duration_since(tokio::time::Instant::now()),
+        printable(error)
       ),
       ConnectionState::ShuttingDown => println!("[conn {at}] shutting down"),
       ConnectionState::Stopped => {

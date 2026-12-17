@@ -1,4 +1,4 @@
-use super::relay_common::{print_group_request, relay_host, stamp, url_host};
+use super::relay_common::{print_group_request, printable, relay_host, stamp, url_host};
 use futures_util::StreamExt;
 use rustic_applesauce::relay::{
   PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent, WebSocketRelayFactory,
@@ -145,9 +145,11 @@ async fn discover_relays(
         }
       }
       Ok(RequestEvent::Eose) => break,
-      Ok(RequestEvent::Closed { message }) => println!("[discovery] CLOSED: {message}"),
+      Ok(RequestEvent::Closed { message }) => {
+        println!("[discovery] CLOSED: {}", printable(message))
+      }
       Ok(RequestEvent::UndecodableEvent(error)) => {
-        println!("[discovery] undecodable EVENT: {}", error.error)
+        println!("[discovery] undecodable EVENT: {}", printable(error.error))
       }
       Ok(other) => println!("[discovery] unhandled: {other:?}"),
       Err(error) => println!("[discovery] error: {error:?}"),
