@@ -1,4 +1,4 @@
-use super::relay_common::{print_group_request, relay_host, stamp};
+use super::relay_common::{print_group_request, relay_host, stamp, url_host};
 use futures_util::StreamExt;
 use rustic_applesauce::relay::{
   PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent, WebSocketRelayFactory,
@@ -107,7 +107,10 @@ async fn discover_relays(
   pool: &RelayPool<WebSocketRelayFactory>,
   monitor: &str,
 ) -> BTreeSet<RelayIdentity> {
-  println!("[discovery] querying {monitor} for kind {RELAY_DISCOVERY_KIND} events");
+  println!(
+    "[discovery] querying {} for kind {RELAY_DISCOVERY_KIND} events",
+    url_host(monitor)
+  );
   let monitor_relay = match pool.relay(monitor) {
     Ok(relay) => relay,
     Err(error) => {

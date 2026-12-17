@@ -1,4 +1,4 @@
-use super::relay_common::{short_id, stamp};
+use super::relay_common::{short_id, stamp, url_host};
 use futures_util::StreamExt;
 use rustic_applesauce::Filter;
 use rustic_applesauce::relay::{Nip01Codec, Relay, RelayOperationError, SubscriptionEvent};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 pub async fn run(url: Option<String>, seconds: Option<u64>) {
   let url = url.unwrap_or_else(|| "wss://nos.lol".into());
-  println!("=== live reconnecting subscription: {url} ===");
+  println!("=== live reconnecting subscription: {} ===", url_host(&url));
   println!("[demo] one REQ per transport session; a lost session re-subscribes after backoff");
 
   let (socket, driver) = match managed_socket(url, ConnectionConfig::default()) {
