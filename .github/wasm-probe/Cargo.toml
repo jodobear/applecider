@@ -17,3 +17,9 @@ async-stream = "0.3.6"
 lru = "0.19.2"
 nostr = { version = "0.45.8", default-features = false, features = ["std"] }
 url = "2.5.9"
+
+[dev-dependencies]
+# CI installs wasm-bindgen-cli at the wasm-bindgen version in Cargo.lock.
+wasm-bindgen-test = "0.3.80"
+# The streams tests call `tokio::time::advance`.
+tokio = { version = "1.54.2", default-features = false, features = ["test-util"] }

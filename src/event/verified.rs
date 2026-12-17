@@ -234,6 +234,9 @@ impl fmt::Display for VerifyErrorKind {
 mod tests {
   use super::{VerifiedEvent, VerifyErrorKind};
   use crate::event::Event;
+  // The WASM probe runs these tests in a browser.
+  #[cfg(target_arch = "wasm32")]
+  use wasm_bindgen_test::wasm_bindgen_test as test;
 
   /// Signed by a third party. Copied from rust-nostr's test suite.
   const NETWORK_NOTE: &str = r##"{"id":"c8acc12a232ea6caedfaaf0c52148635de6ffd312c3f432c6eca11720c102e54","pubkey":"27154fb873badf69c3ea83a0da6e65d6a150d2bf8f7320fc3314248d74645c64","created_at":1687070234,"kind":1,"tags":[["t","joininbox"],["t","joinmarket"],["p","aac07d95089ce6adf08b9156d43c1a4ab594c6130b7dcb12ec199008c5819a2f"]],"content":"#JoininBox is a minimalistic, security focused Linux environment for #JoinMarket with a terminal based graphical menu.\n\nnostr:npub14tq8m9ggnnn2muytj9tdg0q6f26ef3snpd7ukyhvrxgq33vpnghs8shy62 👍🧡\n\nhttps://www.nobsbitcoin.com/joininbox-v0-8-0/","sig":"e27062b1b7187ffa0b521dab23fff6c6b62c00fd1b029e28368d7d070dfb225f7e598e3b1c6b1e2335b286ec3702492bce152035105b934f594cd7323d84f0ee"}"##;

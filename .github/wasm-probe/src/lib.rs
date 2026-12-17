@@ -12,3 +12,11 @@ mod identity;
 pub mod relay {
   pub use super::identity::{RelayIdentity, RelayIdentityError};
 }
+
+// Every test module above compiles here. Only tests that import
+// `wasm_bindgen_test` as `test` run, in a headless browser.
+#[cfg(test)]
+#[path = "../../../src/fixtures.rs"]
+mod fixtures;
+#[cfg(test)]
+wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
