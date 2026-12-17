@@ -18,17 +18,20 @@ Example: relay replies before initiating operation listens. Success means immedi
 
 One coherent review question per PR. Reproduce failure or identify inaccurate claim. Check existing implementation first. Follow [STYLE.md](STYLE.md) for Rust changes.
 
-Keep implementation, regression proof, relevant docs together when establishing same contract. Split changes independently reviewable, mergeable, revertible. Listener fix and immediate/delayed tests belong together across modules. Unrelated dependency change can ship separately.
+Keep implementation, regression tests and relevant docs together when establishing the same contract. Split changes independently reviewable, mergeable, revertible. Listener fix and immediate/delayed tests belong together across modules. Unrelated dependency change can ship separately.
 
-Soft budget: **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split, PR size cap. Deletions, prose, generated output, lockfiles still need review. Preserve coherent fix and proof.
+Soft budget of **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split or PR size cap. Deletions, prose, generated output and lockfiles still need review. Keep a fix with its evidence.
 
 ## Checks
+
+Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean plan](docs/LEAN.md) proposes future checks. No Lean setup required.
 
 | Change | Required evidence |
 |---|---|
 | Prose/guidance | Verify claims, links, paths, commands. Compile changed Rust examples against actual crate. Prose alone needs no Rust build. |
 | Performance | Repeat the same release workload on one machine. Report command, before/after timings and variability. Limit claims to what you measured. |
-| Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests proves nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. For `src/store.rs` or `src/client.rs`, run `cargo mutants --file <file>` and add tests for surviving mutants that matter. Commit any `.proptest-regressions` file a real failure wrote. See [Testing](docs/TESTING.md). |
+| Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests prove nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. Commit any `.proptest-regressions` file a real failure wrote. |
+| Behavior in `src/store.rs` or `src/client.rs` | Also run `cargo mutants --file <file>` for each affected file. Add tests for surviving mutants that matter. |
 | Public API/rustdoc | Also run `cargo test --locked --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. README Rust snippets need separate compile check unless included in doctests. |
 | Dependency/features/platform | Inspect manifest/lock diff. Run `cargo tree --locked -e features`, build affected target. Report runtime paths exercised. |
 

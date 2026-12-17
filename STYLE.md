@@ -7,6 +7,8 @@ Follow owning module, edition in [Cargo.toml](Cargo.toml), two-space indentation
 | Question | Owner |
 |---|---|
 | Which event wins or matches? | [src/event/mod.rs](src/event/mod.rs): `candidate_wins`, `compare_events_newest_first`, `Filter::matches`. History limit belongs to selection after matching. |
+| Which inputs can enter the store? | [verified.rs](src/event/verified.rs) checks encoding, ID and signature. [client.rs](src/client.rs) checks request filters and supplies relay provenance. [store.rs](src/store.rs) applies admission and eviction rules. |
+| Which profile is current? | [profile.rs](src/profile.rs) applies event ordering within one slot. The store owns retained ranks and watch protection. |
 | Activation, bounds, cancellation? | [src/streams/](src/streams/mod.rs): `OperationSpec`, `Operation`, `Capacity`, lag outcomes. |
 | Demand, cooldown, shutdown? | [src/transport/](src/transport/mod.rs): socket lifecycle. |
 | Meaning of relay reply? | [src/relay/protocol.rs](src/relay/protocol.rs): wire decoding, relay ops. Single-relay EOSE ends finite request; live subscription continues. |
@@ -25,6 +27,7 @@ Search literals by meaning, spelling, units, nearby conditions. If one requireme
 
 ## Ownership and behavior
 
+- The [library](src/lib.rs) forbids unsafe code. For movable stream wrappers, explain which fields stay pinned and test moving the wrapper between polls. See [Operation](src/streams/operation.rs) and [SharedView](src/streams/share.rs).
 - Borrow to inspect, move into owner, use `Arc` for shared lifetimes. Start concrete. Add trait when real caller needs separate implementation boundary.
 - On hot paths, remove needless copies and temporary collections before adding caches or indexes. Include setup cost when comparing lookups.
 - Pure decisions take explicit inputs, including time. Keep I/O at edges; concurrent updates have one owner. Release locks/transaction guards before callbacks or `.await`.
@@ -49,6 +52,8 @@ Keep comments beside protected invariant. Explain why registration order, capaci
 
 Name tests for assertions proved. Default grace duration check proves configured value only. To prove request stays open during grace, observe it while another relay remains pending.
 
-Keep unit tests beside implementation. Large suite may move to sibling `tests.rs`. Use `tests/` for public-API cross-module behavior. Pure rule: small table, independent expected result. Race: scripted peer through real manager.
+Keep unit tests beside implementation. Large suites may move to sibling `tests.rs`. Use `tests/` for public-API cross-module behavior.
+
+Test pure rules with a small table of independent expected results. Include both permitted and forbidden cases for shared rules. Exercise races through the real manager with a scripted peer. See [Testing](docs/TESTING.md#choosing-where-a-test-goes) for tool selection.
 
 Use controlled time, explicit synchronization. In [group grace test](tests/pool_group.rs), one relay stays silent, preventing every-member completion. For exact deadline, poll without waiting immediately before/at boundary. Open-ended await can advance paused clock past it.

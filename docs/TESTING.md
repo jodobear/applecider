@@ -1,6 +1,6 @@
 # Testing
 
-This page says which tool answers which question, and how to run it. [CONTRIBUTING](../CONTRIBUTING.md) owns the checks a PR must pass.
+[Contributing](../CONTRIBUTING.md#checks) defines required checks, including when to run cargo-mutants and what to do with proptest failures.
 
 ## Which tool for which question
 
@@ -8,10 +8,10 @@ This page says which tool answers which question, and how to run it. [CONTRIBUTI
 |---|---|---|
 | Does a module keep its contract? | Unit and integration tests with scripted sockets and paused Tokio time | `cargo test --locked --all-targets` |
 | How long do EVENT decoding, verified duplicate ingestion and group membership changes take? | Offline benchmarks with scripted sockets | `cargo test --locked --release --test verified_fetch --test pool_group bench_relay -- --ignored --nocapture` |
-| Below its capacity, does the store end in the same state whatever order events arrive in? | proptest | `cargo test --locked --test store_convergence` |
+| Below capacity at fixed time, do [current profile IDs and relay sightings](../tests/store_convergence.rs) agree after shuffling arrivals? | proptest | `cargo test --locked --test store_convergence` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |
-| Does verification work in a browser? | wasm-bindgen-test in headless Chrome | CI's WASM probe job |
+| Does [event ID and signature verification](../src/event/verified.rs) work in a browser? | wasm-bindgen-test in headless Chrome | CI's WASM probe job |
 | Which tests are slow or flaky? | cargo-nextest | `cargo nextest run --locked --all-targets` |
 | Which lines do the tests never run? | cargo-llvm-cov | `cargo llvm-cov --locked --all-targets --html` |
 | Would the tests notice a bug in this file? | cargo-mutants | `cargo mutants --file src/store.rs` |
@@ -28,8 +28,6 @@ nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `
 3. Add a local-relay test when the behavior depends on what a real relay does: replaceable events, `OK` and `CLOSED` prefixes, limits. Both local relays keep only an author's newest kind-0 event, but implementations differ in the wording of `OK` and `CLOSED` messages, for example strfry's `replaced: have newer event`.
 4. Use toxiproxy for network failures that a scripted socket cannot fake well, such as a TCP connection that stops answering without closing.
 5. Use public relays only for manual checks and surveys. Their contents and availability change, so no test depends on them.
-
-[CONTRIBUTING](../CONTRIBUTING.md#checks) says when to run cargo-mutants and what to do with a `.proptest-regressions` file.
 
 ## Local relays
 
