@@ -8,8 +8,8 @@ Goal: answer question from file of events, keep same answer current over live re
 
 | ID | Agreement | Reason |
 |---|---|---|
-| 01 | Independently usable libraries plus convenient SDK. [NMP](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md#L18-L73) reference only. | Small consumers need one capability; apps need integrated setup. |
-| 02 | Build on the existing client under the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Introduce selected `nostr` values/crypto incrementally; retain Rustic relay orchestration. | Reuse existing transport, avoid duplicate crypto/pools. |
+| 01 | [One modular library and an integrated SDK](PRODUCT.md#which-product-owns-a-feature). [NMP](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md#L18-L73) reference only. | Small consumers need one capability; apps need integrated setup. |
+| 02 | Choose the simplest design that preserves required behavior. Reuse existing code and third-party modules where they fit. Follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). | Preserve tested guarantees through redesign. Reuse proven cryptography and avoid competing owners of relay work. |
 | 03 | Synchronous functional core plus first-class reactive APIs. | Lookup and long-lived view share rules. |
 | 04 | Store reads/watches local. Client coordinates relay work/network demand. | Opening local view predictable offline. |
 | 05 | Explicit read, refresh, live subscription. Freshness defaults deferred. | CLI/mobile bandwidth needs differ. |
@@ -37,7 +37,7 @@ Goal: answer question from file of events, keep same answer current over live re
 
 | ID | Agreement | Reason |
 |---|---|---|
-| 19 | Clients first; reusable protocol foundations. | Relay serving can evolve separately. |
+| 19 | Build for [applications first](PRODUCT.md#first-applications). Add infrastructure and platform support as consumers need it. | Clients and relays can share protocol rules without sharing execution or deployment policy. |
 | 20 | Idiomatic Rust first. Native language adapters when needed. | Each host gets suitable lifetime/stream semantics. |
 | 21 | Each consumer owns subscription handle. Drop releases interest; explicit cancellation available. | Closing one view preserves another's work. |
 | 22 | App network policy applies to every route, including discovered hints. | Discovery grants no connection authority. |

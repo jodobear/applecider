@@ -2,6 +2,7 @@
 
 | Need | Read |
 |---|---|
+| Library and SDK responsibilities, first applications, success criteria | [Product](PRODUCT.md) |
 | Existing client, limits, runtime boundaries, proposed call patterns | [Architecture](ARCHITECTURE.md) |
 | Fork agreements, rationale, open choices | [Decisions](DECISIONS.md) |
 | Nostr failure cases, porting examples, pinned sources and evidence limits | [Nostr field guide](NOSTR-FIELD-GUIDE.md) |

@@ -1,6 +1,6 @@
 # Rustic Applesauce
 
-Idiomatic Rust library for Nostr relay work as lazy async streams on Tokio. Package `rustic-applesauce`, import `rustic_applesauce`.
+Rustic Applesauce is building a [modular Rust library and integrated SDK](docs/PRODUCT.md) for Nostr software, starting with applications. The current crate provides local event handling and lazy async relay operations on Tokio. Package `rustic-applesauce`, import `rustic_applesauce`.
 
 Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` keeps verified events in memory with their relay sightings and current profiles, and offers local profile watches and an ordered change feed. `client::fetch_into` fetches from explicit relays into the store, and `client::follow_into` keeps live subscriptions feeding it. Both credit only verified events that match the request. Persistent stores, routing, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
 
