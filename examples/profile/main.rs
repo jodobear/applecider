@@ -1,0 +1,470 @@
+//! Reads one author's current profile from a file of signed events, fetches
+//! it from relays, or follows it live.
+//!
+//! Data goes to stdout, one JSON object per line. Diagnostics go to stderr.
+
+use futures_util::{FutureExt, StreamExt};
+use rustic_applesauce::client::{FetchEnd, RelayFetch, fetch_into, follow_into};
+use rustic_applesauce::event::VerifiedEvent;
+use rustic_applesauce::profile::ProfileContent;
+use rustic_applesauce::relay::{PoolConfig, RelayIdentity, RelayPool, WebSocketRelayFactory};
+use rustic_applesauce::store::EventStore;
+use rustic_applesauce::{Event, Filter};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fmt::Display;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::pin::pin;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const USAGE: &str = "\
+usage: cargo run --example profile -- <command> <pubkey> [options]
+
+commands:
+  read     print the current profile from imported events
+  fetch    fetch from relays, then print the profile and one report per relay
+  follow   print the profile and each change until Ctrl-C or --seconds
+
+options:
+  --import=FILE    import signed events first, one JSON object per line
+  --relay=URL      a relay to ask; repeat for more (fetch and follow)
+  --timeout=SECS   how long each relay has to answer a fetch (default 10)
+  --seconds=SECS   stop following after this long
+
+pubkey is lowercase hex. fetch exits with 2 when a relay did not finish.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+  Read,
+  Fetch,
+  Follow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+  command: Command,
+  pubkey: String,
+  import: Option<String>,
+  relays: Vec<String>,
+  timeout: Duration,
+  seconds: Option<u64>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+  let command = match args.next().as_deref() {
+    Some("read") => Command::Read,
+    Some("fetch") => Command::Fetch,
+    Some("follow") => Command::Follow,
+    Some(other) => return Err(format!("unknown command {other:?}")),
+    None => return Err("missing command".into()),
+  };
+  let pubkey = args.next().ok_or("missing pubkey")?;
+  let mut parsed = Args {
+    command,
+    pubkey,
+    import: None,
+    relays: Vec::new(),
+    timeout: Duration::from_secs(10),
+    seconds: None,
+  };
+  for arg in args {
+    let (name, value) = arg
+      .split_once('=')
+      .ok_or_else(|| format!("expected --name=value, got {arg:?}"))?;
+    let seconds = || {
+      value
+        .parse::<u64>()
+        .ok()
+        .filter(|&seconds| seconds > 0)
+        .ok_or_else(|| format!("{name} needs a positive whole number of seconds"))
+    };
+    match name {
+      "--import" => parsed.import = Some(value.to_owned()),
+      "--relay" => parsed.relays.push(value.to_owned()),
+      "--timeout" => parsed.timeout = Duration::from_secs(seconds()?),
+      "--seconds" => parsed.seconds = Some(seconds()?),
+      _ => return Err(format!("unknown option {name}")),
+    }
+  }
+  if parsed.command != Command::Read && parsed.relays.is_empty() {
+    return Err("fetch and follow need at least one --relay".into());
+  }
+  Ok(parsed)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+  // Select explicitly so dependency feature unification cannot make the
+  // process-level provider ambiguous before the first TLS handshake.
+  rustls::crypto::aws_lc_rs::default_provider()
+    .install_default()
+    .expect("install rustls aws-lc-rs crypto provider");
+
+  let args = match parse_args(std::env::args().skip(1)) {
+    Ok(args) => args,
+    Err(error) => {
+      eprintln!("{error}\n\n{USAGE}");
+      return ExitCode::from(1);
+    }
+  };
+  let mut store = EventStore::new();
+  // Opening the watch first also checks the key.
+  let Ok(watch) = store.watch_profile(&args.pubkey) else {
+    eprintln!("pubkey must be 64 lowercase hex characters\n\n{USAGE}");
+    return ExitCode::from(1);
+  };
+  if let Some(path) = &args.import {
+    let file = match File::open(path) {
+      Ok(file) => file,
+      Err(error) => {
+        eprintln!("cannot open {path}: {error}");
+        return ExitCode::from(1);
+      }
+    };
+    match import(&mut store, BufReader::new(file), now(), |line| {
+      eprintln!("{path}: {line}")
+    }) {
+      Ok(counts) => eprintln!("{path}: {counts}"),
+      Err(error) => {
+        eprintln!("cannot read {path}: {error}");
+        return ExitCode::from(1);
+      }
+    }
+  }
+  match args.command {
+    Command::Read => {
+      print_profile(&store, &args.pubkey);
+      ExitCode::SUCCESS
+    }
+    Command::Fetch | Command::Follow => online(&args, store, watch).await,
+  }
+}
+
+/// Runs a fetch or follow. The host owns the pool driver: it spawns it, stops
+/// the pool when the work ends and waits for the driver to finish.
+async fn online(
+  args: &Args,
+  mut store: EventStore,
+  watch: rustic_applesauce::streams::BoxStream<rustic_applesauce::store::ProfileView>,
+) -> ExitCode {
+  let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default())
+    .expect("the default pool config is valid");
+  let driver = tokio::spawn(driver);
+  let mut relays = Vec::new();
+  for url in &args.relays {
+    match pool.relay(url) {
+      Ok(relay) => relays.push(relay),
+      Err(error) => eprintln!("skipping relay {url}: {error}"),
+    }
+  }
+
+  let filters = [Filter {
+    authors: Some(vec![args.pubkey.clone()]),
+    kinds: Some(vec![0]),
+    ..Filter::default()
+  }];
+  let mut code = ExitCode::SUCCESS;
+  if !relays.is_empty() {
+    let reports = if args.command == Command::Fetch {
+      let reports = fetch_into(&mut store, &relays, &filters, args.timeout, now()).await;
+      print_profile(&store, &args.pubkey);
+      if !reports.iter().all(RelayFetch::is_complete) {
+        code = ExitCode::from(2);
+      }
+      reports
+    } else {
+      follow(&mut store, &relays, &filters, args, watch).await
+    };
+    for report in &reports {
+      println!("{}", relay_json(report));
+    }
+  } else {
+    code = ExitCode::from(1);
+  }
+
+  pool.shutdown();
+  match driver.await {
+    Ok(Ok(())) => {}
+    Ok(Err(error)) => eprintln!("pool driver: {error}"),
+    Err(error) => eprintln!("pool driver task: {error}"),
+  }
+  code
+}
+
+/// Follows `relays` until Ctrl-C or `--seconds`, printing the profile each
+/// time it changes, starting with the current one.
+async fn follow<S: rustic_applesauce::relay::TypedRelaySocket>(
+  store: &mut EventStore,
+  relays: &[rustic_applesauce::relay::PooledRelay<S>],
+  filters: &[Filter],
+  args: &Args,
+  mut watch: rustic_applesauce::streams::BoxStream<rustic_applesauce::store::ProfileView>,
+) -> Vec<RelayFetch<rustic_applesauce::client::FetchError<S>>> {
+  let seconds = args.seconds;
+  let stop = async move {
+    let deadline = async {
+      match seconds {
+        Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+        None => std::future::pending().await,
+      }
+    };
+    tokio::select! {
+      _ = tokio::signal::ctrl_c() => eprintln!("interrupted"),
+      () = deadline => {}
+    }
+  };
+  let mut following = pin!(follow_into(store, relays, filters, now, stop));
+  let reports = loop {
+    tokio::select! {
+      reports = &mut following => break reports,
+      Some(view) = watch.next() => {
+        println!("{}", profile_json(&args.pubkey, view.current.as_ref(), None));
+      }
+    }
+  };
+  if let Some(Some(view)) = watch.next().now_or_never() {
+    println!(
+      "{}",
+      profile_json(&args.pubkey, view.current.as_ref(), None)
+    );
+  }
+  reports
+}
+
+/// What [`import`] did with a file.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Imported {
+  stored: usize,
+  repeated: usize,
+  refused: usize,
+  rejected: usize,
+}
+
+impl Display for Imported {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "{} stored, {} repeated, {} refused by the store, {} rejected",
+      self.stored, self.repeated, self.refused, self.rejected
+    )
+  }
+}
+
+/// Verifies and inserts each line of `reader` as a local import, which
+/// credits no relay. Blank lines are skipped. `warn` receives one message per
+/// line that was not stored.
+fn import(
+  store: &mut EventStore,
+  reader: impl BufRead,
+  now: u64,
+  mut warn: impl FnMut(String),
+) -> std::io::Result<Imported> {
+  let mut counts = Imported::default();
+  for (index, line) in reader.lines().enumerate() {
+    let line = line?;
+    if line.trim().is_empty() {
+      continue;
+    }
+    let number = index + 1;
+    let event = match serde_json::from_str::<Event>(&line) {
+      Ok(event) => event,
+      Err(error) => {
+        counts.rejected += 1;
+        warn(format!("line {number}: not an event: {error}"));
+        continue;
+      }
+    };
+    let event = match VerifiedEvent::try_from(event) {
+      Ok(event) => event,
+      Err(error) => {
+        counts.rejected += 1;
+        warn(format!("line {number}: {error}"));
+        continue;
+      }
+    };
+    let outcome = store.insert(event, None, now);
+    if outcome.stored {
+      counts.stored += 1;
+    } else if outcome.future_dated {
+      counts.refused += 1;
+      warn(format!("line {number}: profile dated in the future"));
+    } else if outcome.dropped {
+      counts.refused += 1;
+      warn(format!("line {number}: store full"));
+    } else {
+      counts.repeated += 1;
+    }
+  }
+  Ok(counts)
+}
+
+fn print_profile(store: &EventStore, pubkey: &str) {
+  let current = store.profile(pubkey).and_then(|slot| slot.current());
+  let seen_on = current.and_then(|event| store.seen_on(&event.as_event().id));
+  println!("{}", profile_json(pubkey, current, seen_on));
+}
+
+/// One `profile` line. `content` holds the readable profile fields, or
+/// `error` says why the current profile's content is unreadable.
+fn profile_json(
+  pubkey: &str,
+  current: Option<&VerifiedEvent>,
+  seen_on: Option<&BTreeSet<RelayIdentity>>,
+) -> Value {
+  let mut line = json!({ "type": "profile", "pubkey": pubkey, "id": null });
+  let Some(event) = current.map(VerifiedEvent::as_event) else {
+    return line;
+  };
+  line["id"] = json!(event.id);
+  line["created_at"] = json!(event.created_at);
+  match ProfileContent::parse(&event.content) {
+    Ok(content) => line["content"] = Value::Object(content.fields().clone()),
+    Err(error) => line["error"] = json!(error.to_string()),
+  }
+  if let Some(relays) = seen_on {
+    let relays: Vec<_> = relays.iter().map(RelayIdentity::as_str).collect();
+    line["seen_on"] = json!(relays);
+  }
+  line
+}
+
+/// One `relay` line with how the relay's request ended and its counts.
+fn relay_json<E: Display>(report: &RelayFetch<E>) -> Value {
+  let (end, reason) = match &report.end {
+    None => (Value::Null, None),
+    Some(FetchEnd::Eose) => (json!("eose"), None),
+    Some(FetchEnd::Closed { message }) => (json!("closed"), Some(message.clone())),
+    Some(FetchEnd::Failed(error)) => (json!("failed"), Some(error.to_string())),
+  };
+  let mut line = json!({
+    "type": "relay",
+    "relay": report.relay.as_str(),
+    "complete": report.is_complete(),
+    "end": end,
+    "accepted": report.accepted,
+    "dropped": report.dropped,
+    "future_dated": report.future_dated,
+    "unmatched": report.unmatched,
+    "invalid": report.invalid,
+    "id_mismatch": report.id_mismatch,
+    "id_mismatch_control": report.id_mismatch_control,
+    "undecodable": report.undecodable,
+  });
+  if let Some(reason) = reason {
+    line["reason"] = json!(reason);
+  }
+  line
+}
+
+/// The current Unix time in seconds.
+fn now() -> u64 {
+  let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+  elapsed.expect("the clock is after 1970").as_secs()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src/fixtures.rs"]
+mod fixtures;
+#[cfg(test)]
+mod event {
+  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, id, verified};
+
+  fn args(line: &str) -> Result<Args, String> {
+    parse_args(line.split_whitespace().map(str::to_owned))
+  }
+
+  #[test]
+  fn options_parse_and_network_commands_need_a_relay() {
+    let parsed = args("fetch abc --relay=wss://a --relay=wss://b --timeout=3").unwrap();
+    assert_eq!(parsed.relays, ["wss://a", "wss://b"]);
+    assert_eq!(parsed.timeout, Duration::from_secs(3));
+    assert_eq!(
+      args("read abc --import=f").unwrap().import.as_deref(),
+      Some("f")
+    );
+    assert_eq!(
+      args("follow abc --relay=r --seconds=9").unwrap().seconds,
+      Some(9)
+    );
+
+    for bad in [
+      "",
+      "list abc",
+      "read",
+      "read abc --import",
+      "read abc --colour=red",
+      "fetch abc",
+      "fetch abc --relay=r --timeout=0",
+      "follow abc --relay=r --seconds=-1",
+    ] {
+      assert!(args(bad).is_err(), "{bad:?}");
+    }
+  }
+
+  /// The offline half of the profile trace: Alice's events in a file, with a
+  /// forged copy of H, Bob's profile and a broken line mixed in.
+  fn trace_file(order: [&str; 2]) -> String {
+    let mut forged: serde_json::Value = serde_json::from_str(HIGH_42).unwrap();
+    forged["content"] = json!(r#"{"name":"mallory"}"#);
+    let lines = [
+      OLD_41.to_owned(),
+      forged.to_string(),
+      order[0].to_owned(),
+      String::new(),
+      order[1].to_owned(),
+      OLD_41.to_owned(),
+      BOB_50.to_owned(),
+      "not json".to_owned(),
+    ];
+    lines.join("\n")
+  }
+
+  #[test]
+  fn import_converges_in_either_order_and_reports_each_line() {
+    for order in [[HIGH_42, LOW_42], [LOW_42, HIGH_42]] {
+      let mut store = EventStore::new();
+      let mut warnings = Vec::new();
+      let file = trace_file(order);
+      let counts = import(&mut store, file.as_bytes(), NOW, |line| warnings.push(line)).unwrap();
+
+      let expected = Imported {
+        stored: 4,
+        repeated: 1,
+        refused: 0,
+        rejected: 2,
+      };
+      assert_eq!(counts, expected);
+      assert_eq!(warnings.len(), 2);
+      assert!(warnings[0].starts_with("line 2: "), "{warnings:?}");
+      assert!(
+        warnings[1].starts_with("line 8: not an event"),
+        "{warnings:?}"
+      );
+      let line = profile_json(ALICE, store.profile(ALICE).unwrap().current(), None);
+      assert_eq!(line["id"], id(LOW_42));
+      assert_eq!(store.seen_on(&id(LOW_42)).unwrap().len(), 0);
+    }
+  }
+
+  #[test]
+  fn profile_lines_show_content_or_why_it_is_unreadable() {
+    let readable = profile_json(ALICE, Some(&verified(OLD_41)), Some(&BTreeSet::new()));
+    assert_eq!(readable["content"]["name"], "alice-old");
+    assert_eq!(readable["seen_on"], json!([]));
+
+    let broken = profile_json(ALICE, Some(&verified(BROKEN_43)), None);
+    assert!(broken["error"].is_string());
+    assert!(broken.get("content").is_none());
+
+    assert_eq!(profile_json(ALICE, None, None)["id"], Value::Null);
+  }
+}
