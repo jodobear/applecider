@@ -3,8 +3,9 @@ use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
 use rustic_applesauce::{
   Event, Filter,
   relay::{
-    Nip01Codec, PublishError, PublishIndeterminateCause, Relay, RelayMessage, RelayMessageMetadata,
-    RequestEvent, SubscriptionEvent, decode_relay_message_with_metadata,
+    Nip01Codec, PoolConfig, PublishError, PublishIndeterminateCause, Relay, RelayFactory,
+    RelayIdentity, RelayMessage, RelayMessageMetadata, RelayPool, RequestEvent, SubscriptionEvent,
+    decode_relay_message_with_metadata,
   },
   transport::{
     BoxTransport, ConnectionConfig, ConnectionError, ConnectionEvent, ManagedSocket, SocketDriver,
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
   collections::VecDeque,
   pin::Pin,
-  sync::Arc,
+  sync::{Arc, Mutex},
   task::{Context, Poll},
   time::Duration,
 };
@@ -26,6 +27,7 @@ const LIMIT: Duration = Duration::from_secs(2);
 struct Script {
   delay: Duration,
   reply: Reply,
+  commands: Option<Arc<Mutex<Vec<Value>>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +37,7 @@ enum Reply {
   Event,
   Closed,
   ClosedParams,
+  AcceptedPublish,
   RejectedPublish,
   EoseThenEof,
   DropPublish,
@@ -48,6 +51,7 @@ impl TransportConnector for Script {
       timer: None,
       kind: self.reply,
       ended: false,
+      commands: self.commands.clone(),
     };
     Box::pin(async move { Ok(Box::pin(peer) as BoxTransport) })
   }
@@ -59,6 +63,7 @@ struct Peer {
   timer: Option<Pin<Box<Sleep>>>,
   kind: Reply,
   ended: bool,
+  commands: Option<Arc<Mutex<Vec<Value>>>>,
 }
 
 impl Stream for Peer {
@@ -96,6 +101,9 @@ impl Sink<SocketFrame> for Peer {
       panic!("expected text");
     };
     let message: Value = serde_json::from_str(&raw).unwrap();
+    if let Some(commands) = &self.commands {
+      commands.lock().unwrap().push(message.clone());
+    }
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
         Reply::Eose | Reply::EoseThenEof => json!(["EOSE", message[1]]),
@@ -103,7 +111,9 @@ impl Sink<SocketFrame> for Peer {
         Reply::Event => json!(["EVENT", message[1], event()]),
         Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
         Reply::ClosedParams => json!(["CLOSED", message[1], "rate-limited: later", "2500"]),
-        Reply::DropPublish | Reply::RejectedPublish => panic!("expected publication"),
+        Reply::DropPublish | Reply::AcceptedPublish | Reply::RejectedPublish => {
+          panic!("expected publication")
+        }
       },
       "EVENT" => {
         if matches!(self.kind, Reply::DropPublish) {
@@ -148,7 +158,11 @@ fn socket_with_reply(delay: Duration, reply: Reply) -> (ManagedSocket, SocketDri
   managed_socket_with_connector(
     "wss://example.test",
     ConnectionConfig::default(),
-    Arc::new(Script { delay, reply }),
+    Arc::new(Script {
+      delay,
+      reply,
+      commands: None,
+    }),
   )
   .unwrap()
 }
@@ -484,4 +498,111 @@ async fn admitted_publication_stays_indeterminate_after_clean_peer_end() {
     "got {outcome:?}"
   );
   assert!(publish.next().await.is_none());
+}
+
+struct CountingFactory {
+  reply: Reply,
+  commands: Arc<Mutex<Vec<Value>>>,
+}
+
+impl RelayFactory for CountingFactory {
+  type Socket = Nip01Codec<ManagedSocket>;
+  type Error = rustic_applesauce::transport::ManagedSocketSetupError;
+
+  fn create(
+    &self,
+    identity: &RelayIdentity,
+    config: &PoolConfig,
+  ) -> Result<(Relay<Self::Socket>, rustic_applesauce::streams::Driver), Self::Error> {
+    let (socket, driver) = managed_socket_with_connector(
+      identity.as_str(),
+      config.connection_config().clone(),
+      Arc::new(Script {
+        delay: Duration::ZERO,
+        reply: self.reply,
+        commands: Some(self.commands.clone()),
+      }),
+    )?;
+    Ok((
+      Relay::new(Nip01Codec::new(socket)),
+      Box::pin(async move {
+        driver
+          .await
+          .map_err(|error| rustic_applesauce::streams::DriverError(error.to_string()))
+      }),
+    ))
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_closed_at_capacity_one_never_retries() {
+  pooled_terminal_reply(Reply::Closed).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_eose_at_capacity_one_never_retries() {
+  pooled_terminal_reply(Reply::Eose).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_accepted_ok_at_capacity_one_never_retries() {
+  pooled_terminal_reply(Reply::AcceptedPublish).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_rejected_ok_at_capacity_one_never_retries() {
+  pooled_terminal_reply(Reply::RejectedPublish).await;
+}
+
+async fn pooled_terminal_reply(reply: Reply) {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (pool, driver) = RelayPool::new(
+    CountingFactory {
+      reply,
+      commands: commands.clone(),
+    },
+    PoolConfig::default()
+      .with_operation_capacity(1)
+      .with_retry_attempts(1),
+  )
+  .unwrap();
+  let relay = pool.relay("wss://example.test/").unwrap();
+  let driver = tokio::spawn(driver);
+  if matches!(reply, Reply::AcceptedPublish | Reply::RejectedPublish) {
+    let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
+    let ack = timeout(LIMIT, publish.next()).await.unwrap();
+    assert!(
+      matches!(&ack, Some(Ok(ack)) if
+          ack.accepted == !matches!(reply, Reply::RejectedPublish)
+          && ack.message == if ack.accepted { "" } else { "rate-limited: later" }),
+      "{ack:?}"
+    );
+    assert!(timeout(LIMIT, publish.next()).await.unwrap().is_none());
+  } else {
+    let mut request = relay
+      .request_with_timeout(vec![Filter::default()], LIMIT)
+      .activate();
+    let outcome = timeout(LIMIT, request.next()).await.unwrap();
+    match reply {
+      Reply::Closed => assert!(
+        matches!(&outcome, Some(Ok(RequestEvent::Closed { message })) if message == "scripted closure"),
+        "{outcome:?}"
+      ),
+      Reply::Eose => assert!(
+        matches!(&outcome, Some(Ok(RequestEvent::Eose))),
+        "{outcome:?}"
+      ),
+      _ => unreachable!(),
+    }
+    assert!(timeout(LIMIT, request.next()).await.unwrap().is_none());
+  }
+  tokio::time::advance(2 * LIMIT).await;
+  pool.shutdown();
+  driver.await.unwrap().unwrap();
+  let commands = commands.lock().unwrap();
+  let starts = commands
+    .iter()
+    .filter(|cmd| cmd[0] == "REQ" || cmd[0] == "EVENT")
+    .count();
+  assert_eq!(starts, 1, "{reply:?}: {commands:?}");
 }

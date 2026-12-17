@@ -470,3 +470,37 @@ async fn a_lagging_subscription_is_closed_before_its_reconnect() {
   assert!(remotes[0].reqs.try_recv().is_err());
   assert_eq!(seen_on(&store, HIGH_42), [R1]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn closed_at_capacity_one_never_reconnects() {
+  let config = PoolConfig::default()
+    .with_operation_capacity(1)
+    .with_retry_attempts(1);
+  let (pooled, mut remotes) = relays_with(&[R1], config);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let reconnect = Reconnect::with_backoff(1, second, second);
+  let follow = follow_into(&mut store, &pooled, &filters, reconnect, || NOW, pending());
+  let script = async {
+    let remote = &mut remotes[0];
+    remote.accept().await;
+    remote.close("blocked: not allowed");
+    tokio::time::sleep(2 * second).await;
+    assert!(remote.reqs.try_recv().is_err(), "CLOSED caused another REQ");
+  };
+  let (reports, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::join!(follow, script)
+  })
+  .await
+  .expect("CLOSED did not finish follow");
+  let [report] = &reports[..] else {
+    panic!("expected one relay")
+  };
+  assert_eq!(report.reconnects, 0);
+  assert!(report.last_reconnect_error.is_none());
+  assert!(matches!(&report.end,
+    Some(FetchEnd::Closed { message }) if message == "blocked: not allowed"));
+  assert_eq!(report.accepted, 0);
+  assert_eq!(store.revision(), 0);
+}
