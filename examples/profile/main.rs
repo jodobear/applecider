@@ -532,7 +532,9 @@ mod tests {
   #[tokio::test]
   async fn rejected_relay_never_echoes_credentials() {
     let credentials = "invalid relay identity: relay URL must not include credentials";
-    let cases: [(&[&str], usize, &[&str]); 3] = [
+    let hidden = "invalid relay identity: invalid relay URL: relay URL must not contain \
+                  control, whitespace or bidi control characters";
+    let cases: [(&[&str], usize, &[&str]); 4] = [
       (
         &["wss://test:dummy@relay.invalid"],
         0,
@@ -552,6 +554,11 @@ mod tests {
       ),
       (
         &["wss://relay.invalid/?token=SECRET x"],
+        0,
+        &[&format!("relay argument 1: {hidden}")],
+      ),
+      (
+        &["wss://relay.invalid/?token=SECRET\"x"],
         1,
         &[
           "relay argument 1: relay factory failed: WebSocket relay setup failed: \
