@@ -538,6 +538,47 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn moving_active_views_preserves_pending_delivery_replay_and_errors() {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = std::sync::Mutex::new(Some(receiver));
+    let shared = Shared::new(
+      move || {
+        Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(
+          receiver.lock().unwrap().take().unwrap(),
+        )) as BoxStream<_>
+      },
+      ShareConfig::new(8)
+        .with_replay_latest()
+        .with_error_reset(ResetPolicy::Never),
+    )
+    .unwrap();
+    let mut views = [shared.events(), shared.events()];
+    let original_address = std::ptr::from_ref(&views[0]);
+    assert!(views[0].next().now_or_never().is_none());
+
+    views.swap(0, 1);
+    assert_ne!(original_address, std::ptr::from_ref(&views[1]));
+    sender.send(Ok((7, PhantomPinned))).unwrap();
+    assert_eq!(views[1].next().await, Some(Ok((7, PhantomPinned))));
+    assert_eq!(
+      views[0].next().now_or_never(),
+      Some(Some(Ok((7, PhantomPinned))))
+    );
+    assert!(views[0].next().now_or_never().is_none());
+    assert!(views[1].next().now_or_never().is_none());
+
+    views.swap(0, 1);
+    sender.send(Err(PhantomPinned)).unwrap();
+    for view in &mut views {
+      assert_eq!(
+        view.next().await,
+        Some(Err(ShareError::Source(PhantomPinned)))
+      );
+      assert_eq!(view.next().await, None);
+    }
+  }
+
+  #[tokio::test]
   async fn concurrent_first_demand_opens_one_cold_session() {
     let opens = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&opens);

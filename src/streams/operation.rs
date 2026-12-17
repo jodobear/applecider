@@ -213,7 +213,7 @@ impl<T, E, L> FusedStream for Operation<T, E, L> {
 mod tests {
   use super::{OperationSpec, OperationState};
   use futures_util::stream::FusedStream;
-  use futures_util::{StreamExt, stream};
+  use futures_util::{FutureExt, StreamExt, stream};
   use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
@@ -301,6 +301,41 @@ mod tests {
     assert_eq!(releases.load(Ordering::SeqCst), 0);
     assert_eq!(operation.next().await, None);
     assert!(operation.is_terminated());
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn moving_active_operation_keeps_child_pinned_and_releases_lease() {
+    let releases = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&releases);
+    let spec = OperationSpec::new(move || {
+      Ok((
+        (Lease(Arc::clone(&observed)), PhantomPinned),
+        Box::pin(async_stream::stream! {
+          let marker = 7_u8;
+          let borrowed = &marker;
+          let address = std::ptr::from_ref(borrowed) as usize;
+          yield Ok::<_, PhantomPinned>((address, PhantomPinned));
+          assert_eq!(std::ptr::from_ref(&marker) as usize, address);
+          tokio::task::yield_now().await;
+          assert_eq!(*borrowed, 7);
+          yield Ok((std::ptr::from_ref(&marker) as usize, PhantomPinned));
+        }),
+      ))
+    });
+    let mut operations = [spec.activate(), spec.activate()];
+    let original_address = std::ptr::from_ref(&operations[0]);
+    let child_address = operations[0].next().await.unwrap().unwrap();
+
+    operations.swap(0, 1);
+    assert_ne!(original_address, std::ptr::from_ref(&operations[1]));
+    assert!(operations[1].next().now_or_never().is_none());
+    operations.swap(0, 1);
+    assert_eq!(releases.load(Ordering::SeqCst), 0);
+    assert_eq!(operations[0].next().await, Some(Ok(child_address)));
+    assert_eq!(operations[0].next().await, None);
+    assert!(operations[0].is_terminated());
+    drop(operations);
     assert_eq!(releases.load(Ordering::SeqCst), 1);
   }
 
