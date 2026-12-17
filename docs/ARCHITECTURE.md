@@ -68,6 +68,8 @@ Broadcast capacities must be in `1..=Capacity::MAX_CHANNEL`, currently 2^20 slot
 
 `Capacity::new` checks only nonzero retention. Replay depth, deduplication and store event retention remain independent of broadcast allocation. Configure store change delivery with `EventStore::set_change_capacity(usize) -> Result<(), CapacityError>`. Invalid settings preserve the store and existing views; valid settings replace the feed and end older views. This replaces the consuming `with_change_capacity` builder. Capacity/config error enums are non-exhaustive; downstream matches need a fallback arm.
 
+Dynamic groups reject initial or later snapshots whose normalized distinct relay count exceeds `GroupConfig::membership_capacity`. `GroupOperationError::TooManyMembers { capacity, actual }` ends the operation before any newly requested child starts. Consuming the terminal stream or dropping the operation releases existing children. Actual membership-source loss retains `Membership(ShareError::Lagged { missed })`; pooled and socket lag keep their existing categories. `GroupOperationError` is now non-exhaustive, so downstream exhaustive matches need a fallback arm.
+
 ## Target design
 
 [Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.

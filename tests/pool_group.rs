@@ -27,6 +27,7 @@ struct TestSocket {
   requests: Arc<AtomicUsize>,
   closes: Arc<AtomicUsize>,
   send_eose: bool,
+  publications: Arc<AtomicUsize>,
 }
 
 impl TypedRelaySocket for TestSocket {
@@ -68,6 +69,7 @@ impl TypedRelaySocket for TestSocket {
     _: Event,
   ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
   {
+    self.publications.fetch_add(1, Ordering::SeqCst);
     Box::pin(async { Ok(()) })
   }
   fn capabilities(&self) -> RelayCapabilities {
@@ -78,6 +80,7 @@ impl TypedRelaySocket for TestSocket {
 
 #[derive(Clone)]
 struct TestFactory {
+  publications: Arc<AtomicUsize>,
   creates: Arc<AtomicUsize>,
   requests: Arc<AtomicUsize>,
   closes: Arc<AtomicUsize>,
@@ -214,6 +217,7 @@ impl RelayFactory for SilentFactory {
     let (events, _) = broadcast::channel(16);
     Ok((
       Relay::new(TestSocket {
+        publications: Arc::default(),
         events,
         requests: Arc::clone(&self.requests),
         closes: Arc::clone(&self.closes),
@@ -269,6 +273,7 @@ impl RelayFactory for TestFactory {
     let (events, _) = broadcast::channel(16);
     Ok((
       Relay::new(TestSocket {
+        publications: self.publications.clone(),
         events,
         requests: Arc::clone(&self.requests),
         closes: Arc::clone(&self.closes),
@@ -287,6 +292,7 @@ fn pool(
   let closes = Arc::new(AtomicUsize::new(0));
   let (pool, _driver) = RelayPool::new(
     TestFactory {
+      publications: Arc::default(),
       creates: Arc::clone(&creates),
       requests: Arc::clone(&requests),
       closes,
@@ -361,6 +367,189 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   );
 }
 
+fn capacity_operation(
+  group: &DynamicRelayGroup<TestFactory, MembershipError>,
+  mode: &str,
+) -> BoxStream<
+  Result<(), GroupOperationError<rustic_applesauce::streams::ShareError<MembershipError>>>,
+> {
+  match mode {
+    "subscribe" => Box::pin(
+      group
+        .subscribe(vec![Filter::default()])
+        .activate()
+        .map(|item| item.map(|_| ())),
+    ),
+    "request" => Box::pin(
+      group
+        .request(vec![Filter::default()])
+        .activate()
+        .map(|item| item.map(|_| ())),
+    ),
+    "publish" => Box::pin(
+      group
+        .publish(Event {
+          id: "id".into(),
+          pubkey: "author".into(),
+          created_at: 1,
+          kind: 1,
+          tags: vec![],
+          content: String::new(),
+          sig: "sig".into(),
+        })
+        .activate()
+        .map(|item| item.map(|_| ())),
+    ),
+    _ => unreachable!(),
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn membership_overflow_is_not_zero_loss_lag_and_starts_no_excess_children() {
+  for mode in ["subscribe", "request", "publish"] {
+    for later in [false, true] {
+      let creates = Arc::new(AtomicUsize::new(0));
+      let requests = Arc::new(AtomicUsize::new(0));
+      let publications = Arc::new(AtomicUsize::new(0));
+      let closes = Arc::new(AtomicUsize::new(0));
+      let drops = Arc::new(AtomicUsize::new(0));
+      let (pool, _) = RelayPool::new(
+        TestFactory {
+          publications: publications.clone(),
+          creates: creates.clone(),
+          requests: requests.clone(),
+          closes: closes.clone(),
+          fail: None,
+          silent: None,
+        },
+        Default::default(),
+      )
+      .unwrap();
+      let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+      let config =
+        GroupConfig::try_new(2, 16, Duration::from_secs(5), Duration::from_secs(30)).unwrap();
+      let group = DynamicRelayGroup::new(pool, tracked_membership(rx, drops.clone()), config);
+      let mut op = capacity_operation(&group, mode);
+      assert_eq!(creates.load(Ordering::SeqCst), 0);
+      let a = RelayIdentity::try_new("wss://a.example/").unwrap();
+      let alias = RelayIdentity::try_new("WSS://a.example:443/").unwrap();
+      let b = RelayIdentity::try_new("wss://b.example/").unwrap();
+      let c = RelayIdentity::try_new("wss://c.example/").unwrap();
+      if later {
+        // Below bound, then exactly at bound despite duplicate canonical identities.
+        for (snapshot, count) in [
+          (vec![], 0),
+          (vec![a.clone()], 1),
+          (vec![a.clone(), alias.clone(), b.clone()], 2),
+        ] {
+          tx.send(Ok(snapshot)).unwrap();
+          tokio::time::timeout(Duration::from_millis(1), async {
+            loop {
+              assert!(
+                op.next()
+                  .await
+                  .expect("valid membership ended operation")
+                  .is_ok()
+              );
+            }
+          })
+          .await
+          .unwrap_err();
+          assert_eq!(creates.load(Ordering::SeqCst), count);
+          assert_eq!(
+            requests.load(Ordering::SeqCst) + publications.load(Ordering::SeqCst),
+            count
+          );
+        }
+      }
+      tx.send(Ok(vec![a, alias, b, c])).unwrap();
+      let result = tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap()
+        .unwrap();
+      let error = result.unwrap_err();
+      assert!(
+        matches!(
+          error,
+          GroupOperationError::TooManyMembers {
+            capacity: 2,
+            actual: 3
+          }
+        ),
+        "{error:?}"
+      );
+      assert_eq!(
+        error.to_string(),
+        "group membership has 3 distinct relays, exceeding capacity 2"
+      );
+      assert!(op.next().await.is_none());
+      assert!(op.next().await.is_none());
+      let expected = if later { 2 } else { 0 };
+      assert_eq!(creates.load(Ordering::SeqCst), expected);
+      assert_eq!(
+        requests.load(Ordering::SeqCst),
+        if mode == "publish" { 0 } else { expected }
+      );
+      assert_eq!(
+        publications.load(Ordering::SeqCst),
+        if mode == "publish" { expected } else { 0 }
+      );
+      drop(op);
+      let expected_closes = if mode == "publish" { 0 } else { expected };
+      for _ in 0..64 {
+        if drops.load(Ordering::SeqCst) == 1 && closes.load(Ordering::SeqCst) == expected_closes {
+          break;
+        }
+        tokio::task::yield_now().await;
+      }
+      assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "membership dependency not released"
+      );
+      assert_eq!(
+        closes.load(Ordering::SeqCst),
+        expected_closes,
+        "request cleanup count"
+      );
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn actual_membership_source_loss_keeps_its_nonzero_lag_count() {
+  for mode in ["subscribe", "request", "publish"] {
+    let (pool, creates, _) = pool(None);
+    let relay = RelayIdentity::try_new("wss://a.example/").unwrap();
+    let membership: OperationSpec<Vec<RelayIdentity>, MembershipError, ()> =
+      OperationSpec::new(move || {
+        Ok((
+          (),
+          Box::pin(
+            futures_util::stream::iter(vec![Ok(vec![relay.clone()]); 4])
+              .chain(futures_util::stream::pending()),
+          ),
+        ))
+      });
+    let group = DynamicRelayGroup::new(
+      pool,
+      membership,
+      GroupConfig::try_new(2, 16, Duration::from_secs(5), Duration::from_secs(30)).unwrap(),
+    );
+    let mut op = capacity_operation(&group, mode);
+    assert!(matches!(
+      tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap(),
+      Some(Err(GroupOperationError::Membership(
+        rustic_applesauce::streams::ShareError::Lagged { missed: 2 }
+      )))
+    ));
+    assert_eq!(creates.load(Ordering::SeqCst), 0);
+    assert!(op.next().await.is_none());
+  }
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_member_cannot_settle_silent_original() {
   for initially_empty in [false, true] {
@@ -372,6 +561,7 @@ async fn late_member_cannot_settle_silent_original() {
     let closes = Arc::new(AtomicUsize::new(0));
     let (pool, _) = RelayPool::new(
       TestFactory {
+        publications: Arc::default(),
         creates: creates.clone(),
         requests: requests.clone(),
         closes: closes.clone(),
@@ -452,13 +642,12 @@ async fn late_member_cannot_settle_silent_original() {
         .unwrap()
         .is_none()
     );
-    tokio::time::timeout(Duration::from_secs(1), async {
-      while closes.load(Ordering::SeqCst) != 4 {
-        tokio::task::yield_now().await;
+    for _ in 0..64 {
+      if closes.load(Ordering::SeqCst) == 4 {
+        break;
       }
-    })
-    .await
-    .expect("removed B cleanup was not observed");
+      tokio::task::yield_now().await;
+    }
     assert_eq!(closes.load(Ordering::SeqCst), 4);
     assert!(op.next().await.is_none());
   }
@@ -471,6 +660,7 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
     let requests = Arc::new(AtomicUsize::new(0));
     let (pool, _) = RelayPool::new(
       TestFactory {
+        publications: Arc::default(),
         creates: Arc::default(),
         requests: requests.clone(),
         closes: Arc::default(),
@@ -818,6 +1008,7 @@ async fn fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace
   let requests = Arc::new(AtomicUsize::new(0));
   let (pool, _) = RelayPool::new(
     TestFactory {
+      publications: Arc::default(),
       creates,
       requests,
       closes: Arc::new(AtomicUsize::new(0)),
@@ -902,6 +1093,7 @@ async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
   let closes = Arc::new(AtomicUsize::new(0));
   let (pool, _) = RelayPool::new(
     TestFactory {
+      publications: Arc::default(),
       creates: Arc::clone(&creates),
       requests,
       closes: Arc::clone(&closes),
