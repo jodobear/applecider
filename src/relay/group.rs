@@ -30,7 +30,10 @@ pub struct GroupConfig {
 
 /// A validation failure detected before a group can be constructed or activated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GroupConfigError {
+  /// Broadcast buffer exceeds the supported eager-allocation bound.
+  TooLarge { max: usize },
   /// A bounded membership queue would have no capacity.
   ZeroMembershipCapacity,
   /// A bounded deduplication cache would have no capacity.
@@ -46,6 +49,7 @@ pub enum GroupConfigError {
 impl fmt::Display for GroupConfigError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::TooLarge { max } => write!(f, "group membership capacity must not exceed {max}"),
       Self::ZeroMembershipCapacity => f.write_str("group membership capacity must be non-zero"),
       Self::ZeroDedupCapacity => f.write_str("group deduplication capacity must be non-zero"),
       Self::ZeroEoseGrace => f.write_str("group EOSE grace must be non-zero"),
@@ -74,10 +78,13 @@ impl GroupConfig {
     request_eose_grace: Duration,
     request_timeout: Duration,
   ) -> Result<Self, GroupConfigError> {
-    let membership_capacity = Capacity::new(membership_capacity)
-      .map_err(|CapacityError::Zero| GroupConfigError::ZeroMembershipCapacity)?;
-    let dedup_capacity = Capacity::new(dedup_capacity)
-      .map_err(|CapacityError::Zero| GroupConfigError::ZeroDedupCapacity)?;
+    let membership_capacity =
+      Capacity::for_channel(membership_capacity).map_err(|error| match error {
+        CapacityError::Zero => GroupConfigError::ZeroMembershipCapacity,
+        CapacityError::TooLarge { max } => GroupConfigError::TooLarge { max },
+      })?;
+    let dedup_capacity =
+      Capacity::new(dedup_capacity).map_err(|_| GroupConfigError::ZeroDedupCapacity)?;
     if request_eose_grace.is_zero() {
       return Err(GroupConfigError::ZeroEoseGrace);
     }
@@ -444,8 +451,8 @@ impl GroupRequestOptions {
   }
   /// Replaces the event-ID deduplication bound for one activation.
   pub fn with_dedup_capacity(mut self, dedup_capacity: usize) -> Result<Self, GroupConfigError> {
-    self.dedup_capacity = Capacity::new(dedup_capacity)
-      .map_err(|CapacityError::Zero| GroupConfigError::ZeroDedupCapacity)?;
+    self.dedup_capacity =
+      Capacity::new(dedup_capacity).map_err(|_| GroupConfigError::ZeroDedupCapacity)?;
     Ok(self)
   }
 }

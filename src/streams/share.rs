@@ -45,7 +45,7 @@ impl ShareConfig {
   /// the transport-facing default 60-second zero-demand keep-alive.
   pub fn try_new(capacity: usize) -> Result<Self, CapacityError> {
     Ok(Self {
-      capacity: Capacity::new(capacity)?,
+      capacity: Capacity::for_channel(capacity)?,
       replay_latest: false,
       reset_on_error: ResetPolicy::Immediate,
       reset_on_complete: ResetPolicy::Immediate,
@@ -57,10 +57,10 @@ impl ShareConfig {
   ///
   /// # Panics
   ///
-  /// Panics when `capacity` is zero. Use [`try_new`](Self::try_new) for
-  /// untrusted configuration.
+  /// Panics when `capacity` is zero or exceeds [`Capacity::MAX_CHANNEL`].
+  /// Use [`try_new`](Self::try_new) for untrusted configuration.
   pub fn new(capacity: usize) -> Self {
-    Self::try_new(capacity).expect("share capacity must be non-zero")
+    Self::try_new(capacity).expect("share capacity must be within the broadcast limit")
   }
 
   /// Sets the policy applied after a source error.

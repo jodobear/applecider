@@ -5,7 +5,8 @@
 //! or awaits the driver to run connection I/O and complete shutdown.
 
 use crate::streams::{
-  BoxStream, DriverError, Duplex, Latest, Multicast, SendError, Sender, Source, deadline_after,
+  BoxStream, Capacity, CapacityError, DriverError, Duplex, Latest, Multicast, SendError, Sender,
+  Source, deadline_after,
 };
 use crate::transport::websocket::{
   ColdWebSocket, WebSocketConfig, WebSocketError, adapt_native, bounded_close,
@@ -70,7 +71,12 @@ impl std::error::Error for ConnectionError {}
 
 /// Invalid user-supplied connection configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionConfigError {
+  /// Broadcast buffer exceeds the supported eager-allocation bound.
+  TooLarge {
+    max: usize,
+  },
   ZeroCommandCapacity,
   ZeroEventCapacity,
   ZeroConnectTimeout,
@@ -83,6 +89,7 @@ pub enum ConnectionConfigError {
 impl fmt::Display for ConnectionConfigError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::TooLarge { max } => write!(f, "connection event capacity must not exceed {max}"),
       Self::ZeroCommandCapacity => f.write_str("command capacity must be non-zero"),
       Self::ZeroEventCapacity => f.write_str("event capacity must be non-zero"),
       Self::ZeroConnectTimeout => f.write_str("connect timeout must be non-zero"),
@@ -403,6 +410,7 @@ pub struct ConnectionConfig {
   /// capped at that limit. No process can hold that many frames.
   pub command_capacity: usize,
   /// Number of multicast events retained for slow subscribers.
+  /// Must be in 1..=[`Capacity::MAX_CHANNEL`]; rounded up to a power of two.
   pub event_capacity: usize,
   /// Cooldown applied before a demanded construction after failures.
   pub backoff: BackoffConfig,
@@ -453,9 +461,10 @@ impl ConnectionConfig {
     if self.command_capacity == 0 {
       return Err(ConnectionConfigError::ZeroCommandCapacity);
     }
-    if self.event_capacity == 0 {
-      return Err(ConnectionConfigError::ZeroEventCapacity);
-    }
+    Capacity::for_channel(self.event_capacity).map_err(|error| match error {
+      CapacityError::Zero => ConnectionConfigError::ZeroEventCapacity,
+      CapacityError::TooLarge { max } => ConnectionConfigError::TooLarge { max },
+    })?;
     if self.connect_timeout.is_zero() {
       return Err(ConnectionConfigError::ZeroConnectTimeout);
     }

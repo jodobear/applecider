@@ -35,7 +35,10 @@ pub struct PoolConfig {
 
 /// A validation failure detected before a pool allocates an entry or starts I/O.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PoolConfigError {
+  /// Broadcast buffer exceeds the supported eager-allocation bound.
+  TooLarge { max: usize },
   /// A nested managed-connection configuration is invalid.
   Connection(ConnectionConfigError),
   /// A finite request deadline is zero.
@@ -49,6 +52,7 @@ pub enum PoolConfigError {
 impl fmt::Display for PoolConfigError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::TooLarge { max } => write!(f, "pool operation capacity must not exceed {max}"),
       Self::Connection(error) => write!(f, "invalid pool connection configuration: {error}"),
       Self::ZeroRequestTimeout => f.write_str("pool request timeout must be non-zero"),
       Self::ZeroPublishTimeout => f.write_str("pool publish timeout must be non-zero"),
@@ -143,9 +147,10 @@ impl PoolConfig {
     if self.relay.publish_timeout.is_zero() {
       return Err(PoolConfigError::ZeroPublishTimeout);
     }
-    if self.operation_capacity == 0 {
-      return Err(PoolConfigError::ZeroOperationCapacity);
-    }
+    Capacity::for_channel(self.operation_capacity).map_err(|error| match error {
+      CapacityError::Zero => PoolConfigError::ZeroOperationCapacity,
+      CapacityError::TooLarge { max } => PoolConfigError::TooLarge { max },
+    })?;
     Ok(())
   }
 
@@ -570,7 +575,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
     mut self,
     operation_capacity: usize,
   ) -> Result<Self, CapacityError> {
-    self.operation_capacity = Capacity::new(operation_capacity)?.get();
+    self.operation_capacity = Capacity::for_channel(operation_capacity)?.get();
     Ok(self)
   }
 
@@ -705,7 +710,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
         },
         config,
       )
-      .expect("pooled operation capacity is validated non-zero");
+      .expect("pooled operation capacity is validated for broadcast");
       let values = shared.events().map(|item| match item {
         Ok(value) => Ok(value),
         Err(ShareError::Source(error)) => Err(error),

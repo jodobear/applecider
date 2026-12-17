@@ -56,6 +56,12 @@ Relay identity follows [Applesauce's repeated-slash policy](https://github.com/h
 
 Pool retry count defaults to zero. Enabling it retries reads and publications, potentially with fresh per-attempt timeout. Keep overall deadline outside retries. Post-admission publication loss can be indeterminate. `PublishAck.accepted == false` means explicit rejection, not transport failure.
 
+### Broadcast buffer limits
+
+Broadcast capacities must be in `1..=Capacity::MAX_CHANNEL`, currently 2^20 slots. `Capacity::for_channel` owns this validation. Checked stream constructors, connection event buffers, pool operation buffers and group membership buffers reject larger values with `TooLarge` before allocating. Tokio rounds valid capacities up to a power of two. This bounds slot count, not total memory for arbitrary event sizes.
+
+`Capacity::new` checks only nonzero retention. Replay depth, deduplication and store event retention remain independent of broadcast allocation. Configure store change delivery with `EventStore::set_change_capacity(usize) -> Result<(), CapacityError>`. Invalid settings preserve the store and existing views; valid settings replace the feed and end older views. This replaces the consuming `with_change_capacity` builder. Capacity/config error enums are non-exhaustive; downstream matches need a fallback arm.
+
 ## Target design
 
 [Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.

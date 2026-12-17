@@ -671,6 +671,10 @@ where
 /// rxjs `share`. Spawning or awaiting the returned [`Driver`] is what starts the
 /// work; until then the source is not polled and subscribers see nothing. The
 /// driver finishes when the source completes.
+///
+/// # Panics
+///
+/// Panics unless `capacity` is in 1..=[`crate::streams::Capacity::MAX_CHANNEL`].
 pub fn share<S>(source: S, capacity: usize) -> (Multicast<S::Item>, Driver)
 where
   S: Stream + Send + 'static,
@@ -692,6 +696,11 @@ where
 ///
 /// rxjs `shareReplay(depth)`. Subscribers joining after the driver has started
 /// receive the last `depth` values before continuing live.
+///
+/// # Panics
+///
+/// Panics if `depth` is zero or `capacity` is outside
+/// 1..=[`crate::streams::Capacity::MAX_CHANNEL`].
 pub fn share_replay<S>(source: S, depth: usize, capacity: usize) -> (Replay<S::Item>, Driver)
 where
   S: Stream + Send + 'static,
