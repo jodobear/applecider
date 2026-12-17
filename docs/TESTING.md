@@ -7,7 +7,7 @@ This page says which tool answers which question, and how to run it. [CONTRIBUTI
 | Question | Tool | Command |
 |---|---|---|
 | Does a module keep its contract? | Unit and integration tests with scripted sockets and paused Tokio time | `cargo test --locked --all-targets` |
-| Does the store end in the same state whatever order events arrive in? | proptest | `cargo test --locked --test store_convergence` |
+| Below its capacity, does the store end in the same state whatever order events arrive in? | proptest | `cargo test --locked --test store_convergence` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |
 | Does verification work in a browser? | wasm-bindgen-test in headless Chrome | CI's WASM probe job |
@@ -18,7 +18,7 @@ This page says which tool answers which question, and how to run it. [CONTRIBUTI
 | Does a dependency have an advisory? | cargo-audit | `cargo audit` |
 | What do public relays actually send? | The profile CLI | `cargo run --example profile -- fetch <pubkey> --relay=wss://...` |
 
-nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `PROPTEST_CASES=10000` for a longer property run than the default 256 cases. When proptest finds a real failure, it writes the case to a `.proptest-regressions` file next to the test; commit that file with the fix.
+nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `PROPTEST_CASES=10000` for a longer property run than the default 256 cases. When proptest finds a real failure, it writes the case to a `.proptest-regressions` file next to the test.
 
 ## Choosing where a test goes
 
@@ -28,7 +28,7 @@ nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `
 4. Use toxiproxy for network failures that a scripted socket cannot fake well, such as a TCP connection that stops answering without closing.
 5. Use public relays only for manual checks and surveys. Their contents and availability change, so no test depends on them.
 
-Before calling a change to `src/store.rs` or `src/client.rs` done, run cargo-mutants on that file and look at what survives.
+[CONTRIBUTING](../CONTRIBUTING.md#checks) says when to run cargo-mutants and what to do with a `.proptest-regressions` file.
 
 ## Local relays
 

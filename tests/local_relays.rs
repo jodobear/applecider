@@ -12,7 +12,7 @@
 use futures_util::StreamExt;
 use rustic_applesauce::Filter;
 use rustic_applesauce::client::fetch_into;
-use rustic_applesauce::relay::{PoolConfig, PublishAck, RelayPool, WebSocketRelayFactory};
+use rustic_applesauce::relay::{PoolConfig, RelayPool, WebSocketRelayFactory};
 use rustic_applesauce::store::EventStore;
 use std::future::pending;
 use std::time::Duration;
@@ -49,11 +49,12 @@ async fn both_relay_implementations_store_and_return_signed_profiles() {
     for json in events {
       let publish = relay.publish_with_timeout(event(json), Duration::from_secs(5));
       let ack = publish.activate().next().await.unwrap();
-      let ack = ack.unwrap_or_else(|error| panic!("{}: {error}", relay.identity()));
-      // A rerun finds the events already there. NIP-01 prefixes say so.
-      let PublishAck { accepted, message } = &ack;
-      let known = message.starts_with("duplicate:") || message.starts_with("replaced:");
-      assert!(*accepted || known, "{}: {ack:?}", relay.identity());
+      // Any OK reply will do. The relay refuses an older profile once it holds
+      // a newer one, as on a rerun, and each relay words that differently.
+      // The fetch below checks what each relay kept.
+      if let Err(error) = ack {
+        panic!("{}: {error}", relay.identity());
+      }
     }
   }
 

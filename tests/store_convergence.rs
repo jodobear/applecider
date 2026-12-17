@@ -1,5 +1,6 @@
-//! Property tests: the store reaches the same state whatever order events
-//! and their sightings arrive in.
+//! Property tests: below its capacity, the store reaches the same state
+//! whatever order events and their sightings arrive in. Past it, eviction
+//! depends on arrival order by design (decision 28).
 
 use proptest::prelude::*;
 use rustic_applesauce::VerifiedEvent;
