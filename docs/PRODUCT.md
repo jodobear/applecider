@@ -4,6 +4,8 @@ Rustic Applesauce has two products for building Nostr software in Rust. The **li
 
 We start with applications. A relay, indexer or constrained device should be able to reuse the same protocol rules. We add infrastructure and platform support when a concrete consumer needs it. See [current capabilities](../README.md#current-api) and [implementation limits](ARCHITECTURE.md#current-contract-limits) before relying on any design below.
 
+Use maintained libraries for all cryptography. Use established signer implementations for signing. We own input validation, verification policy, signer permissions and how failures reach applications. Never implement cryptographic primitives here.
+
 ## Which product owns a feature?
 
 Put a rule or operation in the library when another program can use it independently. Put coordination in the SDK when several callers would otherwise have to get the same sequence right. The host decides what it authorizes and how it presents the result.

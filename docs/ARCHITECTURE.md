@@ -89,15 +89,9 @@ Finite requests retain failed-identity and eligible EOSE contributor histories u
 
 ### First SDK workflow
 
-**Proposal.** Design the SDK around the application call, then replace individual modules where their interfaces get in the way. Keep the checked event, local store and individual relay operations as the starting implementation. Reusing the current client unchanged would leave every application coordinating concurrent work. A full rewrite would have to recover the same [reply ordering](../tests/relay_replies.rs), [verified ingestion](../tests/verified_fetch.rs) and [cancellation](../tests/profile_trace.rs) guarantees. The [reuse checks](#rust-library-reuse) below identify narrower changes to try first.
+**Proposal.** Replace the coordination inside [fetch and follow](../src/client.rs). Keep verified events, synchronous store access, per-relay operations and existing direct helpers. First prove two independent views can make progress on one store. Then reuse that path for timeline history. Keep the host in charge of driver lifetime.
 
-The [profile CLI](../examples/profile/main.rs) opens a local watch before calling [`follow_into`](../src/client.rs). A running follow holds `&mut EventStore` until it finishes. An existing watch can keep reading, but the caller cannot borrow that store again to open a second profile or start a concurrent history fetch. A timeline that opens an author while notes keep arriving exposes the problem.
-
-Give the SDK one owner of the store. Start by separating the existing client's relay polling from its short ingest step. Let the owner interleave bounded work from independent operations, local queries and watch registration. Keep matching, verification and insertion on one shared path. Never hold the store across a network wait. Preserve direct synchronous library use for file imports. The host still starts and stops the driver. Add a task or channel only where concurrent callers require one.
-
-Test through the public interface. Follow Alice, open Bob after Alice's first update, refresh Bob while Alice changes again, then release Bob. Alice must keep updating. A timeout on Bob's second relay must leave his verified result and the incomplete report visible. Check that local observation sends no requests and that shutdown releases demand. Repeat with two differently authorized consumers before sharing network work across them.
-
-The first packaging test is an offline CLI that verifies events and resolves profiles. Today the [manifest](../Cargo.toml) pulls in native networking even for this job. The [WASM probe](../.github/wasm-probe/src/lib.rs) imports selected source files directly. Try isolating native transport dependencies first. Confirm that an external consumer can use the public library without WebSockets or TLS, then check the actual portable build. Split crates only if the dependency graph or target support warrants it.
+[Application architecture](APPLICATIONS.md) records the experiments, proposed boundaries, failure cases and conditions for revisiting packaging. [Rust library reuse](#rust-library-reuse) covers dependency choices.
 
 ### Rust library reuse
 
