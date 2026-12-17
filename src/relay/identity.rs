@@ -46,8 +46,19 @@ impl std::error::Error for RelayIdentityError {}
 
 impl RelayIdentity {
   /// Parses and selectively canonicalizes a WebSocket relay URL.
+  ///
+  /// Returns [`RelayIdentityError::InvalidUrl`] if the input contains a
+  /// control character, whitespace or a Unicode bidi control anywhere, even
+  /// where URL parsing would strip or encode it. The identity keeps raw path
+  /// and query text, so these would otherwise reach keys, logs and output.
+  /// Percent-encoded forms such as `%1B` and `%20` stay valid and unchanged.
   pub fn try_new(input: impl AsRef<str>) -> Result<Self, RelayIdentityError> {
     let input = input.as_ref();
+    if input.chars().any(is_hidden_or_reordering) {
+      return Err(RelayIdentityError::InvalidUrl(
+        "relay URL must not contain control, whitespace or bidi control characters".into(),
+      ));
+    }
     if input
       .split_once("://")
       .is_some_and(|(_, authority_and_suffix)| {
@@ -100,6 +111,17 @@ impl RelayIdentity {
   pub fn as_str(&self) -> &str {
     &self.0
   }
+}
+
+/// Characters that are invisible or can reorder surrounding text: controls,
+/// whitespace and the Unicode Bidi_Control set.
+fn is_hidden_or_reordering(c: char) -> bool {
+  c.is_control()
+    || c.is_whitespace()
+    || matches!(
+      c,
+      '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn raw_path_and_query(input: &str) -> Result<(&str, Option<&str>), RelayIdentityError> {
@@ -281,5 +303,40 @@ mod tests {
       RelayIdentity::try_new("wss://relay.example/#fragment"),
       Err(RelayIdentityError::Fragment)
     ));
+  }
+
+  #[test]
+  fn controls_whitespace_and_bidi_controls_are_rejected_anywhere() {
+    for input in [
+      "wss://relay.example/a\u{1b}[31m",
+      "wss://relay.example/?t=\r",
+      "wss://rel\nay.example",
+      "wss://relay.example/\tfeed",
+      "wss://relay.example/\u{7f}",
+      "wss://relay.example/\u{9b}31m",
+      "wss://relay.example/a b",
+      "wss://relay.example/?q=a b",
+      "wss://relay.example/\u{a0}",
+      " wss://relay.example",
+      "wss://relay.example\n",
+      "wss://relay.example/\u{202e}x",
+      "wss://relay.example/?t=\u{2066}",
+      "wss://relay.example/\u{200e}",
+    ] {
+      let error = RelayIdentity::try_new(input).unwrap_err();
+      assert!(
+        matches!(&error, RelayIdentityError::InvalidUrl(_)),
+        "{input:?}: {error:?}"
+      );
+      assert!(!error.to_string().contains("example"), "{error}");
+    }
+    // Encoded forms and readable Unicode stay valid and byte-identical.
+    for input in [
+      "wss://relay.example/%1B?t=%E2%80%AE%20x",
+      "wss://relay.example/%20",
+      "wss://relay.example/café?q=日本",
+    ] {
+      assert_eq!(RelayIdentity::try_new(input).unwrap().as_str(), input);
+    }
   }
 }

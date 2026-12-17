@@ -127,7 +127,7 @@ pub fn printable(text: impl std::fmt::Display) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{RelayIdentity, printable, relay_host, short_id, url_host};
+  use super::{printable, short_id, url_host};
 
   #[test]
   fn printable_escapes_terminal_controls_and_keeps_readable_unicode() {
@@ -151,8 +151,6 @@ mod tests {
     ] {
       assert_eq!(printable(text), expected, "{text:?}");
     }
-    let relay = RelayIdentity::try_new("ws://127.0.0.1:47811/\u{1b}[2J?t=\u{202e}").unwrap();
-    assert_eq!(relay_host(&relay), r"127.0.0.1:47811/\u{1b}[2J?t=\u{202e}");
     assert_eq!(
       short_id("\u{1b}[31m\u{202e}abcbbbb"),
       r"\u{1b}[31m\u{202e}abcb"
