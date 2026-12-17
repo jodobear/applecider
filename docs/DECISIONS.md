@@ -1,6 +1,6 @@
 # Design decisions
 
-29 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
+30 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
 
 Goal: answer question from file of events, keep same answer current over live relays. CLI, TUI, browser, Android should agree on winner and missing evidence.
 
@@ -31,6 +31,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | 16 | Planning separate from execution. Optional routing strategies over time. | Explicit relays, NIP-65, later strategies share transport. |
 | 17 | Draft, sign, store, publish independently; helpers compose them. | External signer and delayed publication fit. |
 | 18 | Publishing bounded attempt. Durable retries require explicit optional outbox. | Offline attempt authorizes no post-restart send. |
+| 30 | Events are checked against one ID serialization, NIP-01's, and decoded strictly. An event whose ID matches only another signer's escaping of control characters, or that holds a lone surrogate, is rejected and counted in `id_mismatch_control` or `undecodable`. No second serialization or lossy decoder is added. The counters stay, so new counts can reopen this. | In December 2026, about 35,000 events from 17 public relays had no ID mismatches and no undecodable frames ([#16](https://github.com/jodobear/rustic-applesauce/issues/16#issuecomment-7802358195)). A second path would accept more events with no observed need. |
 
 ## Scope, ownership, porting
 

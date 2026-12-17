@@ -318,7 +318,7 @@ NIP-01 lists the content escapes and says every other character goes in verbatim
 
 A JSON-escaped lone surrogate such as `"\ud800"` is valid JSON but not a Rust `String`, so `Event` decoding fails before verification. Current `JSON.stringify` writes the escape text back, so the signed ID covers `\ud800` itself. Lossy decoding to U+FFFD would not reproduce that ID.
 
-During relay ingestion, count `IdMismatch` by content shape and decode failures by relay; `fetch_into` and `follow_into` report these as `RelayFetch::id_mismatch`, `id_mismatch_control` and `undecodable`. Add a second ID serialization or a different decoder only with that evidence. Either must still verify the signature over the claimed ID.
+During relay ingestion, count `IdMismatch` by content shape and decode failures by relay; `fetch_into` and `follow_into` report these as `RelayFetch::id_mismatch`, `id_mismatch_control` and `undecodable`. Add a second ID serialization or a different decoder only with that evidence. Either must still verify the signature over the claimed ID. Decision 30 records the first counts: none of either, so neither was added.
 
 Sources: [NIP-01 serialization rules](https://github.com/nostr-protocol/nips/blob/8efedb126340e6e04fe23f79ce733ad525e3e9dc/01.md#L45-L55), [rust-nostr 0.45.8 ID computation](https://docs.rs/nostr/0.45.8/src/nostr/event/id.rs.html), [verified conversion](../src/event/verified.rs).
 
