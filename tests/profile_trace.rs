@@ -12,6 +12,7 @@ use rustic_applesauce::streams::{BoxStream, Driver, SendError, StreamError};
 use rustic_applesauce::{Event, Filter};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -224,7 +225,7 @@ async fn finite_trace(first: &str, second: &str) -> EventStore {
 
   let timeout = Duration::from_secs(5);
   let filters = [alice_profiles()];
-  let fetch = fetch_into(&mut store, &pooled, &filters, timeout, NOW);
+  let fetch = fetch_into(&mut store, &pooled, &filters, timeout, NOW, pending());
   let script = async {
     let [r1, r2] = &mut remotes[..] else {
       unreachable!()
@@ -334,8 +335,7 @@ async fn follow_returns_once_every_relay_closed_or_failed() {
   let (pooled, mut remotes) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
-  let never = std::future::pending();
-  let follow = follow_into(&mut store, &pooled, &filters, || NOW, never);
+  let follow = follow_into(&mut store, &pooled, &filters, || NOW, pending());
   let script = async {
     let [r1, r2] = &mut remotes[..] else {
       unreachable!()

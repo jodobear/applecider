@@ -15,8 +15,8 @@ use crate::relay::{
 };
 use crate::store::EventStore;
 use futures_util::future::{self, Either};
-use futures_util::{StreamExt, stream};
-use std::pin::pin;
+use futures_util::{Stream, StreamExt, stream};
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
 /// The error a pooled request or subscription ends with.
@@ -143,8 +143,11 @@ fn has_unlisted_control(event: &Event) -> bool {
 ///
 /// Requests run concurrently, each once with its own `timeout`; the pool's
 /// retry setting does not apply. Returns one report per relay, in the order
-/// given, once every request has ended. Watches on `store` see each accepted
-/// event as it arrives.
+/// given, once every request has ended or `stop` completes, whichever comes
+/// first. Requests still running at the stop are closed, and their reports
+/// keep what was accepted with `end` left at `None`. Pass
+/// [`std::future::pending()`] to wait for every request. Watches on `store`
+/// see each accepted event as it arrives.
 ///
 /// The store stays within its capacity, but a relay can still insert valid
 /// matching events until the timeout and so evict earlier-stored unwatched
@@ -165,6 +168,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   filters: &[Filter],
   timeout: Duration,
   now: u64,
+  stop: impl Future<Output = ()>,
 ) -> Vec<RelayFetch<FetchError<S>>> {
   let mut reports: Vec<_> = relays
     .iter()
@@ -176,7 +180,8 @@ pub async fn fetch_into<S: TypedRelaySocket>(
     Box::pin(request.activate().map(move |item| (index, item)))
   });
   let mut replies = stream::select_all(requests);
-  while let Some((index, item)) = replies.next().await {
+  let mut stop = pin!(stop);
+  while let Some((index, item)) = next_or_stop(&mut replies, stop.as_mut()).await {
     let report = &mut reports[index];
     match item {
       Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event, now),
@@ -224,11 +229,7 @@ pub async fn follow_into<S: TypedRelaySocket>(
   });
   let mut replies = stream::select_all(subscriptions);
   let mut stop = pin!(stop);
-  loop {
-    let (index, item) = match future::select(stop.as_mut(), replies.next()).await {
-      Either::Left(((), _)) | Either::Right((None, _)) => break,
-      Either::Right((Some(next), _)) => next,
-    };
+  while let Some((index, item)) = next_or_stop(&mut replies, stop.as_mut()).await {
     let report = &mut reports[index];
     match item {
       Ok(SubscriptionEvent::Event(event)) => report.ingest(store, filters, event, now()),
@@ -239,6 +240,18 @@ pub async fn follow_into<S: TypedRelaySocket>(
     }
   }
   reports
+}
+
+/// Returns the next item of `replies`, or `None` once it ends or `stop`
+/// completes.
+async fn next_or_stop<T>(
+  replies: &mut (impl Stream<Item = T> + Unpin),
+  stop: Pin<&mut impl Future<Output = ()>>,
+) -> Option<T> {
+  match future::select(stop, replies.next()).await {
+    Either::Left(((), _)) => None,
+    Either::Right((next, _)) => next,
+  }
 }
 
 #[cfg(test)]

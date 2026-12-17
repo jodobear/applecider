@@ -27,7 +27,8 @@ usage: cargo run --example profile -- <command> <pubkey> [options]
 
 commands:
   read     print the current profile from imported events
-  fetch    fetch from relays, then print the profile and one report per relay
+  fetch    fetch from relays until each answers or Ctrl-C, then print the
+           profile and one report per relay
   follow   print the profile whenever it changes until Ctrl-C or --seconds,
            then the profile with its relays and one report per relay; a burst
            of updates prints only the latest
@@ -194,7 +195,8 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       ..Filter::default()
     }];
     let (reports, finished) = if args.command == Command::Fetch {
-      let reports = fetch_into(&mut store, &relays, &filters, args.timeout, now()).await;
+      let stop = interrupted();
+      let reports = fetch_into(&mut store, &relays, &filters, args.timeout, now(), stop).await;
       let finished = reports.iter().all(RelayFetch::is_complete);
       (reports, finished)
     } else {
@@ -254,7 +256,7 @@ async fn follow<S: TypedRelaySocket>(
       }
     };
     tokio::select! {
-      Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted"),
+      () = interrupted() => {}
       () = deadline => {}
     }
   };
@@ -266,6 +268,14 @@ async fn follow<S: TypedRelaySocket>(
         println!("{}", profile_json(&args.pubkey, view.current.as_ref(), None));
       }
     }
+  }
+}
+
+/// Completes on the first Ctrl-C, or never if the handler cannot be installed.
+async fn interrupted() {
+  match tokio::signal::ctrl_c().await {
+    Ok(()) => eprintln!("interrupted"),
+    Err(_) => std::future::pending().await,
   }
 }
 
