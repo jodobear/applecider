@@ -73,7 +73,11 @@ impl TypedRelaySocket for ManualSocket {
     Ok(())
   }
 
-  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+  fn send_event(
+    &self,
+    _: Event,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
+  {
     Box::pin(async { Ok(()) })
   }
 

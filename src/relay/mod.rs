@@ -101,7 +101,7 @@ pub use protocol::{
   ClientMessage, DecodedRelayMessage, Nip01Codec, Nip01DecodeError, Nip01EncodeError, ParentSignal,
   PublishAck, PublishError, PublishIndeterminateCause, RawRelaySocket, Relay, RelayCapabilities,
   RelayCapability, RelayConfig, RelayDiagnostic, RelayDiagnosticSource, RelayEvent, RelayMessage,
-  RelayMessageMetadata, RelayMessageSource, RelayOperationError, ReqAdmissionError, ReqEvent,
-  ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket, decode_client_message,
+  RelayMessageMetadata, RelayMessageSource, RelayOperationError, RelaySendError, ReqAdmissionError,
+  ReqEvent, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket, decode_client_message,
   decode_relay_message, decode_relay_message_with_metadata,
 };

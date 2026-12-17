@@ -1038,7 +1038,10 @@ mod tests {
     fn close_req(&self, _: String) -> Result<(), SendError> {
       Ok(())
     }
-    fn send_event(&self, _: crate::Event) -> BoxFuture<'static, Result<(), SendError>> {
+    fn send_event(
+      &self,
+      _: crate::Event,
+    ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
       Box::pin(async { Ok(()) })
     }
     fn capabilities(&self) -> RelayCapabilities {

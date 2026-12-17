@@ -77,6 +77,32 @@ impl<P: ParentSignal> ParentSignal for MultiplexParent<P> {
   }
 }
 
+/// Failure before a write or after delivery can no longer be ruled out.
+#[derive(Clone, Debug)]
+pub enum RelaySendError<P> {
+  /// No outbound value could have reached the peer.
+  Unsent(SendError),
+  /// The peer may have received the value. Preserve the backend cause.
+  Indeterminate(P),
+}
+
+impl<P: fmt::Debug> fmt::Display for RelaySendError<P> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Unsent(error) => error.fmt(f),
+      Self::Indeterminate(cause) => write!(f, "delivery is indeterminate: {cause:?}"),
+    }
+  }
+}
+impl<P: fmt::Debug> std::error::Error for RelaySendError<P> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Unsent(error) => Some(error),
+      Self::Indeterminate(_) => None,
+    }
+  }
+}
+
 /// Frame-bearing client socket accepted by the NIP-01 codec.
 ///
 /// [`Source::events`] must register its receiver before returning, so replies
@@ -91,6 +117,13 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
   fn operation_socket(&self) -> Self {
     self.clone()
   }
+
+  /// Sends one frame, retaining write uncertainty and its typed backend cause.
+  /// Report Unsent only when delivery is ruled out; unknown phase is Indeterminate.
+  fn send_frame(
+    &self,
+    frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), RelaySendError<Self::ParentEvent>>>;
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent>;
 }
@@ -124,6 +157,28 @@ impl RawRelaySocket for ManagedSocket {
 
   fn operation_socket(&self) -> Self {
     self.for_operation()
+  }
+
+  fn send_frame(
+    &self,
+    frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), RelaySendError<Self::ParentEvent>>> {
+    let socket = self.clone();
+    Box::pin(async move {
+      socket
+        .send_tracked(frame)
+        .await
+        .map_err(|failure| match failure {
+          crate::transport::connection::WriteFailure::Unsent(cause) => {
+            RelaySendError::Unsent(cause.into())
+          }
+          crate::transport::connection::WriteFailure::Indeterminate(cause) => {
+            RelaySendError::Indeterminate(ManagedSocketEvent::Connection(
+              crate::transport::connection::terminal_event(cause),
+            ))
+          }
+        })
+    })
   }
 
   fn split_event(event: Self::Event) -> Result<SocketFrame, Self::ParentEvent> {
@@ -523,7 +578,8 @@ pub enum PublishError<P> {
   Transport(P),
   /// The admitted EVENT may have been persisted before transport loss.
   Indeterminate { cause: PublishIndeterminateCause<P> },
-  /// No correlated acknowledgement arrived before the deadline.
+  /// No correlated acknowledgement arrived before the deadline. Delivery may
+  /// already have occurred; this outcome does not authorize a retry.
   Timeout { duration: Duration },
 }
 
@@ -816,8 +872,13 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>>;
   /// Cancels the named subscription without waiting.
   fn close_req(&self, id: String) -> Result<(), SendError>;
-  /// Publishes an event to the backend.
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>>;
+  /// Publishes an event, retaining delivery uncertainty and typed backend cause.
+  /// Unsent requires proof that no write reached the peer. Unknown phase must
+  /// be Indeterminate. Successful write does not imply relay acceptance.
+  fn send_event(
+    &self,
+    event: Event,
+  ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>>;
   /// Describes which NIP-01 terminal signals this backend can prove.
   fn capabilities(&self) -> RelayCapabilities;
   /// Permanently stops this backend.
@@ -883,8 +944,17 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     self.inner.try_send(SocketFrame::Text(raw))
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-    encode_and_send(&self.inner, ClientMessage::Event(event))
+  fn send_event(
+    &self,
+    event: Event,
+  ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
+    let socket = self.inner.clone();
+    Box::pin(async move {
+      let raw = ClientMessage::Event(event)
+        .to_json()
+        .map_err(|error| RelaySendError::Unsent(SendError::Failed(error.to_string())))?;
+      socket.send_frame(SocketFrame::Text(raw)).await
+    })
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -894,19 +964,6 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   fn shutdown(&self) {
     self.inner.shutdown();
   }
-}
-
-fn encode_and_send<S: Duplex<Outbound = SocketFrame>>(
-  socket: &S,
-  message: ClientMessage,
-) -> BoxFuture<'static, Result<(), SendError>> {
-  let socket = socket.clone();
-  Box::pin(async move {
-    let raw = message
-      .to_json()
-      .map_err(|error| SendError::Failed(error.to_string()))?;
-    socket.send(SocketFrame::Text(raw)).await
-  })
 }
 
 impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
@@ -938,8 +995,19 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
     self.inner().close_req(id)
   }
 
-  fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
-    self.inner().send_event(event)
+  fn send_event(
+    &self,
+    event: Event,
+  ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
+    let send = self.inner().send_event(event);
+    Box::pin(async move {
+      send.await.map_err(|error| match error {
+        RelaySendError::Unsent(error) => RelaySendError::Unsent(error),
+        RelaySendError::Indeterminate(parent) => {
+          RelaySendError::Indeterminate(MultiplexParent::Inner(parent))
+        }
+      })
+    })
   }
 
   fn capabilities(&self) -> RelayCapabilities {
@@ -1401,7 +1469,10 @@ impl<S: TypedRelaySocket> Relay<S> {
         operation_socket
           .send_event(event)
           .await
-          .map_err(PublishError::Admission)?;
+          .map_err(|error| match error {
+            RelaySendError::Unsent(error) => PublishError::Admission(error),
+            RelaySendError::Indeterminate(parent) => PublishError::Indeterminate { cause: PublishIndeterminateCause::Transport(parent) },
+          })?;
 
         while let Some(incoming) = events.next().await {
           match incoming {
@@ -1462,7 +1533,12 @@ impl<S: TypedRelaySocket> Relay<S> {
       let mut events = socket.relay_events();
       match socket.send_event(event.clone()).await {
         Ok(()) => yield PublishEvent::Sent { event_id: event_id.clone() },
-        Err(error) => { yield PublishEvent::Error(error.to_string()); return; }
+        Err(RelaySendError::Unsent(error)) => { yield PublishEvent::Error(error.to_string()); return; }
+        Err(RelaySendError::Indeterminate(parent)) => {
+          yield PublishEvent::Parent(parent);
+          yield PublishEvent::Error("publication may have reached the peer".into());
+          return;
+        }
       }
 
       while let Some(incoming) = events.next().await {
@@ -1640,12 +1716,15 @@ mod tests {
         _ => Ok(()),
       }
     }
-    fn send_event(&self, event: Event) -> BoxFuture<'static, Result<(), SendError>> {
+    fn send_event(
+      &self,
+      event: Event,
+    ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
       let fail_publish = self.fail_publish.clone();
       let published = self.published.clone();
       Box::pin(async move {
         if fail_publish.load(Ordering::Relaxed) {
-          return Err(SendError::Stopped);
+          return Err(crate::relay::RelaySendError::Unsent(SendError::Stopped));
         }
         published.lock().unwrap().push(event.id);
         Ok(())

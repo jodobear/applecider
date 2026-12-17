@@ -41,6 +41,8 @@ enum Reply {
   RejectedPublish,
   EoseThenEof,
   DropPublish,
+  FailFlush,
+  FailReady,
 }
 
 impl TransportConnector for Script {
@@ -93,6 +95,11 @@ impl Sink<SocketFrame> for Peer {
   type Error = ConnectionError;
 
   fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    if matches!(self.kind, Reply::FailReady) {
+      return Poll::Ready(Err(ConnectionError::Write(
+        "scripted readiness failure".into(),
+      )));
+    }
     Poll::Ready(Ok(()))
   }
 
@@ -111,11 +118,18 @@ impl Sink<SocketFrame> for Peer {
         Reply::Event => json!(["EVENT", message[1], event()]),
         Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
         Reply::ClosedParams => json!(["CLOSED", message[1], "rate-limited: later", "2500"]),
-        Reply::DropPublish | Reply::AcceptedPublish | Reply::RejectedPublish => {
+        Reply::DropPublish
+        | Reply::FailFlush
+        | Reply::FailReady
+        | Reply::AcceptedPublish
+        | Reply::RejectedPublish => {
           panic!("expected publication")
         }
       },
       "EVENT" => {
+        if matches!(self.kind, Reply::FailFlush) {
+          return Ok(());
+        }
         if matches!(self.kind, Reply::DropPublish) {
           self.ended = true;
           return Ok(());
@@ -146,6 +160,9 @@ impl Sink<SocketFrame> for Peer {
   }
 
   fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    if matches!(self.kind, Reply::FailFlush) {
+      return Poll::Ready(Err(ConnectionError::Write("scripted flush failure".into())));
+    }
     Poll::Ready(Ok(()))
   }
 
@@ -836,4 +853,114 @@ async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
   drop(fresh);
   socket.shutdown();
   driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_flush_after_event_is_indeterminate() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: Duration::ZERO,
+      reply: Reply::FailFlush,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let result = relay.publish_attempt(event()).activate().next().await;
+  assert!(
+    matches!(
+      result,
+      Some(Err(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::Transport(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { ref cause, .. }))
+      })) if **cause == ConnectionError::Write("scripted flush failure".into())
+    ),
+    "{result:?}"
+  );
+  assert_eq!(
+    commands.lock().unwrap().as_slice(),
+    &[json!(["EVENT", event()])]
+  );
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_failure_before_event_is_admission() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: Duration::ZERO,
+      reply: Reply::FailReady,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let result = relay.publish_attempt(event()).activate().next().await;
+  assert!(
+    matches!(result, Some(Err(PublishError::Admission(_)))),
+    "{result:?}"
+  );
+  assert!(commands.lock().unwrap().is_empty());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn multiplex_preserves_failed_flush_transport_cause() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::FailFlush);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(rustic_applesauce::streams::Multiplex::new(Nip01Codec::new(
+    socket.clone(),
+  )));
+  let result = relay.publish_attempt(event()).activate().next().await;
+  assert!(
+    matches!(result, Some(Err(PublishError::Indeterminate { cause: PublishIndeterminateCause::Transport(rustic_applesauce::streams::MultiplexParent::Inner(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))) })) if *cause == ConnectionError::Write("scripted flush failure".into()))
+  );
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_flush_failure_replays_only_under_explicit_policy() {
+  for retries in [0, 1] {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (pool, driver) = RelayPool::new(
+      CountingFactory {
+        reply: Reply::FailFlush,
+        commands: commands.clone(),
+      },
+      PoolConfig::default(),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let relay = pool.relay("wss://example.test/").unwrap();
+    assert_eq!(relay.retry_attempts(), 0);
+    let relay = relay.with_retry_attempts(retries);
+    let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
+    assert!(matches!(publish.next().await,
+      Some(Err(rustic_applesauce::relay::PooledRelayError::Relay(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::Transport(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))
+      }))) if *cause == ConnectionError::Write("scripted flush failure".into())
+    ));
+    assert!(publish.next().await.is_none());
+    assert_eq!(
+      commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f[0] == "EVENT")
+        .count(),
+      1 + retries
+    );
+    pool.shutdown();
+    driver.await.unwrap().unwrap();
+  }
 }

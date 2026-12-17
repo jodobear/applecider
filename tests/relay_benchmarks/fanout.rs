@@ -89,6 +89,19 @@ impl Duplex for RawSocket {
 impl RawRelaySocket for RawSocket {
   type ParentEvent = Parent;
 
+  fn send_frame(
+    &self,
+    frame: SocketFrame,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
+  {
+    let send = self.send(frame);
+    Box::pin(async move {
+      send
+        .await
+        .map_err(rustic_applesauce::relay::RelaySendError::Unsent)
+    })
+  }
+
   fn split_event(event: Parent) -> Result<SocketFrame, Parent> {
     ManagedSocket::split_event(event)
   }
@@ -150,7 +163,11 @@ impl<const ROUTE: bool> TypedRelaySocket for DecodedSocket<ROUTE> {
     Ok(())
   }
 
-  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+  fn send_event(
+    &self,
+    _: Event,
+  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
+  {
     unreachable!("subscription benchmark")
   }
 

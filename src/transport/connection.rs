@@ -547,10 +547,24 @@ impl TransportConnector for TokioWebSocketConnector {
   }
 }
 
+#[derive(Debug)]
+pub(crate) enum WriteFailure {
+  Unsent(LeaseSendError),
+  Indeterminate(LeaseSendError),
+}
+
+impl WriteFailure {
+  fn into_cause(self) -> LeaseSendError {
+    match self {
+      Self::Unsent(error) | Self::Indeterminate(error) => error,
+    }
+  }
+}
+
 enum Command {
   Send {
     frame: SocketFrame,
-    result: oneshot::Sender<Result<Option<SendCleanup>, LeaseSendError>>,
+    result: oneshot::Sender<Result<Option<SendCleanup>, WriteFailure>>,
     cleanup: Option<SendCleanup>,
   },
 }
@@ -616,7 +630,7 @@ impl Session {
   }
 }
 
-fn terminal_event(error: LeaseSendError) -> ConnectionEvent {
+pub(crate) fn terminal_event(error: LeaseSendError) -> ConnectionEvent {
   match error {
     LeaseSendError::DriverStopped => ConnectionEvent::Cancelled,
     error => ConnectionEvent::Disconnected {
@@ -822,6 +836,12 @@ impl ManagedSocket {
     self.shared.state.get()
   }
 
+  pub(crate) async fn send_tracked(&self, frame: SocketFrame) -> Result<(), WriteFailure> {
+    let lease = self.lease();
+    lease.wait_open().await.map_err(WriteFailure::Unsent)?;
+    lease.send_inner(frame, None).await.map(|_| ())
+  }
+
   /// Enqueues a frame for the currently open transport without waiting for its
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
@@ -904,7 +924,7 @@ impl Sender for ManagedSocket {
       lease
         .send_inner(frame, Some(cleanup))
         .await
-        .map_err(map_send_error)
+        .map_err(|error| map_send_error(error.into_cause()))
         .map(|cleanup| cleanup.expect("scoped acknowledgement"))
     })
   }
@@ -976,16 +996,20 @@ impl ConnectionLease {
 
   /// Writes through this lease's finite connection tree.
   pub async fn send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
-    self.send_inner(frame, None).await.map(|_| ())
+    self
+      .send_inner(frame, None)
+      .await
+      .map(|_| ())
+      .map_err(WriteFailure::into_cause)
   }
 
   async fn send_inner(
     &self,
     frame: SocketFrame,
     cleanup: Option<SendCleanup>,
-  ) -> Result<Option<SendCleanup>, LeaseSendError> {
+  ) -> Result<Option<SendCleanup>, WriteFailure> {
     if let SessionState::Ended(error) = self.scope.state.borrow().clone() {
-      return Err(error);
+      return Err(WriteFailure::Unsent(error));
     }
 
     let (result, response) = oneshot::channel();
@@ -994,7 +1018,7 @@ impl ConnectionLease {
       .lock()
       .unwrap()
       .clone()
-      .ok_or(LeaseSendError::NotOpen)?;
+      .ok_or(WriteFailure::Unsent(LeaseSendError::NotOpen))?;
     commands
       .commands
       .send(Command::Send {
@@ -1003,8 +1027,10 @@ impl ConnectionLease {
         cleanup,
       })
       .await
-      .map_err(|_| commands.terminal_error())?;
-    response.await.map_err(|_| commands.terminal_error())?
+      .map_err(|_| WriteFailure::Unsent(commands.terminal_error()))?;
+    response
+      .await
+      .map_err(|_| WriteFailure::Indeterminate(commands.terminal_error()))?
   }
 }
 
@@ -1187,7 +1213,7 @@ enum SocketProgress {
 
 struct InFlightWrite {
   frame: Option<SocketFrame>,
-  result: oneshot::Sender<Result<Option<SendCleanup>, LeaseSendError>>,
+  result: oneshot::Sender<Result<Option<SendCleanup>, WriteFailure>>,
   cleanup: Option<SendCleanup>,
   deadline: Instant,
 }
@@ -1399,12 +1425,17 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   }
   shared.finish(&scope, terminal.clone());
   if let Some(write) = in_flight {
-    let _ = write.result.send(Err(terminal.clone()));
+    let failure = if write.frame.is_some() {
+      WriteFailure::Unsent(terminal.clone())
+    } else {
+      WriteFailure::Indeterminate(terminal.clone())
+    };
+    let _ = write.result.send(Err(failure));
   }
   command_rx.close();
   while let Ok(command) = command_rx.try_recv() {
     let Command::Send { result, .. } = command;
-    let _ = result.send(Err(terminal.clone()));
+    let _ = result.send(Err(WriteFailure::Unsent(terminal.clone())));
   }
   let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
 }
@@ -1426,6 +1457,7 @@ mod runtime_tests {
     Ready(Arc<AtomicBool>),
     FlushAndClose,
     FlushUntil(Arc<AtomicBool>),
+    FailFlushAfter(Arc<AtomicBool>),
     Busy(Arc<(AtomicUsize, AtomicUsize)>),
     Close,
   }
@@ -1519,6 +1551,13 @@ mod runtime_tests {
       match &self.at {
         Block::Flush | Block::FlushAndClose => Poll::Pending,
         Block::FlushUntil(open) if !open.load(Ordering::Acquire) => Poll::Pending,
+        Block::FailFlushAfter(open) => {
+          if open.load(Ordering::Acquire) {
+            Poll::Ready(Err(ConnectionError::Write("released flush failure".into())))
+          } else {
+            Poll::Pending
+          }
+        }
         _ => self.inner.as_mut().poll_flush(cx),
       }
     }
@@ -1685,6 +1724,73 @@ mod runtime_tests {
       tokio::time::advance(Duration::from_secs(5)).await;
       driver.await.unwrap().unwrap();
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn dropped_driver_loses_ack_with_indeterminate_started_write() {
+    let (transport, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::Flush,
+    }))]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let mut sending = Box::pin(socket.send_tracked(SocketFrame::Text("started".into())));
+    assert!(sending.as_mut().now_or_never().is_none());
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("started".into()))
+    );
+    driver.abort();
+    assert!(driver.await.unwrap_err().is_cancelled());
+    assert!(matches!(
+      sending.await,
+      Err(WriteFailure::Indeterminate(LeaseSendError::DriverStopped))
+    ));
+    assert!(peer.outgoing.try_recv().is_err());
+    assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn failed_active_write_is_indeterminate_but_queued_write_is_unsent() {
+    let (transport, mut peer) = fake_transport();
+    let release = Arc::new(AtomicBool::new(false));
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+      inner: transport,
+      at: Block::FailFlushAfter(release.clone()),
+    }))]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let mut first = Box::pin(socket.send_tracked(SocketFrame::Text("first".into())));
+    assert!(first.as_mut().now_or_never().is_none());
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("first".into()))
+    );
+    let mut queued = Box::pin(socket.send_tracked(SocketFrame::Text("queued".into())));
+    assert!(queued.as_mut().now_or_never().is_none());
+    release.store(true, Ordering::Release);
+    peer
+      .incoming
+      .send(Ok(SocketFrame::Text("wake".into())))
+      .unwrap();
+    assert!(
+      matches!(first.await, Err(WriteFailure::Indeterminate(LeaseSendError::Write(ConnectionError::Write(cause)))) if cause == "released flush failure")
+    );
+    assert!(
+      matches!(queued.await, Err(WriteFailure::Unsent(LeaseSendError::Write(ConnectionError::Write(cause)))) if cause == "released flush failure")
+    );
+    assert!(peer.outgoing.try_recv().is_err());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
   }
 
   #[tokio::test(start_paused = true)]
