@@ -4,7 +4,9 @@
 //! Data goes to stdout, one JSON object per line. Diagnostics go to stderr.
 
 use futures_util::StreamExt;
-use rustic_applesauce::client::{FetchEnd, FetchError, RelayFetch, fetch_into, follow_into};
+use rustic_applesauce::client::{
+  FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into,
+};
 use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::profile::ProfileContent;
 use rustic_applesauce::relay::{
@@ -17,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::pin::pin;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,7 +29,8 @@ usage: cargo run --example profile -- <command> <pubkey> [options]
 
 commands:
   read     print the current profile from imported events
-  fetch    fetch from relays, then print the profile and one report per relay
+  fetch    fetch from relays until each answers, its --timeout passes or
+           Ctrl-C, then print the profile and one report per relay
   follow   print the profile whenever it changes until Ctrl-C or --seconds,
            then the profile with its relays and one report per relay; a burst
            of updates prints only the latest
@@ -37,10 +40,17 @@ options:
   --relay=URL      a relay to ask; repeat for more (fetch and follow)
   --timeout=SECS   how long each relay has to answer (fetch; default 10)
   --seconds=SECS   stop after this long (follow)
+  --reconnect=N    reconnect a failed relay up to N times in a row, waiting
+                   1s, then 2s, 4s and so on up to 60s; a relay that comes
+                   back and sends its stored events starts over (follow;
+                   default 0)
 
 pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
-an unreadable file. fetch exits with 2 when a relay did not finish, and follow
-when a relay closed or failed. follow does not reconnect a lost relay.";
+an unreadable file. fetch and follow exit with 2 unless every relay finished:
+for fetch, the relay sent all its stored events; for follow, it did that and
+its subscription was still open at the end. If the reader of stdout goes
+away, for example with | head, the command stops quietly at its next write
+and exits with 0; follow writes only when the profile changes.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -57,6 +67,7 @@ struct Args {
   relays: Vec<String>,
   timeout: Duration,
   seconds: Option<u64>,
+  reconnect: usize,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -78,6 +89,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     relays: Vec::new(),
     timeout: Duration::from_secs(10),
     seconds: None,
+    reconnect: 0,
   };
   let mut given = std::collections::HashSet::new();
   for arg in args {
@@ -100,7 +112,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
       "--relay" if *command != Command::Read => parsed.relays.push(value.to_owned()),
       "--timeout" if *command == Command::Fetch => parsed.timeout = Duration::from_secs(seconds()?),
       "--seconds" if *command == Command::Follow => parsed.seconds = Some(seconds()?),
-      "--relay" | "--timeout" | "--seconds" => {
+      "--reconnect" if *command == Command::Follow => {
+        parsed.reconnect = value
+          .parse()
+          .map_err(|_| format!("{name} needs a whole number"))?;
+      }
+      "--relay" | "--timeout" | "--seconds" | "--reconnect" => {
         return Err(format!("{name} does not apply to this command"));
       }
       _ => return Err(format!("unknown option {name}")),
@@ -152,10 +169,7 @@ async fn main() -> ExitCode {
     }
   }
   match args.command {
-    Command::Read => {
-      print_profile(&store, &args.pubkey);
-      ExitCode::SUCCESS
-    }
+    Command::Read => exit_code(print_profile(&store, &args.pubkey).map(|()| true)),
     Command::Fetch | Command::Follow => online(&args, store, watch).await,
   }
 }
@@ -193,35 +207,20 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       kinds: Some(vec![0]),
       ..Filter::default()
     }];
-    let (reports, finished) = if args.command == Command::Fetch {
-      let reports = fetch_into(&mut store, &relays, &filters, args.timeout, now()).await;
-      let finished = reports.iter().all(RelayFetch::is_complete);
-      (reports, finished)
+    let reports = if args.command == Command::Fetch {
+      let stop = interrupted();
+      Ok(fetch_into(&mut store, &relays, &filters, args.timeout, now(), stop).await)
     } else {
-      let reports = follow(&mut store, &relays, &filters, args, watch).await;
-      let ended = |report: &RelayFetch<_>| {
-        matches!(
-          report.end,
-          Some(FetchEnd::Closed { .. } | FetchEnd::Failed(_))
-        )
-      };
-      let finished = !reports.iter().any(ended);
-      (reports, finished)
+      follow(&mut store, &relays, &filters, args, watch).await
     };
-    print_profile(&store, &args.pubkey);
-    for report in &reports {
-      let mut line = relay_json(report);
-      if args.command == Command::Follow {
-        // Live subscriptions do not report undecodable frames.
-        line["undecodable"] = Value::Null;
+    let written = reports.and_then(|reports| {
+      print_profile(&store, &args.pubkey)?;
+      for report in &reports {
+        emit(&relay_json(report))?;
       }
-      println!("{line}");
-    }
-    if finished {
-      ExitCode::SUCCESS
-    } else {
-      ExitCode::from(2)
-    }
+      Ok(reports.iter().all(RelayFetch::is_complete))
+    });
+    exit_code(written)
   };
 
   pool.shutdown();
@@ -237,14 +236,15 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
 }
 
 /// Follows `relays` until Ctrl-C or `--seconds`, printing the profile each
-/// time it changes, starting with the current one.
+/// time it changes, starting with the current one. Stops early if stdout
+/// cannot be written.
 async fn follow<S: TypedRelaySocket>(
   store: &mut EventStore,
   relays: &[PooledRelay<S>],
   filters: &[Filter],
   args: &Args,
   mut watch: BoxStream<ProfileView>,
-) -> Vec<RelayFetch<FetchError<S>>> {
+) -> io::Result<Vec<RelayFetch<FetchError<S>>>> {
   let seconds = args.seconds;
   let stop = async move {
     let deadline = async {
@@ -254,18 +254,31 @@ async fn follow<S: TypedRelaySocket>(
       }
     };
     tokio::select! {
-      Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted"),
+      () = interrupted() => {}
       () = deadline => {}
     }
   };
-  let mut following = pin!(follow_into(store, relays, filters, now, stop));
+  let reconnect = match args.reconnect {
+    0 => Reconnect::NEVER,
+    attempts => Reconnect::with_backoff(attempts, Duration::from_secs(1), Duration::from_secs(60)),
+  };
+  let following = follow_into(store, relays, filters, reconnect, now, stop);
+  let mut following = pin!(following);
   loop {
     tokio::select! {
-      reports = &mut following => return reports,
+      reports = &mut following => return Ok(reports),
       Some(view) = watch.next() => {
-        println!("{}", profile_json(&args.pubkey, view.current.as_ref(), None));
+        emit(&profile_json(&args.pubkey, view.current.as_ref(), None))?;
       }
     }
+  }
+}
+
+/// Completes on the first Ctrl-C, or never if the handler cannot be installed.
+async fn interrupted() {
+  match tokio::signal::ctrl_c().await {
+    Ok(()) => eprintln!("interrupted"),
+    Err(_) => std::future::pending().await,
   }
 }
 
@@ -343,10 +356,31 @@ fn import(
   Ok(counts)
 }
 
-fn print_profile(store: &EventStore, pubkey: &str) {
+fn print_profile(store: &EventStore, pubkey: &str) -> io::Result<()> {
   let current = store.profile(pubkey).and_then(|slot| slot.current());
   let seen_on = current.and_then(|event| store.seen_on(&event.as_event().id));
-  println!("{}", profile_json(pubkey, current, seen_on));
+  emit(&profile_json(pubkey, current, seen_on))
+}
+
+/// Writes one JSON line to stdout. Stdout flushes at each newline, so a
+/// reader that has gone away shows up here as an error.
+fn emit(line: &Value) -> io::Result<()> {
+  writeln!(io::stdout().lock(), "{line}")
+}
+
+/// The exit code once the output is written: 0 when every relay finished, 2
+/// when one did not. A reader that went away is not an error; any other
+/// write failure is.
+fn exit_code(written: io::Result<bool>) -> ExitCode {
+  match written {
+    Ok(true) => ExitCode::SUCCESS,
+    Ok(false) => ExitCode::from(2),
+    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+    Err(error) => {
+      eprintln!("cannot write output: {error}");
+      ExitCode::from(1)
+    }
+  }
 }
 
 /// One `profile` line. `content` holds the readable profile fields, or
@@ -394,6 +428,8 @@ fn relay_json<E: Display>(report: &RelayFetch<E>) -> Value {
     "id_mismatch": report.id_mismatch,
     "id_mismatch_control": report.id_mismatch_control,
     "undecodable": report.undecodable,
+    "reconnects": report.reconnects,
+    "last_reconnect_error": report.last_reconnect_error.as_ref().map(ToString::to_string),
   });
   if let Some(reason) = reason {
     line["reason"] = json!(reason);
@@ -434,10 +470,8 @@ mod tests {
       args("read abc --import=f").unwrap().import.as_deref(),
       Some("f")
     );
-    assert_eq!(
-      args("follow abc --relay=r --seconds=9").unwrap().seconds,
-      Some(9)
-    );
+    let follow = args("follow abc --relay=r --seconds=9 --reconnect=3").unwrap();
+    assert_eq!((follow.seconds, follow.reconnect), (Some(9), 3));
 
     for bad in [
       "",
@@ -449,6 +483,8 @@ mod tests {
       "read abc --import=f --import=g",
       "fetch abc --relay=r --seconds=3",
       "follow abc --relay=r --timeout=3",
+      "fetch abc --relay=r --reconnect=1",
+      "follow abc --relay=r --reconnect=-1",
       "read abc --colour=red",
       "fetch abc",
       "fetch abc --relay=r --timeout=0",
@@ -511,6 +547,21 @@ mod tests {
     let counts = import(&mut store, file.as_slice(), NOW, |line| warnings.push(line)).unwrap();
     assert_eq!((counts.stored, counts.rejected), (1, 1));
     assert_eq!(warnings, ["line 1: not UTF-8"]);
+  }
+
+  #[test]
+  fn a_closed_stdout_is_a_quiet_success_and_other_write_errors_fail() {
+    let error = |kind| Err(io::Error::from(kind));
+    assert_eq!(exit_code(Ok(true)), ExitCode::SUCCESS);
+    assert_eq!(exit_code(Ok(false)), ExitCode::from(2));
+    assert_eq!(
+      exit_code(error(io::ErrorKind::BrokenPipe)),
+      ExitCode::SUCCESS
+    );
+    assert_eq!(
+      exit_code(error(io::ErrorKind::StorageFull)),
+      ExitCode::from(1)
+    );
   }
 
   #[test]

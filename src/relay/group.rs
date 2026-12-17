@@ -514,6 +514,9 @@ where
   <F::Socket as TypedRelaySocket>::ParentEvent: Send + 'static,
 {
   /// Builds an inert, merged live-subscription operation.
+  ///
+  /// Each member's items pass through tagged with its relay, including
+  /// [`SubscriptionEvent::UndecodableEvent`]. Only events are deduplicated.
   pub fn subscribe(
     &self,
     filters: Vec<Filter>,
@@ -734,6 +737,9 @@ where
   }
 
   /// Builds an inert dynamic live-subscription operation.
+  ///
+  /// Each member's items pass through tagged with its relay, including
+  /// [`SubscriptionEvent::UndecodableEvent`]. Only events are deduplicated.
   pub fn subscribe(
     &self,
     filters: Vec<Filter>,

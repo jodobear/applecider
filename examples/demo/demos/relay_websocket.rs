@@ -81,6 +81,10 @@ pub async fn run(url: Option<String>, seconds: Option<u64>) {
           println!("[sub {at}] EOSE — stored events done, live from here")
         }
         Ok(SubscriptionEvent::Closed { message }) => println!("[sub {at}] CLOSED: {message}"),
+        Ok(SubscriptionEvent::UndecodableEvent(error)) => {
+          println!("[sub {at}] undecodable event: {error}")
+        }
+        Ok(other) => println!("[sub {at}] {other:?}"),
         Err(error) => println!("[sub {at}] unrecoverable: {error}"),
       }
     }

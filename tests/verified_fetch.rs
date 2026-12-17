@@ -1,7 +1,7 @@
 //! Fetching from scripted relays into a store through the public API.
 
 use futures_util::{StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, fetch_into};
+use rustic_applesauce::client::{FetchEnd, Reconnect, fetch_into, follow_into};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
@@ -12,6 +12,7 @@ use rustic_applesauce::streams::{BoxStream, Driver, SendError};
 use rustic_applesauce::{Event, Filter};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::pending;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -206,7 +207,7 @@ async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_part
 
   let timeout = Duration::from_secs(5);
   let started = tokio::time::Instant::now();
-  let reports = fetch_into(&mut store, &relays, &[filter], timeout, NOW).await;
+  let reports = fetch_into(&mut store, &relays, &[filter], timeout, NOW, pending()).await;
   assert_eq!(started.elapsed(), timeout);
 
   let counts: Vec<_> = reports
@@ -243,4 +244,92 @@ async fn fetch_credits_verified_matching_copies_counts_rejections_and_keeps_part
   assert_eq!(seen_on(&store, OLD_41), Vec::<String>::new());
   let current = store.profile(ALICE).unwrap().current().unwrap();
   assert_eq!(current.as_event().id, id(LOW_42));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_counts_undecodable_frames_for_its_own_subscription() {
+  let r1 = "wss://r1.example/";
+  let script = Script {
+    undecodable: 2,
+    events: vec![event(LOW_42)],
+    silent: false,
+  };
+  let scripts = HashMap::from([(r1.to_owned(), script)]);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  let relays = [pool.relay(r1).unwrap()];
+  let mut store = EventStore::new();
+  let filter: Filter =
+    serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap();
+
+  let stop = tokio::time::sleep(Duration::from_secs(1));
+  let reports = follow_into(
+    &mut store,
+    &relays,
+    &[filter],
+    Reconnect::NEVER,
+    || NOW,
+    stop,
+  )
+  .await;
+
+  // The broken frame for another subscription is not counted.
+  let report = &reports[0];
+  assert_eq!((report.accepted, report.undecodable), (1, 2));
+  assert!(report.is_complete());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_fetch_returns_early_and_keeps_what_was_accepted() {
+  let r1 = "wss://r1.example/";
+  let script = Script {
+    undecodable: 0,
+    events: vec![event(LOW_42)],
+    silent: true,
+  };
+  let scripts = HashMap::from([(r1.to_owned(), script)]);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  let relays = [pool.relay(r1).unwrap()];
+  let mut store = EventStore::new();
+  let filter: Filter =
+    serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap();
+
+  let started = tokio::time::Instant::now();
+  let stop = tokio::time::sleep(Duration::from_secs(1));
+  let timeout = Duration::from_secs(5);
+  let reports = fetch_into(&mut store, &relays, &[filter], timeout, NOW, stop).await;
+
+  assert_eq!(started.elapsed(), Duration::from_secs(1));
+  assert_eq!(reports[0].accepted, 1);
+  assert!(reports[0].end.is_none());
+  assert_eq!(seen_on(&store, LOW_42), [r1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_lags_stays_failed_even_if_eose_follows() {
+  let r1 = "wss://r1.example/";
+  let script = Script {
+    undecodable: 0,
+    events: vec![event(LOW_42); 8],
+    silent: false,
+  };
+  let scripts = HashMap::from([(r1.to_owned(), script)]);
+  // A view of two values cannot hold eight events and the EOSE.
+  let config = PoolConfig::default().with_operation_capacity(2);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), config).unwrap();
+  let relays = [pool.relay(r1).unwrap()];
+  let mut store = EventStore::new();
+  let filter: Filter =
+    serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap();
+
+  let timeout = Duration::from_secs(5);
+  let reports = fetch_into(&mut store, &relays, &[filter], timeout, NOW, pending()).await;
+
+  assert!(
+    matches!(
+      reports[0].end,
+      Some(FetchEnd::Failed(PooledRelayError::Lagged { .. }))
+    ),
+    "{:?}",
+    reports[0].end
+  );
 }
