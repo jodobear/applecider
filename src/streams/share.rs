@@ -169,6 +169,10 @@ where
   E: Clone + Send + 'static,
 {
   /// Creates an inert shared cold-source specification.
+  ///
+  /// The first polled view calls `factory`. If `factory` panics, the panic
+  /// reaches that view's poll, views that joined the generation meanwhile end
+  /// without a value, and the next demand calls `factory` again.
   pub fn new<F>(factory: F, config: ShareConfig) -> Result<Self, CapacityError>
   where
     F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
@@ -280,40 +284,25 @@ where
     state.next_id = state.next_id.wrapping_add(1);
     let id = state.next_id;
     let (sender, _) = broadcast::channel(self.inner.config.capacity.get());
-    let receiver = sender.subscribe();
-    let source = (self.inner.factory)();
-    let inner = Arc::clone(&self.inner);
-    let task = tokio::spawn(async move {
-      let mut source = source;
-      while let Some(item) = source.next().await {
-        match item {
-          Ok(value) => Inner::fanout_item(&inner, id, value),
-          Err(error) => {
-            Inner::terminal(&inner, id, Terminal::Error(error));
-            return;
-          }
-        }
-      }
-      Inner::terminal(&inner, id, Terminal::Complete);
-    });
     let terminal = TerminalCell::default();
+    self.state = ViewState::Live {
+      receiver: Some(BroadcastStream::new(sender.subscribe())),
+      pending_replay: None,
+      terminal: Arc::clone(&terminal),
+    };
+    self.lease_generation = Some(id);
     state.generation = Some(Generation {
       id,
       reset_token: 0,
       refs: 1,
       sender: Some(sender),
       latest: None,
-      terminal: Arc::clone(&terminal),
-      source_task: Some(task),
+      terminal,
+      source_task: None,
       reset_task: None,
     });
-    self.state = ViewState::Live {
-      receiver: Some(BroadcastStream::new(receiver)),
-      pending_replay: None,
-      terminal,
-    };
-    self.lease_generation = Some(id);
     drop(state);
+    Inner::start(&self.inner, id);
     (self.inner.on_demand)();
   }
 }
@@ -374,6 +363,33 @@ where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
 {
+  /// Calls the factory for the installed generation `id` without holding the
+  /// state lock, so views can join meanwhile and a panic cannot poison it.
+  fn start(inner: &Arc<Self>, id: u64) {
+    let unwinding = Unstarted { inner, id };
+    let mut source = (inner.factory)();
+    let owned = Arc::clone(inner);
+    let task = tokio::spawn(async move {
+      while let Some(item) = source.next().await {
+        match item {
+          Ok(value) => Inner::fanout_item(&owned, id, value),
+          Err(error) => {
+            Inner::terminal(&owned, id, Terminal::Error(error));
+            return;
+          }
+        }
+      }
+      Inner::terminal(&owned, id, Terminal::Complete);
+    });
+    std::mem::forget(unwinding);
+    let mut state = inner.state.lock().expect("share state poisoned");
+    match state.generation.as_mut().filter(|value| value.id == id) {
+      Some(generation) => generation.source_task = Some(task),
+      // The generation already ended and was reset; nothing may run for it.
+      None => task.abort(),
+    }
+  }
+
   fn fanout_item(inner: &Arc<Self>, id: u64, value: T) {
     let mut state = inner.state.lock().expect("share state poisoned");
     let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
@@ -473,6 +489,26 @@ where
         task.abort();
       }
     }
+  }
+}
+
+/// Removes a generation whose factory or spawn panicked. Views that joined it
+/// see their stream end without a value; the next demand calls the factory
+/// again.
+struct Unstarted<'a, T: Clone + Send + 'static, E: Clone + Send + 'static> {
+  inner: &'a Arc<Inner<T, E>>,
+  id: u64,
+}
+
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for Unstarted<'_, T, E> {
+  fn drop(&mut self) {
+    // The lock is never held across user code, so it is not poisoned here.
+    let removed = self.inner.state.lock().ok().and_then(|mut state| {
+      let current = state.generation.as_ref()?.id == self.id;
+      current.then(|| state.generation.take()).flatten()
+    });
+    // Dropping the sender outside the lock ends the joined views.
+    drop(removed);
   }
 }
 
@@ -607,6 +643,81 @@ mod tests {
     assert_eq!(left, Some(Ok(7)));
     assert_eq!(right, Some(Ok(7)));
     assert_eq!(opens.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn factory_panic_leaves_the_share_restartable() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let shared = Shared::new(
+      move || {
+        assert_ne!(counted.fetch_add(1, Ordering::SeqCst), 0, "factory bug");
+        Box::pin(stream::iter([Ok::<u8, ()>(1)])) as BoxStream<_>
+      },
+      ShareConfig::new(1),
+    )
+    .unwrap();
+    let mut starter = shared.events();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      starter.next().now_or_never()
+    }));
+    assert!(unwound.is_err());
+    drop(starter);
+    assert_eq!(shared.events().next().await, Some(Ok(1u8)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn views_join_while_the_factory_runs_outside_the_lock() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let shared = Shared::new(
+      {
+        let (opens, entered, release) = (opens.clone(), entered.clone(), release.clone());
+        move || {
+          if opens.fetch_add(1, Ordering::SeqCst) == 0 {
+            entered.wait();
+            release.wait();
+          }
+          Box::pin(stream::iter([Ok::<u8, ()>(7)])) as BoxStream<_>
+        }
+      },
+      ShareConfig::new(8).with_ref_count_reset(ResetPolicy::Immediate),
+    )
+    .unwrap();
+    let handle = tokio::runtime::Handle::current();
+    let starter = {
+      let shared = shared.clone();
+      std::thread::spawn(move || handle.block_on(shared.events().next()))
+    };
+    let waiter = Arc::clone(&entered);
+    tokio::task::spawn_blocking(move || waiter.wait())
+      .await
+      .unwrap();
+    // While the factory runs, one view joins and stays; another joins and leaves.
+    let joining = tokio::task::spawn_blocking({
+      let shared = shared.clone();
+      move || {
+        let mut leaving = shared.events();
+        let mut joiner = shared.events();
+        let polled = (joiner.next().now_or_never(), leaving.next().now_or_never());
+        (joiner, polled)
+      }
+    });
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(1), joining).await;
+    tokio::task::spawn_blocking(move || release.wait())
+      .await
+      .unwrap();
+    let (mut joiner, polled) = joined.expect("join blocked on the factory").unwrap();
+    assert_eq!(polled, (None, None));
+    assert_eq!(starter.join().unwrap(), Some(Ok(7u8)));
+    assert_eq!(joiner.next().await, Some(Ok(7)));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    drop(joiner);
+    // Every view left, so the next demand starts a fresh generation.
+    assert_eq!(shared.events().next().await, Some(Ok(7)));
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
   }
 
   #[tokio::test]
