@@ -1,0 +1,360 @@
+//! The implementation plan's profile trace, run step by step against scripted
+//! relays through `fetch_into` and `follow_into`.
+
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
+use rustic_applesauce::client::{FetchEnd, RelayFetch, fetch_into, follow_into};
+use rustic_applesauce::relay::{
+  PoolConfig, PooledRelay, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
+  RelayMessage, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
+};
+use rustic_applesauce::store::{EventStore, ProfileView, StoreChange};
+use rustic_applesauce::streams::{BoxStream, Driver, SendError, StreamError};
+use rustic_applesauce::{Event, Filter};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_stream::wrappers::BroadcastStream;
+
+// The unit-test fixtures, read through the public API. This file uses a subset.
+#[allow(dead_code)]
+#[path = "../src/fixtures.rs"]
+mod fixtures;
+mod event {
+  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+}
+use fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, event, id, verified};
+
+const R1: &str = "wss://r1.example/";
+const R2: &str = "wss://r2.example/";
+
+/// The only parent signal the scripted socket sends: the connection dropped.
+#[derive(Clone, Debug)]
+struct Parent;
+impl rustic_applesauce::relay::ParentSignal for Parent {
+  fn disconnected(&self) -> bool {
+    true
+  }
+}
+
+/// A socket the test drives by hand: it reports each REQ and CLOSE and sends
+/// whatever frames the test pushes.
+#[derive(Clone)]
+struct ManualSocket {
+  replies: broadcast::Sender<RelayEvent<Parent>>,
+  reqs: mpsc::UnboundedSender<String>,
+  closed: Arc<Mutex<Vec<String>>>,
+}
+
+impl TypedRelaySocket for ManualSocket {
+  type ParentEvent = Parent;
+
+  fn relay_events(&self) -> BoxStream<RelayEvent<Parent>> {
+    let replies = BroadcastStream::new(self.replies.subscribe());
+    Box::pin(replies.filter_map(|item| async move { item.ok() }))
+  }
+
+  fn send_req(
+    &self,
+    id: String,
+    _: Vec<Filter>,
+    _: ReqMode,
+  ) -> BoxFuture<'static, Result<(), ReqAdmissionError>> {
+    let _ = self.reqs.send(id);
+    Box::pin(async { Ok(()) })
+  }
+
+  fn close_req(&self, id: String) -> Result<(), SendError> {
+    self.closed.lock().unwrap().push(id);
+    Ok(())
+  }
+
+  fn send_event(&self, _: Event) -> BoxFuture<'static, Result<(), SendError>> {
+    Box::pin(async { Ok(()) })
+  }
+
+  fn capabilities(&self) -> RelayCapabilities {
+    RelayCapabilities::WIRE
+  }
+
+  fn shutdown(&self) {}
+}
+
+struct ManualFactory(HashMap<String, ManualSocket>);
+
+impl RelayFactory for ManualFactory {
+  type Socket = ManualSocket;
+  type Error = Infallible;
+
+  fn create(
+    &self,
+    identity: &RelayIdentity,
+    _: &PoolConfig,
+  ) -> Result<(Relay<ManualSocket>, Driver), Infallible> {
+    let socket = self.0[identity.as_str()].clone();
+    Ok((Relay::new(socket), Box::pin(async { Ok(()) })))
+  }
+}
+
+/// The test's end of one scripted relay.
+struct Remote {
+  replies: broadcast::Sender<RelayEvent<Parent>>,
+  reqs: mpsc::UnboundedReceiver<String>,
+  closed: Arc<Mutex<Vec<String>>>,
+  sub: String,
+}
+
+impl Remote {
+  /// Waits for the next REQ and answers it from now on.
+  async fn accept(&mut self) {
+    self.sub = self.reqs.recv().await.unwrap();
+  }
+
+  fn send(&self, event: Event) {
+    let id = self.sub.clone();
+    let message = RelayMessage::Event { id, event };
+    self.replies.send(RelayEvent::Message(message)).unwrap();
+  }
+
+  fn close(&self, reason: &str) {
+    let message = RelayMessage::Closed {
+      id: self.sub.clone(),
+      message: reason.into(),
+    };
+    self.replies.send(RelayEvent::Message(message)).unwrap();
+  }
+
+  fn disconnect(&self) {
+    self.replies.send(RelayEvent::Parent(Parent)).unwrap();
+  }
+
+  fn eose(&self) {
+    let message = RelayMessage::Eose {
+      id: self.sub.clone(),
+    };
+    self.replies.send(RelayEvent::Message(message)).unwrap();
+  }
+}
+
+/// Builds a pool with one scripted relay per URL.
+fn relays(urls: &[&str]) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+  let mut sockets = HashMap::new();
+  let mut remotes = Vec::new();
+  for url in urls {
+    let (replies, _) = broadcast::channel(16);
+    let (reqs_tx, reqs) = mpsc::unbounded_channel();
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let socket = ManualSocket {
+      replies: replies.clone(),
+      reqs: reqs_tx,
+      closed: Arc::clone(&closed),
+    };
+    sockets.insert((*url).to_owned(), socket);
+    let sub = String::new();
+    remotes.push(Remote {
+      replies,
+      reqs,
+      closed,
+      sub,
+    });
+  }
+  let (pool, _driver) = RelayPool::new(ManualFactory(sockets), PoolConfig::default()).unwrap();
+  let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
+  (pooled, remotes)
+}
+
+fn alice_profiles() -> Filter {
+  serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap()
+}
+
+/// HIGH_42's ID with altered content.
+fn forged_high() -> Event {
+  let mut forged = event(HIGH_42);
+  forged.content = r#"{"name":"mallory"}"#.into();
+  forged
+}
+
+fn current_id(view: &ProfileView) -> String {
+  view.current.as_ref().unwrap().as_event().id.clone()
+}
+
+/// The next store change as (event, newly credited relay, profile changed).
+async fn next_change(
+  changes: &mut BoxStream<Result<StoreChange, StreamError>>,
+) -> (String, Option<String>, bool) {
+  let change = changes.next().await.unwrap().unwrap();
+  let relay = change.relay.map(|relay| relay.as_str().to_owned());
+  (change.id, relay, change.outcome.profile_changed)
+}
+
+fn seen_on(store: &EventStore, json: &str) -> Vec<String> {
+  let relays = store.seen_on(&id(json)).unwrap();
+  relays.iter().map(|r| r.as_str().to_owned()).collect()
+}
+
+fn ends<E>(reports: &[RelayFetch<E>]) -> Vec<(&str, bool, usize, usize)> {
+  reports
+    .iter()
+    .map(|r| (r.relay.as_str(), r.is_complete(), r.invalid, r.unmatched))
+    .collect()
+}
+
+/// Runs the finite trace with `first` and `second` as the two time-42
+/// versions R1 sends, in that order. R2 sends HIGH_42 either way.
+async fn finite_trace(first: &str, second: &str) -> EventStore {
+  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let mut store = EventStore::new();
+  store.insert(verified(OLD_41), None, NOW);
+  let (_, mut changes) = store.changes();
+  let mut watch = store.watch_profile(ALICE).unwrap();
+
+  let opened = watch.next().await.unwrap();
+  assert_eq!(current_id(&opened), id(OLD_41));
+  assert_eq!(
+    store
+      .profile(ALICE)
+      .unwrap()
+      .current()
+      .unwrap()
+      .as_event()
+      .id,
+    id(OLD_41)
+  );
+
+  let timeout = Duration::from_secs(5);
+  let filters = [alice_profiles()];
+  let fetch = fetch_into(&mut store, &pooled, &filters, timeout, NOW);
+  let script = async {
+    let [r1, r2] = &mut remotes[..] else {
+      unreachable!()
+    };
+    r1.accept().await;
+    r2.accept().await;
+
+    // Neither a forged copy of H nor Bob's valid profile changes anything.
+    r1.send(forged_high());
+    r1.send(event(BOB_50));
+    r2.send(event(HIGH_42));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(HIGH_42), Some(R2.into()), true)
+    );
+    assert_eq!(current_id(&watch.next().await.unwrap()), id(HIGH_42));
+
+    r1.send(event(first));
+    let credited = next_change(&mut changes).await;
+    assert_eq!(credited, (id(first), Some(R1.into()), first == LOW_42));
+
+    r1.send(event(second));
+    let credited = next_change(&mut changes).await;
+    assert_eq!(credited, (id(second), Some(R1.into()), second == LOW_42));
+    assert_eq!(current_id(&watch.next().await.unwrap()), id(LOW_42));
+
+    // The older profile adds a sighting but cannot roll the profile back.
+    r2.send(event(OLD_41));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(OLD_41), Some(R2.into()), false)
+    );
+    assert!(watch.next().now_or_never().is_none());
+
+    r1.eose();
+  };
+  let (reports, ()) = tokio::join!(fetch, script);
+
+  assert_eq!(ends(&reports), [(R1, true, 1, 1), (R2, false, 0, 0)]);
+  assert!(matches!(reports[1].end, Some(FetchEnd::Failed(_))));
+  store
+}
+
+#[tokio::test(start_paused = true)]
+async fn finite_trace_converges_in_either_order() {
+  let forward = finite_trace(HIGH_42, LOW_42).await;
+  let reversed = finite_trace(LOW_42, HIGH_42).await;
+  for store in [&forward, &reversed] {
+    let current = store.profile(ALICE).unwrap().current().unwrap();
+    assert_eq!(current.as_event().id, id(LOW_42));
+    assert_eq!(seen_on(store, HIGH_42), [R1, R2]);
+    assert_eq!(seen_on(store, LOW_42), [R1]);
+    assert_eq!(seen_on(store, OLD_41), [R2]);
+    assert_eq!(store.len(), 3);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_advances_after_eose_and_closes_on_stop() {
+  let (pooled, mut remotes) = relays(&[R1]);
+  let mut store = EventStore::new();
+  store.insert(verified(OLD_41), None, NOW);
+  let mut watch = store.watch_profile(ALICE).unwrap();
+  assert_eq!(current_id(&watch.next().await.unwrap()), id(OLD_41));
+
+  let (stop_tx, stop) = oneshot::channel::<()>();
+  let filters = [alice_profiles()];
+  let follow = follow_into(&mut store, &pooled, &filters, || NOW, async {
+    let _ = stop.await;
+  });
+  let script = async {
+    let r1 = &mut remotes[0];
+    r1.accept().await;
+    r1.send(event(HIGH_42));
+    assert_eq!(current_id(&watch.next().await.unwrap()), id(HIGH_42));
+    r1.eose();
+
+    // A signed profile with unreadable content still becomes current.
+    r1.send(event(BROKEN_43));
+    let view = watch.next().await.unwrap();
+    assert_eq!(current_id(&view), id(BROKEN_43));
+    stop_tx.send(()).unwrap();
+  };
+  let (reports, ()) = tokio::join!(follow, script);
+
+  assert_eq!(ends(&reports), [(R1, true, 0, 0)]);
+  assert_eq!(reports[0].accepted, 2);
+  // The pool releases the shared subscription on its own task. Sleeping lets
+  // paused time advance, so the timeout can fire.
+  let closed = async {
+    while remotes[0].closed.lock().unwrap().is_empty() {
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+  };
+  tokio::time::timeout(Duration::from_secs(1), closed)
+    .await
+    .unwrap();
+  assert_eq!(*remotes[0].closed.lock().unwrap(), [remotes[0].sub.clone()]);
+  let slot = store.profile(ALICE).unwrap();
+  assert_eq!(slot.current().unwrap().as_event().id, id(BROKEN_43));
+  assert!(slot.content().unwrap().is_err());
+  assert_eq!(seen_on(&store, BROKEN_43), [R1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_returns_once_every_relay_closed_or_failed() {
+  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let never = std::future::pending();
+  let follow = follow_into(&mut store, &pooled, &filters, || NOW, never);
+  let script = async {
+    let [r1, r2] = &mut remotes[..] else {
+      unreachable!()
+    };
+    r1.accept().await;
+    r2.accept().await;
+    r1.eose();
+    r1.close("rate-limited: slow down");
+    r2.send(event(OLD_41));
+    r2.disconnect();
+  };
+  let (reports, ()) = tokio::join!(follow, script);
+
+  assert_eq!(ends(&reports), [(R1, false, 0, 0), (R2, false, 0, 0)]);
+  assert!(matches!(
+    &reports[0].end,
+    Some(FetchEnd::Closed { message }) if message == "rate-limited: slow down"
+  ));
+  assert!(matches!(reports[1].end, Some(FetchEnd::Failed(_))));
+  assert_eq!(reports[1].accepted, 1);
+  assert_eq!(seen_on(&store, OLD_41), [R2]);
+}
