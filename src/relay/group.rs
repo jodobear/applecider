@@ -161,7 +161,11 @@ impl<F: std::error::Error + 'static, E: std::error::Error + 'static> std::error:
 
 /// A terminal failure owned by the group operation tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GroupOperationError<E = ()> {
+  /// A normalized dynamic membership snapshot exceeds the configured limit.
+  /// No new child starts from the rejected snapshot; the operation ends.
+  TooManyMembers { capacity: usize, actual: usize },
   /// The whole finite operation reached its deadline.
   Timeout { duration: Duration },
   /// The dynamic membership source ended with an observable error.
@@ -173,6 +177,10 @@ pub enum GroupOperationError<E = ()> {
 impl<E: fmt::Display> fmt::Display for GroupOperationError<E> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
+      Self::TooManyMembers { capacity, actual } => write!(
+        f,
+        "group membership has {actual} distinct relays, exceeding capacity {capacity}"
+      ),
       Self::Timeout { duration } => write!(f, "group request timed out after {duration:?}"),
       Self::Membership(error) => write!(f, "group membership failed: {error}"),
       Self::Lagged { missed } => write!(f, "group request lagged and missed {missed} values"),
@@ -1019,7 +1027,10 @@ where
           match update {
             Some(Ok(next)) => {
               let next = next.into_iter().collect::<BTreeSet<_>>();
-              if next.len() > capacity.get() { yield Err(GroupOperationError::Membership(ShareError::Lagged { missed: 0 })); return; }
+              if next.len() > capacity.get() {
+                yield Err(GroupOperationError::TooManyMembers { capacity: capacity.get(), actual: next.len() });
+                return;
+              }
               for relay in current.difference(&next) { merged.remove(relay); }
               for relay in next.difference(&current).cloned() {
                 let child = match pool.relay_identity(relay.clone()) {
