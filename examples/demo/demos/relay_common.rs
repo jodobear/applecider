@@ -83,7 +83,37 @@ pub fn relay_host(relay: &RelayIdentity) -> &str {
   text.strip_suffix('/').unwrap_or(text)
 }
 
+/// Names a relay URL from the command line by host and port alone, since its
+/// path or query can carry an access token.
+pub fn url_host(url: &str) -> String {
+  match url::Url::parse(url) {
+    Ok(url) if url.has_host() => url[url::Position::BeforeHost..url::Position::AfterPort].into(),
+    _ => "an unparsable URL".into(),
+  }
+}
+
 /// Truncates an event id to a readable prefix for log lines.
 pub fn short_id(id: &str) -> &str {
   id.get(..12).unwrap_or(id)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::url_host;
+
+  #[test]
+  fn url_host_drops_credentials_path_and_query() {
+    for (url, expected) in [
+      ("wss://nos.lol", "nos.lol"),
+      (
+        "wss://user:dummy@relay.example:4443/feed?token=SECRET",
+        "relay.example:4443",
+      ),
+      ("wss://relay.example/SECRET/", "relay.example"),
+      ("wss://relay.example/?token=SECRET x\u{1b}", "relay.example"),
+      ("not a URL SECRET", "an unparsable URL"),
+    ] {
+      assert_eq!(url_host(url), expected, "{url}");
+    }
+  }
 }
