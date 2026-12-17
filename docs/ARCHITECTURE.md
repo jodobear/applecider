@@ -54,6 +54,8 @@ Relay identity follows [Applesauce's repeated-slash policy](https://github.com/h
 
 `decode_relay_message_with_metadata` returns `DecodedRelayMessage`, pairing the core message with optional `RelayMessageMetadata`. Unknown EOSE hint strings and OK/CLOSED parameters remain available verbatim. Callers must ignore unknown hint meanings. `decode_relay_message`, `Nip01Codec` and existing operation items expose the core-message projection and omit metadata. Existing message enum fields remain unchanged. Hints do not change finite/live completion or authorize retries, authentication or new destinations.
 
+Managed sessions keep one active write while polling reads, demand, shutdown, idle expiry and stability. A private 30-second deadline starts when the driver dequeues each command and covers sink readiness through flush. Expiry retires that session, resolves active and queued senders, and sends no command to a replacement. Releasing all demand can expire the idle deadline earlier. Teardown remains owned by the driver and bounded by `WebSocketConfig::close_timeout`. These bounds are separate from connect, request and publication deadlines; a failed or timed-out flush does not prove that the peer received nothing.
+
 Pool retry count defaults to zero. Enabling it retries reads and publications, potentially with fresh per-attempt timeout. Keep overall deadline outside retries. Post-admission publication loss can be indeterminate. `PublishAck.accepted == false` means explicit rejection, not transport failure.
 
 ### Broadcast buffer limits
