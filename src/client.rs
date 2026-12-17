@@ -2,9 +2,11 @@
 //! [`EventStore`].
 //!
 //! Each relay runs its own request, finite with [`fetch_into`] or live with
-//! [`follow_into`], so one relay's copy of an ID never hides another's. A candidate must match the request filters and pass
-//! verification before the store sees it; only then is its relay credited.
-//! The caller chooses every destination; nothing here routes or retries.
+//! [`follow_into`], so one relay's copy of an ID never hides another's. A
+//! candidate must match the request filters and pass verification before the
+//! store sees it; only then is its relay credited. The caller chooses every
+//! destination; nothing here routes. Only [`follow_into`] retries, as each
+//! relay handle's retry setting allows.
 
 use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
@@ -31,7 +33,10 @@ pub struct RelayFetch<E> {
   ///
   /// For [`follow_into`] this is the latest of EOSE, CLOSED or failure, or
   /// `None` if none arrived before the stop. `Some(FetchEnd::Eose)` there
-  /// means the subscription was still live after sending its stored events.
+  /// means the subscription was still live after sending its stored events. A
+  /// failure the relay handle's retry recovered from is not reported, so after
+  /// a reconnect `end` can still say EOSE while the new subscription catches
+  /// up.
   pub end: Option<FetchEnd<E>>,
   /// Verified events matching the filters that the store took, including ones
   /// already stored. Later inserts may evict them.
@@ -91,7 +96,8 @@ impl<E> RelayFetch<E> {
   }
 
   /// Returns `true` when the relay confirmed it sent every stored match and,
-  /// for [`follow_into`], did not close or fail afterwards.
+  /// for [`follow_into`], did not close or fail afterwards in a way its retry
+  /// setting did not recover from.
   pub fn is_complete(&self) -> bool {
     matches!(self.end, Some(FetchEnd::Eose))
   }
@@ -190,7 +196,8 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 /// Candidates pass the same checks as in [`fetch_into`]: each must match the
 /// filters and verify before the store sees it and its relay is credited.
 /// Subscriptions stay open past EOSE, so watches on `store` see later events
-/// as they arrive. Each subscription follows its relay handle's retry setting.
+/// as they arrive. Each subscription follows its relay handle's retry setting;
+/// failures a retry recovers from are not reported.
 ///
 /// Returns one report per relay, in the order given, once `stop` completes or
 /// every subscription has ended. Returning drops the subscriptions, which

@@ -3,12 +3,15 @@
 //!
 //! Data goes to stdout, one JSON object per line. Diagnostics go to stderr.
 
-use futures_util::{FutureExt, StreamExt};
-use rustic_applesauce::client::{FetchEnd, RelayFetch, fetch_into, follow_into};
+use futures_util::StreamExt;
+use rustic_applesauce::client::{FetchEnd, FetchError, RelayFetch, fetch_into, follow_into};
 use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::profile::ProfileContent;
-use rustic_applesauce::relay::{PoolConfig, RelayIdentity, RelayPool, WebSocketRelayFactory};
-use rustic_applesauce::store::EventStore;
+use rustic_applesauce::relay::{
+  PoolConfig, PooledRelay, RelayIdentity, RelayPool, TypedRelaySocket, WebSocketRelayFactory,
+};
+use rustic_applesauce::store::{EventStore, ProfileView};
+use rustic_applesauce::streams::BoxStream;
 use rustic_applesauce::{Event, Filter};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -25,7 +28,8 @@ usage: cargo run --example profile -- <command> <pubkey> [options]
 commands:
   read     print the current profile from imported events
   fetch    fetch from relays, then print the profile and one report per relay
-  follow   print the profile and each change until Ctrl-C or --seconds
+  follow   print the profile and each change until Ctrl-C or --seconds, then
+           the profile with its relays and one report per relay
 
 options:
   --import=FILE    import signed events first, one JSON object per line
@@ -33,7 +37,9 @@ options:
   --timeout=SECS   how long each relay has to answer a fetch (default 10)
   --seconds=SECS   stop following after this long
 
-pubkey is lowercase hex. fetch exits with 2 when a relay did not finish.";
+pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
+an unreadable file. fetch exits with 2 when a relay did not finish, and follow
+when a relay closed or failed.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -144,64 +150,78 @@ async fn main() -> ExitCode {
 
 /// Runs a fetch or follow. The host owns the pool driver: it spawns it, stops
 /// the pool when the work ends and waits for the driver to finish.
-async fn online(
-  args: &Args,
-  mut store: EventStore,
-  watch: rustic_applesauce::streams::BoxStream<rustic_applesauce::store::ProfileView>,
-) -> ExitCode {
+async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView>) -> ExitCode {
   let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default())
     .expect("the default pool config is valid");
   let driver = tokio::spawn(driver);
   let mut relays = Vec::new();
   for url in &args.relays {
     match pool.relay(url) {
+      // A follow resubscribes after a lost connection; the socket's backoff
+      // paces the attempts.
+      Ok(relay) if args.command == Command::Follow => {
+        relays.push(relay.with_retry_attempts(usize::MAX))
+      }
       Ok(relay) => relays.push(relay),
-      Err(error) => eprintln!("skipping relay {url}: {error}"),
+      Err(error) => eprintln!("relay {url}: {error}"),
     }
   }
 
-  let filters = [Filter {
-    authors: Some(vec![args.pubkey.clone()]),
-    kinds: Some(vec![0]),
-    ..Filter::default()
-  }];
-  let mut code = ExitCode::SUCCESS;
-  if !relays.is_empty() {
-    let reports = if args.command == Command::Fetch {
+  let code = if relays.len() < args.relays.len() {
+    ExitCode::from(1)
+  } else {
+    let filters = [Filter {
+      authors: Some(vec![args.pubkey.clone()]),
+      kinds: Some(vec![0]),
+      ..Filter::default()
+    }];
+    let (reports, finished) = if args.command == Command::Fetch {
       let reports = fetch_into(&mut store, &relays, &filters, args.timeout, now()).await;
-      print_profile(&store, &args.pubkey);
-      if !reports.iter().all(RelayFetch::is_complete) {
-        code = ExitCode::from(2);
-      }
-      reports
+      let finished = reports.iter().all(RelayFetch::is_complete);
+      (reports, finished)
     } else {
-      follow(&mut store, &relays, &filters, args, watch).await
+      let reports = follow(&mut store, &relays, &filters, args, watch).await;
+      let ended = |report: &RelayFetch<_>| {
+        matches!(
+          report.end,
+          Some(FetchEnd::Closed { .. } | FetchEnd::Failed(_))
+        )
+      };
+      let finished = !reports.iter().any(ended);
+      (reports, finished)
     };
+    print_profile(&store, &args.pubkey);
     for report in &reports {
       println!("{}", relay_json(report));
     }
-  } else {
-    code = ExitCode::from(1);
-  }
+    if finished {
+      ExitCode::SUCCESS
+    } else {
+      ExitCode::from(2)
+    }
+  };
 
   pool.shutdown();
-  match driver.await {
-    Ok(Ok(())) => {}
-    Ok(Err(error)) => eprintln!("pool driver: {error}"),
-    Err(error) => eprintln!("pool driver task: {error}"),
+  tokio::select! {
+    joined = driver => match joined {
+      Ok(Ok(())) => {}
+      Ok(Err(error)) => eprintln!("pool driver: {error}"),
+      Err(error) => eprintln!("pool driver task: {error}"),
+    },
+    _ = tokio::signal::ctrl_c() => eprintln!("interrupted while closing relays"),
   }
   code
 }
 
 /// Follows `relays` until Ctrl-C or `--seconds`, printing the profile each
 /// time it changes, starting with the current one.
-async fn follow<S: rustic_applesauce::relay::TypedRelaySocket>(
+async fn follow<S: TypedRelaySocket>(
   store: &mut EventStore,
-  relays: &[rustic_applesauce::relay::PooledRelay<S>],
+  relays: &[PooledRelay<S>],
   filters: &[Filter],
   args: &Args,
-  mut watch: rustic_applesauce::streams::BoxStream<rustic_applesauce::store::ProfileView>,
-) -> Vec<RelayFetch<rustic_applesauce::client::FetchError<S>>> {
+  mut watch: BoxStream<ProfileView>,
+) -> Vec<RelayFetch<FetchError<S>>> {
   let seconds = args.seconds;
   let stop = async move {
     let deadline = async {
@@ -216,21 +236,14 @@ async fn follow<S: rustic_applesauce::relay::TypedRelaySocket>(
     }
   };
   let mut following = pin!(follow_into(store, relays, filters, now, stop));
-  let reports = loop {
+  loop {
     tokio::select! {
-      reports = &mut following => break reports,
+      reports = &mut following => return reports,
       Some(view) = watch.next() => {
         println!("{}", profile_json(&args.pubkey, view.current.as_ref(), None));
       }
     }
-  };
-  if let Some(Some(view)) = watch.next().now_or_never() {
-    println!(
-      "{}",
-      profile_json(&args.pubkey, view.current.as_ref(), None)
-    );
   }
-  reports
 }
 
 /// What [`import`] did with a file.
@@ -254,7 +267,7 @@ impl Display for Imported {
 
 /// Verifies and inserts each line of `reader` as a local import, which
 /// credits no relay. Blank lines are skipped. `warn` receives one message per
-/// line that was not stored.
+/// rejected or refused line.
 fn import(
   store: &mut EventStore,
   reader: impl BufRead,
@@ -262,12 +275,19 @@ fn import(
   mut warn: impl FnMut(String),
 ) -> std::io::Result<Imported> {
   let mut counts = Imported::default();
-  for (index, line) in reader.lines().enumerate() {
-    let line = line?;
+  for (index, line) in reader.split(b'\n').enumerate() {
+    let number = index + 1;
+    let line = match String::from_utf8(line?) {
+      Ok(line) => line,
+      Err(_) => {
+        counts.rejected += 1;
+        warn(format!("line {number}: not UTF-8"));
+        continue;
+      }
+    };
     if line.trim().is_empty() {
       continue;
     }
-    let number = index + 1;
     let event = match serde_json::from_str::<Event>(&line) {
       Ok(event) => event,
       Err(error) => {
@@ -453,6 +473,16 @@ mod tests {
       assert_eq!(line["id"], id(LOW_42));
       assert_eq!(store.seen_on(&id(LOW_42)).unwrap().len(), 0);
     }
+  }
+
+  #[test]
+  fn a_line_that_is_not_utf8_is_rejected_and_the_rest_imported() {
+    let mut store = EventStore::new();
+    let mut warnings = Vec::new();
+    let file = [b"\xff{}\n".as_slice(), OLD_41.as_bytes()].concat();
+    let counts = import(&mut store, file.as_slice(), NOW, |line| warnings.push(line)).unwrap();
+    assert_eq!((counts.stored, counts.rejected), (1, 1));
+    assert_eq!(warnings, ["line 1: not UTF-8"]);
   }
 
   #[test]
