@@ -140,6 +140,10 @@ impl Remote {
 
 /// Builds a pool with one scripted relay per URL.
 fn relays(urls: &[&str]) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+  relays_with(urls, PoolConfig::default())
+}
+
+fn relays_with(urls: &[&str], config: PoolConfig) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
   let mut sockets = HashMap::new();
   let mut remotes = Vec::new();
   for url in urls {
@@ -160,7 +164,7 @@ fn relays(urls: &[&str]) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
       sub,
     });
   }
-  let (pool, _driver) = RelayPool::new(ManualFactory(sockets), PoolConfig::default()).unwrap();
+  let (pool, _driver) = RelayPool::new(ManualFactory(sockets), config).unwrap();
   let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
   (pooled, remotes)
 }
@@ -419,12 +423,52 @@ async fn follow_reconnects_failed_relays_after_a_delay_but_not_closed_ones() {
   let [r1, r2] = &reports[..] else {
     unreachable!()
   };
-  assert_eq!(r1.reconnects.len(), 4);
+  assert_eq!(r1.reconnects, 4);
+  assert!(r1.last_reconnect_error.is_some());
   assert!(matches!(r1.end, Some(FetchEnd::Failed(_))));
   assert_eq!(r1.accepted, 4);
-  assert!(r2.reconnects.is_empty());
+  assert_eq!(r2.reconnects, 0);
   assert!(matches!(&r2.end, Some(FetchEnd::Closed { .. })));
   assert!(remotes[1].reqs.try_recv().is_err());
   assert_eq!(store.len(), 2);
+  assert_eq!(seen_on(&store, HIGH_42), [R1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lagging_subscription_is_closed_before_its_reconnect() {
+  // A view of two values cannot hold a burst of eight events.
+  let config = PoolConfig::default().with_operation_capacity(2);
+  let (pooled, mut remotes) = relays_with(&[R1], config);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let reconnect = Reconnect::with_backoff(1, second, second);
+  let (stop_tx, stop) = oneshot::channel::<()>();
+  let stop = async {
+    let _ = stop.await;
+  };
+  let follow = follow_into(&mut store, &pooled, &filters, reconnect, || NOW, stop);
+  let script = async {
+    let r1 = &mut remotes[0];
+    r1.accept().await;
+    let lagged = r1.sub.clone();
+    for _ in 0..8 {
+      r1.send(event(OLD_41));
+    }
+    r1.eose();
+    r1.accept().await;
+    // The old subscription was closed, and its EOSE did not count for the
+    // new one.
+    assert_eq!(*r1.closed.lock().unwrap(), [lagged]);
+    r1.send(event(HIGH_42));
+    tokio::time::sleep(second).await;
+    stop_tx.send(()).unwrap();
+  };
+  let (reports, ()) = tokio::join!(follow, script);
+
+  let report = &reports[0];
+  assert_eq!(report.reconnects, 1);
+  assert!(report.end.is_none(), "{:?}", report.end);
+  assert!(remotes[0].reqs.try_recv().is_err());
   assert_eq!(seen_on(&store, HIGH_42), [R1]);
 }

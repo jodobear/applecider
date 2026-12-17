@@ -38,10 +38,12 @@ pub struct RelayFetch<E> {
   /// after sending its stored events. A reconnect starts a new subscription,
   /// so `end` goes back to `None` until it sends EOSE.
   pub end: Option<FetchEnd<E>>,
-  /// The failures [`follow_into`] reconnected after, oldest first. Each one
-  /// ended a subscription, so the list grows by one per reconnect. Always
-  /// empty for [`fetch_into`].
-  pub reconnects: Vec<E>,
+  /// How many times [`follow_into`] reconnected this relay after a failure.
+  /// Always 0 for [`fetch_into`].
+  pub reconnects: usize,
+  /// The failure behind the latest reconnect. Only the latest is kept, so a
+  /// long follow uses bounded memory.
+  pub last_reconnect_error: Option<E>,
   /// Verified events matching the filters that the store took, including ones
   /// already stored. Later inserts may evict them.
   pub accepted: usize,
@@ -96,7 +98,8 @@ impl<E> RelayFetch<E> {
       id_mismatch: 0,
       id_mismatch_control: 0,
       undecodable: 0,
-      reconnects: Vec::new(),
+      reconnects: 0,
+      last_reconnect_error: None,
     }
   }
 
@@ -183,7 +186,7 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   let requests = relays.iter().enumerate().map(|(index, relay)| {
     let relay = relay.clone().with_retry_attempts(0);
     let request = relay.request_with_timeout(filters.to_vec(), timeout);
-    Box::pin(request.activate().map(move |item| (index, item)))
+    Box::pin(until_error(request.activate()).map(move |item| (index, item)))
   });
   let mut replies = stream::select_all(requests);
   let mut stop = pin!(stop);
@@ -202,9 +205,12 @@ pub async fn fetch_into<S: TypedRelaySocket>(
 
 /// When [`follow_into`] opens a new subscription after one fails.
 ///
-/// A failure is a lost connection, a timeout or a subscription that fell
-/// behind; the relay handle's own retry setting does not apply. A relay that
-/// ends the subscription with CLOSED refused it, so it is not reconnected.
+/// Only a failure a new subscription can fix leads to a reconnect: a lost or
+/// refused connection, a timeout, or a subscription that fell behind. A relay
+/// that ends the subscription with CLOSED refused it, and a removed relay, a
+/// shut-down pool or an invalid request fails the same way again, so these
+/// end that relay's part at once. The relay handle's own retry setting does
+/// not apply.
 ///
 /// The policy limits failures in a row. Once a new subscription sends EOSE,
 /// the relay is back, so its count and delay start over. Delays are fixed by
@@ -260,9 +266,9 @@ impl Reconnect {
 /// filters and verify before the store sees it and its relay is credited.
 /// Subscriptions stay open past EOSE, so watches on `store` see later events
 /// as they arrive. When a subscription fails, `reconnect` decides whether to
-/// wait and subscribe again; each failure it reconnects after is kept in
-/// [`RelayFetch::reconnects`]. A relay that sends its stored events again
-/// after a reconnect adds no duplicates to the store.
+/// wait and subscribe again; [`RelayFetch::reconnects`] counts the reconnects.
+/// A relay that sends its stored events again after a reconnect adds no
+/// duplicates to the store.
 ///
 /// Returns one report per relay, in the order given, once `stop` completes or
 /// every subscription has ended with no reconnect left. Returning drops the
@@ -295,7 +301,7 @@ pub async fn follow_into<S: TypedRelaySocket>(
       }
     };
     let subscription = stream::once(wait)
-      .flat_map(move |()| relay.subscribe(filters.clone()).activate())
+      .flat_map(move |()| until_error(relay.subscribe(filters.clone()).activate()))
       .map(move |item| (index, item));
     Box::pin(subscription)
   };
@@ -315,17 +321,51 @@ pub async fn follow_into<S: TypedRelaySocket>(
       Ok(SubscriptionEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
       Ok(SubscriptionEvent::UndecodableEvent(_)) => report.undecodable += 1,
       Err(error) => match reconnect.delay(in_a_row[index]) {
-        Some(delay) => {
+        Some(delay) if worth_reconnecting(&error) => {
           in_a_row[index] += 1;
-          report.reconnects.push(error);
+          report.reconnects += 1;
+          report.last_reconnect_error = Some(error);
           report.end = None;
           replies.push(subscribe(index, delay));
         }
-        None => report.end = Some(FetchEnd::Failed(error)),
+        _ => report.end = Some(FetchEnd::Failed(error)),
       },
     }
   }
   reports
+}
+
+/// Ends `replies` after its first error. A pooled view keeps going after it
+/// falls behind, and a later EOSE must not hide the values it lost.
+fn until_error<T, E>(
+  replies: impl Stream<Item = Result<T, E>>,
+) -> impl Stream<Item = Result<T, E>> {
+  replies.scan(false, |failed, item| {
+    let next = (!*failed).then(|| {
+      *failed = item.is_err();
+      item
+    });
+    future::ready(next)
+  })
+}
+
+/// Returns `true` for a failure a new subscription can fix.
+fn worth_reconnecting<P>(error: &PooledRelayError<RelayOperationError<P>>) -> bool {
+  use RelayOperationError as Operation;
+  match error {
+    PooledRelayError::Lagged { .. } => true,
+    PooledRelayError::Removed
+    | PooledRelayError::PoolShutdown
+    | PooledRelayError::DriverStopped => false,
+    PooledRelayError::Relay(error) => match error {
+      Operation::Admission(_)
+      | Operation::Lagged { .. }
+      | Operation::Transport(_)
+      | Operation::Timeout { .. }
+      | Operation::ReplyViewExhausted => true,
+      Operation::InvalidInput(_) | Operation::CapabilityMissing(_) => false,
+    },
+  }
 }
 
 /// Returns the next item of `replies`, or `None` once it ends or `stop`
@@ -342,7 +382,7 @@ async fn next_or_stop<T>(
 
 #[cfg(test)]
 mod tests {
-  use super::{Reconnect, RelayFetch, has_unlisted_control};
+  use super::{Reconnect, RelayFetch, has_unlisted_control, worth_reconnecting};
   use crate::event::Filter;
   use crate::fixtures::{ALICE, CAROL_50, CAROL_2100, NOTE_60, NOW, OLD_41, event, verified};
   use crate::relay::RelayIdentity;
@@ -361,6 +401,25 @@ mod tests {
     assert_eq!(Reconnect::NEVER.delay(0), None);
     let huge = Reconnect::with_backoff(usize::MAX, second, Duration::MAX);
     assert_eq!(huge.delay(200), Some(second.saturating_mul(u32::MAX)));
+  }
+
+  #[test]
+  fn only_failures_a_new_subscription_can_fix_are_reconnected() {
+    use crate::relay::{PooledRelayError as Pooled, RelayCapability, RelayOperationError as Op};
+    let worth = |error: Pooled<Op<()>>| worth_reconnecting(&error);
+    assert!(worth(Pooled::Lagged { missed: 1 }));
+    assert!(worth(Pooled::Relay(Op::Lagged { missed: 1 })));
+    assert!(worth(Pooled::Relay(Op::Transport(()))));
+    assert!(worth(Pooled::Relay(Op::ReplyViewExhausted)));
+    let timeout = Op::Timeout {
+      duration: Duration::from_secs(1),
+    };
+    assert!(worth(Pooled::Relay(timeout)));
+    assert!(!worth(Pooled::Removed));
+    assert!(!worth(Pooled::PoolShutdown));
+    assert!(!worth(Pooled::DriverStopped));
+    let missing = Op::CapabilityMissing(RelayCapability::Eose);
+    assert!(!worth(Pooled::Relay(missing)));
   }
 
   #[test]

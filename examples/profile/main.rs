@@ -427,7 +427,8 @@ fn relay_json<E: Display>(report: &RelayFetch<E>) -> Value {
     "id_mismatch": report.id_mismatch,
     "id_mismatch_control": report.id_mismatch_control,
     "undecodable": report.undecodable,
-    "reconnects": report.reconnects.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    "reconnects": report.reconnects,
+    "last_reconnect_error": report.last_reconnect_error.as_ref().map(ToString::to_string),
   });
   if let Some(reason) = reason {
     line["reason"] = json!(reason);
