@@ -5,8 +5,8 @@
 //! [`follow_into`], so one relay's copy of an ID never hides another's. A
 //! candidate must match the request filters and pass verification before the
 //! store sees it; only then is its relay credited. The caller chooses every
-//! destination; nothing here routes. Only [`follow_into`] retries, as each
-//! relay handle's retry setting allows.
+//! destination; nothing here routes. Neither retries on its own: only
+//! [`follow_into`] reconnects, and only as the caller's [`Reconnect`] allows.
 
 use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
@@ -29,14 +29,19 @@ pub type FetchError<S> =
 pub struct RelayFetch<E> {
   /// The relay this report covers.
   pub relay: RelayIdentity,
-  /// How the request ended, or `None` if its view ended without a terminal.
+  /// How the request ended, or `None` if it had not ended when the call
+  /// returned.
   ///
-  /// For [`follow_into`] this is the latest of EOSE, CLOSED or failure, or
-  /// `None` if none arrived before the stop. `Some(FetchEnd::Eose)` there
-  /// means the subscription was still live after sending its stored events. A
-  /// failure the relay handle's retry is handling is not reported, so `end`
-  /// keeps saying EOSE while a retry reconnects, keeps failing or catches up.
+  /// For [`follow_into`] this describes the relay's current subscription: the
+  /// latest of EOSE, CLOSED or failure, or `None` if none arrived before the
+  /// stop. `Some(FetchEnd::Eose)` there means the subscription was still live
+  /// after sending its stored events. A reconnect starts a new subscription,
+  /// so `end` goes back to `None` until it sends EOSE.
   pub end: Option<FetchEnd<E>>,
+  /// The failures [`follow_into`] reconnected after, oldest first. Each one
+  /// ended a subscription, so the list grows by one per reconnect. Always
+  /// empty for [`fetch_into`].
+  pub reconnects: Vec<E>,
   /// Verified events matching the filters that the store took, including ones
   /// already stored. Later inserts may evict them.
   pub accepted: usize,
@@ -91,12 +96,13 @@ impl<E> RelayFetch<E> {
       id_mismatch: 0,
       id_mismatch_control: 0,
       undecodable: 0,
+      reconnects: Vec::new(),
     }
   }
 
   /// Returns `true` when `end` is EOSE: the relay confirmed it sent every
-  /// stored match. For [`follow_into`], see [`end`](Self::end) for what a
-  /// retry hides.
+  /// stored match. For [`follow_into`], it also means the subscription was
+  /// still live when the call returned.
   pub fn is_complete(&self) -> bool {
     matches!(self.end, Some(FetchEnd::Eose))
   }
@@ -194,20 +200,75 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   reports
 }
 
+/// When [`follow_into`] opens a new subscription after one fails.
+///
+/// A failure is a lost connection, a timeout or a subscription that fell
+/// behind; the relay handle's own retry setting does not apply. A relay that
+/// ends the subscription with CLOSED refused it, so it is not reconnected.
+///
+/// The policy limits failures in a row. Once a new subscription sends EOSE,
+/// the relay is back, so its count and delay start over. Delays are fixed by
+/// the policy, with no random jitter, so a test can predict every reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reconnect {
+  attempts: usize,
+  first_delay: Duration,
+  max_delay: Duration,
+}
+
+impl Reconnect {
+  /// Never reconnect: a failure ends that relay's part of the follow.
+  pub const NEVER: Self = Self {
+    attempts: 0,
+    first_delay: Duration::ZERO,
+    max_delay: Duration::ZERO,
+  };
+
+  /// Reconnects a relay up to `attempts` times in a row without an EOSE in
+  /// between. The first reconnect waits `first_delay`, and each later one in
+  /// the same run waits twice as long as the one before, up to `max_delay`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `first_delay` is zero or longer than `max_delay`, since a zero
+  /// delay would reconnect a failing relay in a tight loop.
+  pub fn with_backoff(attempts: usize, first_delay: Duration, max_delay: Duration) -> Self {
+    assert!(!first_delay.is_zero(), "reconnect delay must be non-zero");
+    assert!(first_delay <= max_delay, "first delay exceeds the maximum");
+    Self {
+      attempts,
+      first_delay,
+      max_delay,
+    }
+  }
+
+  /// How long to wait before reconnect number `done + 1` in a row, or `None`
+  /// when `done` reconnects have used up the policy.
+  fn delay(&self, done: usize) -> Option<Duration> {
+    if done >= self.attempts {
+      return None;
+    }
+    let factor = 2u32.saturating_pow(u32::try_from(done).unwrap_or(u32::MAX));
+    Some(self.first_delay.saturating_mul(factor).min(self.max_delay))
+  }
+}
+
 /// Subscribes to `filters` on each relay in `relays` and inserts what they
 /// send into `store` until `stop` completes.
 ///
 /// Candidates pass the same checks as in [`fetch_into`]: each must match the
 /// filters and verify before the store sees it and its relay is credited.
 /// Subscriptions stay open past EOSE, so watches on `store` see later events
-/// as they arrive. Each subscription follows its relay handle's retry setting,
-/// and failures a retry handles are not reported; with no retries, a lost
-/// connection ends that relay's subscription and shows in its report.
+/// as they arrive. When a subscription fails, `reconnect` decides whether to
+/// wait and subscribe again; each failure it reconnects after is kept in
+/// [`RelayFetch::reconnects`]. A relay that sends its stored events again
+/// after a reconnect adds no duplicates to the store.
 ///
 /// Returns one report per relay, in the order given, once `stop` completes or
-/// every subscription has ended. Returning drops the subscriptions, which
-/// closes them. The same store bounds as in [`fetch_into`] apply; pin
-/// `authors` or `ids` in `filters` when the relay is untrusted.
+/// every subscription has ended with no reconnect left. Returning drops the
+/// subscriptions, which closes them. The same store bounds as in
+/// [`fetch_into`] apply; pin `authors` or `ids` in `filters` when the relay is
+/// untrusted.
 ///
 /// `now` is called for each event a relay sends and returns the caller's Unix
 /// time in seconds. Profiles dated more than 15 minutes after it are refused and
@@ -216,6 +277,7 @@ pub async fn follow_into<S: TypedRelaySocket>(
   store: &mut EventStore,
   relays: &[PooledRelay<S>],
   filters: &[Filter],
+  reconnect: Reconnect,
   now: impl Fn() -> u64,
   stop: impl Future<Output = ()>,
 ) -> Vec<RelayFetch<FetchError<S>>> {
@@ -223,20 +285,44 @@ pub async fn follow_into<S: TypedRelaySocket>(
     .iter()
     .map(|relay| RelayFetch::new(relay.identity().clone()))
     .collect();
-  let subscriptions = relays.iter().enumerate().map(|(index, relay)| {
-    let subscription = relay.subscribe(filters.to_vec());
-    Box::pin(subscription.activate().map(move |item| (index, item)))
-  });
-  let mut replies = stream::select_all(subscriptions);
+  // A subscription to relay `index` that opens after `delay`.
+  let subscribe = |index: usize, delay: Duration| {
+    let relay = relays[index].clone().with_retry_attempts(0);
+    let filters = filters.to_vec();
+    let wait = async move {
+      if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+      }
+    };
+    let subscription = stream::once(wait)
+      .flat_map(move |()| relay.subscribe(filters.clone()).activate())
+      .map(move |item| (index, item));
+    Box::pin(subscription)
+  };
+  let mut replies =
+    stream::select_all((0..relays.len()).map(|index| subscribe(index, Duration::ZERO)));
+  // Reconnects since each relay's last EOSE.
+  let mut in_a_row = vec![0; relays.len()];
   let mut stop = pin!(stop);
   while let Some((index, item)) = next_or_stop(&mut replies, stop.as_mut()).await {
     let report = &mut reports[index];
     match item {
       Ok(SubscriptionEvent::Event(event)) => report.ingest(store, filters, event, now()),
-      Ok(SubscriptionEvent::Eose) => report.end = Some(FetchEnd::Eose),
+      Ok(SubscriptionEvent::Eose) => {
+        report.end = Some(FetchEnd::Eose);
+        in_a_row[index] = 0;
+      }
       Ok(SubscriptionEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
       Ok(SubscriptionEvent::UndecodableEvent(_)) => report.undecodable += 1,
-      Err(error) => report.end = Some(FetchEnd::Failed(error)),
+      Err(error) => match reconnect.delay(in_a_row[index]) {
+        Some(delay) => {
+          in_a_row[index] += 1;
+          report.reconnects.push(error);
+          report.end = None;
+          replies.push(subscribe(index, delay));
+        }
+        None => report.end = Some(FetchEnd::Failed(error)),
+      },
     }
   }
   reports
@@ -256,12 +342,32 @@ async fn next_or_stop<T>(
 
 #[cfg(test)]
 mod tests {
-  use super::{RelayFetch, has_unlisted_control};
+  use super::{Reconnect, RelayFetch, has_unlisted_control};
   use crate::event::Filter;
   use crate::fixtures::{ALICE, CAROL_50, CAROL_2100, NOTE_60, NOW, OLD_41, event, verified};
   use crate::relay::RelayIdentity;
   use crate::store::EventStore;
   use crate::streams::Capacity;
+  use std::time::Duration;
+
+  #[test]
+  fn reconnect_delays_double_up_to_the_maximum_then_run_out() {
+    let second = Duration::from_secs(1);
+    let policy = Reconnect::with_backoff(5, second, 5 * second);
+    let delays: Vec<_> = (0..6).map(|done| policy.delay(done)).collect();
+    let expected = [1, 2, 4, 5, 5].map(|secs| Some(secs * second));
+    assert_eq!(delays[..5], expected);
+    assert_eq!(delays[5], None);
+    assert_eq!(Reconnect::NEVER.delay(0), None);
+    let huge = Reconnect::with_backoff(usize::MAX, second, Duration::MAX);
+    assert_eq!(huge.delay(200), Some(second.saturating_mul(u32::MAX)));
+  }
+
+  #[test]
+  #[should_panic(expected = "reconnect delay must be non-zero")]
+  fn a_zero_reconnect_delay_is_refused() {
+    Reconnect::with_backoff(1, Duration::ZERO, Duration::ZERO);
+  }
 
   #[test]
   fn only_control_characters_nip01_does_not_escape_count() {

@@ -2,7 +2,7 @@
 //! relays through `fetch_into` and `follow_into`.
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, RelayFetch, fetch_into, follow_into};
+use rustic_applesauce::client::{FetchEnd, Reconnect, RelayFetch, fetch_into, follow_into};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelay, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
@@ -293,9 +293,16 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
 
   let (stop_tx, stop) = oneshot::channel::<()>();
   let filters = [alice_profiles()];
-  let follow = follow_into(&mut store, &pooled, &filters, || NOW, async {
-    let _ = stop.await;
-  });
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::NEVER,
+    || NOW,
+    async {
+      let _ = stop.await;
+    },
+  );
   let script = async {
     let r1 = &mut remotes[0];
     r1.accept().await;
@@ -335,7 +342,14 @@ async fn follow_returns_once_every_relay_closed_or_failed() {
   let (pooled, mut remotes) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
-  let follow = follow_into(&mut store, &pooled, &filters, || NOW, pending());
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::NEVER,
+    || NOW,
+    pending(),
+  );
   let script = async {
     let [r1, r2] = &mut remotes[..] else {
       unreachable!()
@@ -357,4 +371,60 @@ async fn follow_returns_once_every_relay_closed_or_failed() {
   assert!(matches!(reports[1].end, Some(FetchEnd::Failed(_))));
   assert_eq!(reports[1].accepted, 1);
   assert_eq!(seen_on(&store, OLD_41), [R2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_reconnects_failed_relays_after_a_delay_but_not_closed_ones() {
+  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let mut store = EventStore::new();
+  let filters = [alice_profiles()];
+  let second = Duration::from_secs(1);
+  let reconnect = Reconnect::with_backoff(2, second, 10 * second);
+  let follow = follow_into(&mut store, &pooled, &filters, reconnect, || NOW, pending());
+  let script = async {
+    let [r1, r2] = &mut remotes[..] else {
+      unreachable!()
+    };
+    r1.accept().await;
+    r2.accept().await;
+    r2.close("blocked: not allowed");
+
+    // Waits for R1's next REQ and returns how long it took.
+    async fn reconnected(r1: &mut Remote) -> Duration {
+      let lost = tokio::time::Instant::now();
+      let first = r1.sub.clone();
+      r1.accept().await;
+      assert_ne!(r1.sub, first);
+      lost.elapsed()
+    }
+
+    // Three outages, more than the budget of two. Each one ends with an EOSE
+    // on the new subscription, so the count and the delay start over.
+    for _ in 0..3 {
+      r1.send(event(OLD_41));
+      r1.eose();
+      r1.disconnect();
+      assert_eq!(reconnected(r1).await, second);
+    }
+    // Failures in a row with no EOSE double the delay, then use up the
+    // budget.
+    r1.send(event(HIGH_42));
+    r1.disconnect();
+    assert_eq!(reconnected(r1).await, 2 * second);
+    r1.disconnect();
+  };
+  let (reports, ()) = tokio::join!(follow, script);
+
+  // R1 reconnected four times and then failed; R2 refused and was left alone.
+  let [r1, r2] = &reports[..] else {
+    unreachable!()
+  };
+  assert_eq!(r1.reconnects.len(), 4);
+  assert!(matches!(r1.end, Some(FetchEnd::Failed(_))));
+  assert_eq!(r1.accepted, 4);
+  assert!(r2.reconnects.is_empty());
+  assert!(matches!(&r2.end, Some(FetchEnd::Closed { .. })));
+  assert!(remotes[1].reqs.try_recv().is_err());
+  assert_eq!(store.len(), 2);
+  assert_eq!(seen_on(&store, HIGH_42), [R1]);
 }

@@ -1,7 +1,7 @@
 //! Fetching from scripted relays into a store through the public API.
 
 use futures_util::{StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, fetch_into, follow_into};
+use rustic_applesauce::client::{FetchEnd, Reconnect, fetch_into, follow_into};
 use rustic_applesauce::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
@@ -262,7 +262,15 @@ async fn follow_counts_undecodable_frames_for_its_own_subscription() {
     serde_json::from_value(serde_json::json!({ "authors": [ALICE], "kinds": [0] })).unwrap();
 
   let stop = tokio::time::sleep(Duration::from_secs(1));
-  let reports = follow_into(&mut store, &relays, &[filter], || NOW, stop).await;
+  let reports = follow_into(
+    &mut store,
+    &relays,
+    &[filter],
+    Reconnect::NEVER,
+    || NOW,
+    stop,
+  )
+  .await;
 
   // The broken frame for another subscription is not counted.
   let report = &reports[0];

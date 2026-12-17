@@ -29,9 +29,10 @@ cargo run --locked --example demo -- relay-websocket wss://nos.lol --seconds=10
 # Discover NIP-66 relays, request across five selected relays.
 cargo run --locked --example demo -- relay-group wss://relay.nostr.watch --count=5
 
-# Fetch one author's profile from two relays, then follow it for a minute.
+# Fetch one author's profile from two relays, then follow it for a minute,
+# reconnecting a lost relay up to three times in a row.
 cargo run --locked --example profile -- fetch <pubkey> --relay=wss://nos.lol --relay=wss://relay.damus.io
-cargo run --locked --example profile -- follow <pubkey> --relay=wss://nos.lol --seconds=60
+cargo run --locked --example profile -- follow <pubkey> --relay=wss://nos.lol --seconds=60 --reconnect=3
 
 # Generate local API reference.
 cargo doc --locked --no-deps --open

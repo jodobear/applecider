@@ -4,7 +4,9 @@
 //! Data goes to stdout, one JSON object per line. Diagnostics go to stderr.
 
 use futures_util::StreamExt;
-use rustic_applesauce::client::{FetchEnd, FetchError, RelayFetch, fetch_into, follow_into};
+use rustic_applesauce::client::{
+  FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into,
+};
 use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::profile::ProfileContent;
 use rustic_applesauce::relay::{
@@ -38,10 +40,14 @@ options:
   --relay=URL      a relay to ask; repeat for more (fetch and follow)
   --timeout=SECS   how long each relay has to answer (fetch; default 10)
   --seconds=SECS   stop after this long (follow)
+  --reconnect=N    reconnect a failed relay up to N times in a row, waiting
+                   1s, then 2s, 4s and so on up to 60s; a relay that comes
+                   back and sends its stored events starts over (follow;
+                   default 0)
 
 pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
 an unreadable file. fetch exits with 2 when a relay did not finish, and follow
-when a relay closed or failed. follow does not reconnect a lost relay.";
+when a relay closed or failed.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -58,6 +64,7 @@ struct Args {
   relays: Vec<String>,
   timeout: Duration,
   seconds: Option<u64>,
+  reconnect: usize,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -79,6 +86,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     relays: Vec::new(),
     timeout: Duration::from_secs(10),
     seconds: None,
+    reconnect: 0,
   };
   let mut given = std::collections::HashSet::new();
   for arg in args {
@@ -101,7 +109,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
       "--relay" if *command != Command::Read => parsed.relays.push(value.to_owned()),
       "--timeout" if *command == Command::Fetch => parsed.timeout = Duration::from_secs(seconds()?),
       "--seconds" if *command == Command::Follow => parsed.seconds = Some(seconds()?),
-      "--relay" | "--timeout" | "--seconds" => {
+      "--reconnect" if *command == Command::Follow => {
+        parsed.reconnect = value
+          .parse()
+          .map_err(|_| format!("{name} needs a whole number"))?;
+      }
+      "--relay" | "--timeout" | "--seconds" | "--reconnect" => {
         return Err(format!("{name} does not apply to this command"));
       }
       _ => return Err(format!("unknown option {name}")),
@@ -260,7 +273,12 @@ async fn follow<S: TypedRelaySocket>(
       () = deadline => {}
     }
   };
-  let mut following = pin!(follow_into(store, relays, filters, now, stop));
+  let reconnect = match args.reconnect {
+    0 => Reconnect::NEVER,
+    attempts => Reconnect::with_backoff(attempts, Duration::from_secs(1), Duration::from_secs(60)),
+  };
+  let following = follow_into(store, relays, filters, reconnect, now, stop);
+  let mut following = pin!(following);
   loop {
     tokio::select! {
       reports = &mut following => return reports,
@@ -404,6 +422,7 @@ fn relay_json<E: Display>(report: &RelayFetch<E>) -> Value {
     "id_mismatch": report.id_mismatch,
     "id_mismatch_control": report.id_mismatch_control,
     "undecodable": report.undecodable,
+    "reconnects": report.reconnects.iter().map(ToString::to_string).collect::<Vec<_>>(),
   });
   if let Some(reason) = reason {
     line["reason"] = json!(reason);
@@ -444,10 +463,8 @@ mod tests {
       args("read abc --import=f").unwrap().import.as_deref(),
       Some("f")
     );
-    assert_eq!(
-      args("follow abc --relay=r --seconds=9").unwrap().seconds,
-      Some(9)
-    );
+    let follow = args("follow abc --relay=r --seconds=9 --reconnect=3").unwrap();
+    assert_eq!((follow.seconds, follow.reconnect), (Some(9), 3));
 
     for bad in [
       "",
@@ -459,6 +476,8 @@ mod tests {
       "read abc --import=f --import=g",
       "fetch abc --relay=r --seconds=3",
       "follow abc --relay=r --timeout=3",
+      "fetch abc --relay=r --reconnect=1",
+      "follow abc --relay=r --reconnect=-1",
       "read abc --colour=red",
       "fetch abc",
       "fetch abc --relay=r --timeout=0",
