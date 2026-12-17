@@ -312,10 +312,11 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
 
   assert_eq!(ends(&reports), [(R1, true, 0, 0)]);
   assert_eq!(reports[0].accepted, 2);
-  // The pool releases the shared subscription on its own task.
+  // The pool releases the shared subscription on its own task. Sleeping lets
+  // paused time advance, so the timeout can fire.
   let closed = async {
     while remotes[0].closed.lock().unwrap().is_empty() {
-      tokio::task::yield_now().await;
+      tokio::time::sleep(Duration::from_millis(1)).await;
     }
   };
   tokio::time::timeout(Duration::from_secs(1), closed)

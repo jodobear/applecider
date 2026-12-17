@@ -28,8 +28,9 @@ usage: cargo run --example profile -- <command> <pubkey> [options]
 commands:
   read     print the current profile from imported events
   fetch    fetch from relays, then print the profile and one report per relay
-  follow   print the profile and each change until Ctrl-C or --seconds, then
-           the profile with its relays and one report per relay
+  follow   print the profile whenever it changes until Ctrl-C or --seconds,
+           then the profile with its relays and one report per relay; a burst
+           of updates prints only the latest
 
 options:
   --import=FILE    import signed events first, one JSON object per line
@@ -67,6 +68,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     None => return Err("missing command".into()),
   };
   let pubkey = args.next().ok_or("missing pubkey")?;
+  if pubkey.starts_with("--") {
+    return Err("the pubkey comes before the options".into());
+  }
   let mut parsed = Args {
     command,
     pubkey,
@@ -75,6 +79,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     timeout: Duration::from_secs(10),
     seconds: None,
   };
+  let mut given = std::collections::HashSet::new();
   for arg in args {
     let (name, value) = arg
       .split_once('=')
@@ -86,6 +91,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         .filter(|&seconds| seconds > 0)
         .ok_or_else(|| format!("{name} needs a positive whole number of seconds"))
     };
+    if name != "--relay" && !given.insert(name.to_owned()) {
+      return Err(format!("{name} given twice"));
+    }
     let command = &parsed.command;
     match name {
       "--import" => parsed.import = Some(value.to_owned()),
@@ -202,7 +210,12 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
     };
     print_profile(&store, &args.pubkey);
     for report in &reports {
-      println!("{}", relay_json(report));
+      let mut line = relay_json(report);
+      if args.command == Command::Follow {
+        // Live subscriptions do not report undecodable frames.
+        line["undecodable"] = Value::Null;
+      }
+      println!("{line}");
     }
     if finished {
       ExitCode::SUCCESS
@@ -432,6 +445,8 @@ mod tests {
       "read",
       "read abc --import",
       "read abc --relay=r",
+      "read --import=f abc",
+      "read abc --import=f --import=g",
       "fetch abc --relay=r --seconds=3",
       "follow abc --relay=r --timeout=3",
       "read abc --colour=red",
