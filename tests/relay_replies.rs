@@ -31,6 +31,9 @@ mod event {
 
 const LIMIT: Duration = Duration::from_secs(2);
 
+#[path = "relay_replies/backfill.rs"]
+mod backfill;
+
 #[tokio::test]
 async fn invalid_subscription_ids_never_reach_managed_transport() {
   use applecider::relay::{ReqAdmissionError, ReqMode, TypedRelaySocket};
