@@ -71,6 +71,7 @@ use crate::store::{EventStore, ProfileView, Timeline};
 use crate::streams::{BoxStream, Capacity, Shutdown};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::fmt;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -110,7 +111,8 @@ impl std::error::Error for ReadError {
 }
 
 /// A lease on one live request. Clone to share it. Dropping the last
-/// lease wakes the driver to cancel the request, even when admission is full.
+/// lease frees its read slot at once and wakes the driver to cancel the
+/// request, even when admission is full. No relay acknowledgement is awaited.
 #[derive(Clone)]
 #[must_use]
 pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
@@ -162,8 +164,9 @@ where
   /// Returns a handle and a driver that owns the store. Poll the driver
   /// alongside calls, then await it to recover the store. The driver stops
   /// on shutdown or when all clients and local timeline streams are gone.
-  /// Keep a client alive while using a live lease. `max_reads` bounds active
-  /// relay operations. Up to 32 commands may wait for admission.
+  /// Keep a client alive while using a live lease. `max_reads` bounds reads
+  /// that still have a lease. Further starts fail with [`ReadError::Busy`].
+  /// Up to 32 commands may wait for admission.
   pub fn open(
     store: EventStore,
     max_reads: Capacity,
@@ -327,7 +330,7 @@ where
       oldest: None,
     });
     let read = Active {
-      status,
+      status: Arc::new(status),
       replies,
       filter,
       mode,
@@ -338,7 +341,7 @@ where
 }
 
 struct Active<E> {
-  status: watch::Sender<ReadStatus<E>>,
+  status: Arc<watch::Sender<ReadStatus<E>>>,
   replies: BoxStream<Result<SubscriptionEvent, E>>,
   filter: Filter,
   mode: ReqMode,
@@ -406,6 +409,8 @@ async fn drive<E: Clone>(
   stop: Shutdown,
 ) -> EventStore {
   let mut active = FuturesUnordered::new();
+  let mut leases: Vec<Weak<watch::Sender<ReadStatus<E>>>> = Vec::new();
+  let reads = max_reads.get();
   while !stop.is_shutdown() {
     // A hot scripted transport can be ready on every poll. Give sibling
     // tasks a turn even if the transport never touches a Tokio resource.
@@ -426,25 +431,52 @@ async fn drive<E: Clone>(
           }
         }
         Some(Command::Start(read, reply)) => {
-          if active.len() >= max_reads.get() {
+          if reply.is_closed() {
+            continue;
+          }
+          // Count leases, not pending futures: a read whose last lease was
+          // just dropped frees its slot before the driver polls it again.
+          leases.retain(|lease| lease.upgrade().is_some_and(|s| !s.is_closed()));
+          if leases.len() >= reads {
             let _ = reply.send(Err(ReadError::Busy));
           } else if reply.send(Ok(())).is_ok() {
+            // Keep unreaped reads below the cap. Each has no lease and was
+            // woken when its lease dropped, so this wait ends promptly.
+            while active.len().saturating_sub(leases.len()) >= reads {
+              if let Some(stale) = active.next().await
+                && let Some(read) = step(stale, &mut store, &now, &revision)
+              {
+                active.push(read.next());
+              }
+            }
+            leases.push(Arc::downgrade(&read.status));
             active.push(read.next());
           }
         }
       },
-      result = active.next(), if !active.is_empty() => {
-        if let Some(Some((read, item))) = result {
-          let before = store.revision();
-          if read.apply(item, &mut store, &now) {
-            active.push(read.next());
-          }
-          if before != store.revision() {
-            revision.send_replace(store.revision());
-          }
+      Some(result) = active.next(), if !active.is_empty() => {
+        if let Some(read) = step(result, &mut store, &now, &revision) {
+          active.push(read.next());
         }
       }
     }
   }
   store
+}
+
+/// Apply one reply and return the read if it stays open. `None` means the
+/// last lease was dropped.
+fn step<E: Clone>(
+  result: Option<(Active<E>, Result<SubscriptionEvent, E>)>,
+  store: &mut EventStore,
+  now: &impl Fn() -> u64,
+  revision: &watch::Sender<u64>,
+) -> Option<Active<E>> {
+  let (read, item) = result?;
+  let before = store.revision();
+  let keep = read.apply(item, store, now);
+  if before != store.revision() {
+    revision.send_replace(store.revision());
+  }
+  keep.then_some(read)
 }
