@@ -50,6 +50,16 @@ PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --i
 
 Readers drain stdout/stderr concurrently. REQ, output and reader-completion barriers coordinate peers; wall-clock deadlines bound process cases. Child guards kill and reap on failure. Tests observe socket closure/EOF and process exit. Application CLOSE remains best-effort during whole-pool shutdown; these tests do not require every queued CLOSE to flush. No public relay or nested Cargo build.
 
+## Lease acquire/release
+
+```sh
+cargo test --locked --release --lib transport::connection::tests::bench_open_socket_lease_cycles -- --ignored --exact --nocapture --test-threads=1
+```
+
+This ignored native test opens one loopback WebSocket through the real socket driver and holds a sibling lease. After one warmup batch, it prints nine samples of 10,000 lease acquire/drop cycles. Setup, peer probes, counter assertions and joined shutdown stay outside the cycle timings. The current-thread runtime does not poll the driver concurrently inside the timed loops. Results cover this lease workload, without measuring network throughput or multithread contention.
+
+For comparisons, preserve separate source snapshots, release targets and binary hashes. Run the same fixture serially on the same host and CPU affinity; retain all samples, setup/teardown times, medians, ranges and IQR. Alternate baseline/candidate order to expose order effects. The test has no speed threshold.
+
 ## Relay comparisons
 
 Both optimizations remain deferred. The [benchmark target](../tests/relay_benchmarks/main.rs) keeps the alternatives outside the library. Ordinary tests check agreement and delivery without timing thresholds. Run both timing tests serially with
