@@ -4,7 +4,7 @@ Protocol/porting cases for Applecider. [Architecture](ARCHITECTURE.md) owns curr
 
 ## Evidence and scope
 
-Pinned references: [Applesauce 6642bf39](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517), [Rustic f026dca](https://github.com/hzrd149/rustic-applesauce/tree/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9), [NIPs 8efedb12](https://github.com/nostr-protocol/nips/tree/8efedb126340e6e04fe23f79ce733ad525e3e9dc). Source/test links describe those revisions, not current upstream guarantees. Check applicable spec revision and extension status before adopting behavior.
+Pinned references: [Applesauce 6642bf39](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517), [Rustic Applesauce f026dca](https://github.com/hzrd149/rustic-applesauce/tree/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9), [NIPs 8efedb12](https://github.com/nostr-protocol/nips/tree/8efedb126340e6e04fe23f79ce733ad525e3e9dc). Source/test links describe those revisions, not current upstream guarantees. Check applicable spec revision and extension status before adopting behavior.
 
 Historical probes ran selected TypeScript helper bodies, not full suite. Reported Rust experiments used scripted native peers. Neither supplies live-relay, browser, Android, performance or security certification. Curation checked current Rust source; historical experiments not rerun here. Proposed tests remain proposed. Optional wire-profile cases require future opt-in support; current implementation uses JSON only. Temporary harnesses/logs stay outside repo.
 

@@ -1,6 +1,6 @@
 # Evidence for concurrent reads
 
-Scratch experiments on Rustic `bb443fb` and [Applesauce `6642bf39`](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517). Use [the proposed design](CONCURRENT-READS.md) for implementation. These experiments expose internal methods for testing. They ship no new interface. The Rust lab ran 237 unit tests and 27 integration tests successfully. One manual benchmark stayed ignored.
+These experiments compared the Rust fork at `bb443fb`, before the Applecider rename, with [Applesauce `6642bf39`](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517). Use [the proposed design](CONCURRENT-READS.md) for implementation. These experiments expose internal methods for testing. They ship no new interface. The Rust lab ran 237 unit tests and 27 integration tests successfully. One manual benchmark stayed ignored.
 
 ## Ownership
 

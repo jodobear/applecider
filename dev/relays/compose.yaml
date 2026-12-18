@@ -1,7 +1,7 @@
 # Local relays for tests: two relay implementations and a proxy that can cut
 # or slow their connections. See docs/TESTING.md. Every start begins with
 # empty databases.
-name: rustic-relays
+name: applecider-relays
 
 services:
   strfry:

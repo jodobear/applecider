@@ -199,7 +199,7 @@ The two older release workloads also ran three times before and after this bench
 
 ## Local relays
 
-`dev/relays/compose.yaml` starts the relays and the proxy. Images are pinned by digest. Every start begins with empty databases, and the local-relay tests can run again without a restart. CI runs them in the "Local relays" job.
+`dev/relays/compose.yaml` starts the relays and the proxy under the Compose project `applecider-relays`. If the old `rustic-relays` project still holds these ports, stop it first with `docker compose -p rustic-relays -f dev/relays/compose.yaml stop`. Images are pinned by digest. Every start begins with empty databases, and the local-relay tests can run again without a restart. CI runs them in the "Local relays" job.
 
 ```sh
 docker compose -f dev/relays/compose.yaml up -d --wait
