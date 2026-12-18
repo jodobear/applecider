@@ -1,8 +1,7 @@
 //! Benchmark-only decoding task. Its extra queue and demand are part of setup.
 
 use super::{ALICE, LOW_42, NOW, fixtures};
-use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
-use rustic_applesauce::{
+use applecider::{
   Event, Filter, Source,
   relay::{
     ClientMessage, Nip01Codec, RawRelaySocket, Relay, RelayCapabilities, RelayDiagnostic,
@@ -16,6 +15,7 @@ use rustic_applesauce::{
     ManagedSocketEvent, SocketFrame, TransportConnector, managed_socket_with_connector,
   },
 };
+use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
 use std::{
   hint::black_box,
   pin::Pin,
@@ -33,11 +33,8 @@ use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 const LIMIT: Duration = Duration::from_secs(5);
 const CAPACITY: usize = 64;
 type Reply = RelayEvent<ManagedSocketEvent>;
-type View = rustic_applesauce::streams::Operation<
-  SubscriptionEvent,
-  RelayOperationError<ManagedSocketEvent>,
-  (),
->;
+type View =
+  applecider::streams::Operation<SubscriptionEvent, RelayOperationError<ManagedSocketEvent>, ()>;
 
 struct Connector(mpsc::UnboundedSender<PeerControl>);
 struct PeerControl {
@@ -373,7 +370,7 @@ async fn measure(routed: bool, count: usize, case: Case, batches: usize) -> Samp
         (Case::Verified, SubscriptionEvent::Event(event)) => {
           assert!(filter.matches(&event));
           black_box(store.insert(
-            rustic_applesauce::VerifiedEvent::try_from(event).unwrap(),
+            applecider::VerifiedEvent::try_from(event).unwrap(),
             Some(source.clone()),
             NOW,
           ));
@@ -450,7 +447,7 @@ async fn managed_diagnostics_and_cancellation_preserve_siblings() {
       inject(&peer, r#"["NOTICE","note"]"#.into());
       assert!(matches!(diagnostics.next().await, Some(RelayDiagnostic::Notice { message }) if message == "note"));
       inject(&peer, "bad".into());
-      assert!(matches!(diagnostics.next().await, Some(RelayDiagnostic::Decode(error)) if error == rustic_applesauce::relay::decode_relay_message("bad").unwrap_err()));
+      assert!(matches!(diagnostics.next().await, Some(RelayDiagnostic::Decode(error)) if error == applecider::relay::decode_relay_message("bad").unwrap_err()));
       peer.frames.send(Some(SocketFrame::Binary(vec![255]))).unwrap();
       assert!(matches!(diagnostics.next().await, Some(RelayDiagnostic::Decode(error)) if error.raw == "�" && error.error == "binary relay frame is not UTF-8"));
       // Malformed EVENT stays visible to diagnostics and its own operation only.
@@ -469,7 +466,7 @@ async fn managed_diagnostics_and_cancellation_preserve_siblings() {
       assert!(matches!(peer.commands.recv().await, Some(ClientMessage::Close { id }) if id == ids[1]));
       // Finite immediate EOSE uses the same scoped cleanup path.
       let mut request = relay.request(vec![Filter::default()]).activate();
-      assert!(matches!(request.next().await, Some(Ok(rustic_applesauce::relay::RequestEvent::Eose))));
+      assert!(matches!(request.next().await, Some(Ok(applecider::relay::RequestEvent::Eose))));
       let ClientMessage::Req { id, .. } = peer.commands.recv().await.unwrap() else { panic!("expected REQ") };
       assert!(request.next().await.is_none());
       drop(request);
@@ -500,7 +497,7 @@ async fn managed_loss_reports_manager_and_decoded_queue_gaps() {
       for n in 0..12 {
         inject(&peer, format!(r#"["NOTICE","{n}"]"#));
         loop {
-          if matches!(witness.next().await, Some(ManagedSocketEvent::Connection(rustic_applesauce::transport::ConnectionEvent::Frame { .. }))) { break; }
+          if matches!(witness.next().await, Some(ManagedSocketEvent::Connection(applecider::transport::ConnectionEvent::Frame { .. }))) { break; }
         }
       }
       if let Some(decoder) = &mut decoder { decoder.pause.send(false).unwrap(); }

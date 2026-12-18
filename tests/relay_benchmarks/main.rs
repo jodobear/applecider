@@ -1,6 +1,6 @@
 //! Offline comparisons of benchmark-only alternatives. See docs/TESTING.md.
 
-use rustic_applesauce::event;
+use applecider::event;
 
 mod fanout;
 mod filters;

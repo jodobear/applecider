@@ -162,7 +162,7 @@ struct Inner<T, E> {
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// use applecider::streams::{Shared, ShareConfig};
 /// Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
 /// ```
 ///
@@ -170,7 +170,7 @@ struct Inner<T, E> {
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// use applecider::streams::{Shared, ShareConfig};
 /// let _ = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
 /// ```
 #[must_use = "shared sources do nothing until a view is polled"]
@@ -253,7 +253,7 @@ enum ViewState<T, E> {
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// use applecider::streams::{Shared, ShareConfig};
 /// let shared = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
 /// shared.events();
 /// ```
@@ -262,7 +262,7 @@ enum ViewState<T, E> {
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// use applecider::streams::{Shared, ShareConfig};
 /// let shared = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
 /// let _ = shared.events();
 /// ```

@@ -1,13 +1,13 @@
 use super::relay_common::{
   format_group_summary, print_group_request, printable, relay_host, url_host,
 };
-use futures_util::StreamExt;
-use rustic_applesauce::event::VerifiedEvent;
-use rustic_applesauce::relay::{
+use applecider::event::VerifiedEvent;
+use applecider::relay::{
   GroupConfig, PoolConfig, RelayFactory, RelayGroup, RelayIdentity, RelayPool, RequestEvent,
   TypedRelaySocket, WebSocketRelayFactory,
 };
-use rustic_applesauce::{Event, Filter};
+use applecider::{Event, Filter};
+use futures_util::StreamExt;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -250,7 +250,7 @@ fn seeded_rng() -> impl FnMut() -> u64 {
 /// Closes every pooled connection and reports how the aggregate driver ended.
 async fn shutdown(
   pool: &RelayPool<WebSocketRelayFactory>,
-  driver: tokio::task::JoinHandle<Result<(), rustic_applesauce::relay::PoolDriverError>>,
+  driver: tokio::task::JoinHandle<Result<(), applecider::relay::PoolDriverError>>,
 ) {
   pool.shutdown();
   match driver.await {
@@ -263,16 +263,16 @@ async fn shutdown(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use applecider::event::VerifiedEvent;
+  use applecider::relay::{
+    Relay, RelayCapabilities, RelayEvent, RelayMessage, ReqAdmissionError, ReqMode,
+    TypedRelaySocket,
+  };
+  use applecider::streams::{BoxStream, Driver, SendCleanup, SendError};
   use futures_util::future::BoxFuture;
   use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
   use nostr::key::Keys;
   use nostr::types::Timestamp;
-  use rustic_applesauce::event::VerifiedEvent;
-  use rustic_applesauce::relay::{
-    Relay, RelayCapabilities, RelayEvent, RelayMessage, ReqAdmissionError, ReqMode,
-    TypedRelaySocket,
-  };
-  use rustic_applesauce::streams::{BoxStream, Driver, SendCleanup, SendError};
   use std::convert::Infallible;
   use std::sync::{Arc, Mutex};
   use tokio::sync::{Notify, broadcast, watch};
@@ -300,7 +300,7 @@ mod tests {
 
   #[derive(Clone, Debug)]
   struct Parent;
-  impl rustic_applesauce::relay::ParentSignal for Parent {}
+  impl applecider::relay::ParentSignal for Parent {}
 
   #[derive(Default)]
   struct Attempts {
@@ -397,7 +397,7 @@ mod tests {
     fn send_event(
       &self,
       _: Event,
-    ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Parent>>> {
+    ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Parent>>> {
       Box::pin(async { Ok(()) })
     }
     fn capabilities(&self) -> RelayCapabilities {
@@ -477,7 +477,7 @@ mod tests {
     replies: [Reply; 2],
     child_timeout: Duration,
   ) -> (super::super::relay_common::GroupRequestSummary, String) {
-    use rustic_applesauce::relay::RelayConfig;
+    use applecider::relay::RelayConfig;
     let members =
       ["wss://a.example/", "wss://b.example/"].map(|url| RelayIdentity::try_new(url).unwrap());
     let attempts = Arc::new(Attempts::default());

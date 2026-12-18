@@ -375,7 +375,7 @@ where
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// spec.share(1);
 /// ```
@@ -384,7 +384,7 @@ where
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// let _ = spec.share(1);
 /// ```
@@ -441,7 +441,7 @@ where
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::tap;
+/// use applecider::streams::tap;
 /// tap(futures_util::stream::iter([7]), |_| {}, || {}, || {});
 /// ```
 ///
@@ -449,7 +449,7 @@ where
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::tap;
+/// use applecider::streams::tap;
 /// let _ = tap(futures_util::stream::iter([7]), |_| {}, || {}, || {});
 /// ```
 #[must_use = "tapped streams yield no values unless polled"]

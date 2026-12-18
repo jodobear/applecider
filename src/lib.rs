@@ -22,6 +22,7 @@ mod fixtures;
 pub mod profile;
 /// NIP-01 client protocol and operations.
 pub mod relay;
+pub mod sdk;
 pub mod store;
 pub mod streams;
 /// Protocol-neutral connection and socket building blocks.

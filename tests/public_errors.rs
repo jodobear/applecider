@@ -1,12 +1,12 @@
 //! Downstream error inspection without losing typed payloads or context.
 
-use rustic_applesauce::relay::{
+use applecider::relay::{
   GroupOperationError, GroupRelayError, Nip01EncodeError, PoolConfigError, PoolDriverError,
   PooledRelayError, PublishError, PublishIndeterminateCause, RelayIdentity, RelayIdentityError,
   RelayOperationError, RelayPoolError, ReqAdmissionError, WebSocketRelayFactoryError,
 };
-use rustic_applesauce::streams::{DriverError, SendError, ShareError};
-use rustic_applesauce::transport::{ConnectionConfigError, ManagedSocketSetupError};
+use applecider::streams::{DriverError, SendError, ShareError};
+use applecider::transport::{ConnectionConfigError, ManagedSocketSetupError};
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;

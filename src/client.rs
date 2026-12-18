@@ -92,7 +92,7 @@ pub enum FetchEnd<E> {
 }
 
 impl<E> RelayFetch<E> {
-  fn new(relay: RelayIdentity) -> Self {
+  pub(crate) fn new(relay: RelayIdentity) -> Self {
     Self {
       relay,
       end: None,
@@ -116,7 +116,13 @@ impl<E> RelayFetch<E> {
     matches!(self.end, Some(FetchEnd::Eose))
   }
 
-  fn ingest(&mut self, store: &mut EventStore, filters: &[Filter], event: Event, now: u64) {
+  pub(crate) fn ingest(
+    &mut self,
+    store: &mut EventStore,
+    filters: &[Filter],
+    event: Event,
+    now: u64,
+  ) {
     if !filters.iter().any(|filter| filter.matches(&event)) {
       self.unmatched += 1;
       return;

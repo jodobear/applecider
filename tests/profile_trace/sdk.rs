@@ -1,0 +1,431 @@
+use super::*;
+use applecider::sdk::{Client, ReadError};
+use applecider::streams::Capacity;
+
+#[tokio::test(start_paused = true)]
+async fn shared_follow_survives_partial_refresh_and_releases_last_reader() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1, R2]);
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(3).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let mut feed = client.observe(
+      Filter {
+        kinds: Some(vec![1]),
+        ..Filter::default()
+      },
+      Capacity::new(1).unwrap(),
+    );
+    assert!(feed.next().await.unwrap().unwrap().events.is_empty());
+    let first = client.follow(&pool[0], Filter::default()).await.unwrap();
+    let mut second = first.clone();
+    let [a, b] = &mut remote[..] else {
+      unreachable!()
+    };
+    a.accept().await;
+    let live = a.sub.clone();
+    a.send(event(OLD_41));
+    a.eose();
+    while !second.report().is_complete() {
+      second.changed().await.unwrap();
+    }
+    drop(first);
+    let mut alice = client.watch_profile(ALICE).await.unwrap();
+    assert_eq!(current_id(&alice.next().await.unwrap()), id(OLD_41));
+    let bob_key = event(BOB_50).pubkey;
+    let mut bob = client.watch_profile(&bob_key).await.unwrap();
+    assert!(bob.next().await.unwrap().current.is_none());
+    assert!(a.reqs.try_recv().is_err() && b.reqs.try_recv().is_err());
+    let f = Filter {
+      authors: Some(vec![bob_key]),
+      kinds: Some(vec![0]),
+      ..Filter::default()
+    };
+    let duration = Duration::from_secs(5);
+    let good = client.refresh(&pool[0], f.clone(), duration);
+    let silent = client.refresh(&pool[1], f, duration);
+    let (ok, timeout, ()) = tokio::join!(good, silent, async {
+      a.accept().await;
+      b.accept().await;
+      a.send(event(BOB_50));
+      a.eose();
+      a.sub = live.clone();
+      a.send(forged_high());
+      a.send(event(HIGH_42));
+      assert_eq!(current_id(&bob.next().await.unwrap()), id(BOB_50));
+      assert_eq!(current_id(&alice.next().await.unwrap()), id(HIGH_42));
+    });
+    assert!(ok.unwrap().is_complete());
+    assert!(matches!(
+      timeout.unwrap().end,
+      Some(FetchEnd::Failed(
+        applecider::relay::PooledRelayError::Relay(
+          applecider::relay::RelayOperationError::Timeout { .. }
+        )
+      ))
+    ));
+    drop(bob);
+    assert!(!a.closed.lock().unwrap().contains(&live));
+    a.send(event(LOW_42));
+    assert_eq!(current_id(&alice.next().await.unwrap()), id(LOW_42));
+    a.send(event(fixtures::NOTE_60));
+    while second.report().accepted < 4 {
+      second.changed().await.unwrap();
+    }
+    let page = feed.next().await.unwrap().unwrap();
+    assert_eq!(page.events[0].as_event().id, id(fixtures::NOTE_60));
+    assert_eq!(second.report().invalid, 1);
+    drop(second);
+    // No subsequent command should be needed to wake cancellation.
+    while !a.closed.lock().unwrap().contains(&live) {
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert_eq!(seen_on(&store, BOB_50), [R1]);
+    assert_eq!(store.revision(), page.revision);
+    assert_eq!(
+      a.closed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| **v == live)
+        .count(),
+      1
+    );
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_is_bounded_and_shutdown_bypasses_the_queue() {
+  let (pool, mut remotes) = relays(&[R1]);
+  let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
+  // Leave the driver unpolled. An abandoned open and a full queue must
+  // neither put REQ on the wire nor stop shutdown from taking effect.
+  let mut commands = Vec::new();
+  let mut full = false;
+  for _ in 0..100 {
+    let mut open = Box::pin(client.follow(&pool[0], alice_profiles()));
+    match open.as_mut().now_or_never() {
+      None => commands.push(open),
+      Some(Err(ReadError::Busy)) => {
+        full = true;
+        break;
+      }
+      _ => panic!("an unpolled driver cannot admit reads"),
+    }
+  }
+  assert!(full && !commands.is_empty());
+  client.shutdown();
+  assert!(bounded_trace(driver).await.is_empty());
+  for cmd in commands {
+    assert!(matches!(cmd.await, Err(ReadError::Ended)))
+  }
+  assert!(remotes[0].reqs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_open_saturation_and_terminal_status() {
+  bounded_trace(async {
+    let (pool, mut remotes) = relays(&[R1]);
+    let r = &mut remotes[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
+    assert!(
+      client
+        .follow(&pool[0], alice_profiles())
+        .now_or_never()
+        .is_none()
+    );
+    let task = tokio::spawn(driver);
+    assert!(matches!(
+      client
+        .refresh(&pool[0], alice_profiles(), Duration::ZERO)
+        .await,
+      Err(ReadError::ZeroTimeout)
+    ));
+    assert!(matches!(
+      client.watch_profile("invalid").await,
+      Err(ReadError::InvalidKey(_))
+    ));
+    let mut live = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    assert!(matches!(
+      client.follow(&pool[0], alice_profiles()).await,
+      Err(ReadError::Busy)
+    ));
+    assert!(r.reqs.try_recv().is_err());
+    r.send(event(BOB_50));
+    r.eose();
+    while !live.report().is_complete() {
+      live.changed().await.unwrap();
+    }
+    assert_eq!(live.report().unmatched, 1);
+    r.close("blocked");
+    while !matches!(live.report().end, Some(FetchEnd::Closed { .. })) {
+      live.changed().await.unwrap();
+    }
+    assert!(
+      matches!(live.report().end, Some(FetchEnd::Closed { message }) if message == "blocked")
+    );
+    assert_eq!(live.changed().await, Err(ReadError::Ended));
+    client.shutdown();
+    assert!(task.await.unwrap().is_empty());
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_refresh_keeps_verified_data_and_rejects_late_frames() {
+  bounded_trace(async {
+    let (pool, mut remotes) = relays(&[R1]);
+    let r = &mut remotes[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(2).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let mut alice = client.watch_profile(ALICE).await.unwrap();
+    assert!(alice.next().await.unwrap().current.is_none());
+    let mut refresh = Box::pin(client.refresh(&pool[0], alice_profiles(), Duration::from_secs(10)));
+    tokio::select! {
+      _ = &mut refresh => panic!("refresh ended before EOSE"),
+      _ = async {
+        r.accept().await;
+        r.send(event(OLD_41));
+        assert_eq!(current_id(&alice.next().await.unwrap()), id(OLD_41));
+      } => {}
+    }
+    let retired = r.sub.clone();
+    drop(refresh);
+    let mut live = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    let active = r.sub.clone();
+    assert_ne!(active, retired);
+    r.sub = retired.clone();
+    r.send(event(BROKEN_43));
+    r.sub = active.clone();
+    r.send(event(LOW_42));
+    assert_eq!(current_id(&alice.next().await.unwrap()), id(LOW_42));
+    assert_eq!(live.report().accepted, 1);
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert!(store.get(&id(BROKEN_43)).is_none());
+    assert_eq!(seen_on(&store, OLD_41), [R1]);
+    assert!(r.closed.lock().unwrap().contains(&retired));
+    assert!(r.closed.lock().unwrap().contains(&active));
+    assert!(matches!(
+      client.follow(&pool[0], alice_profiles()).await,
+      Err(ReadError::Ended)
+    ));
+    while live.changed().await.is_ok() {}
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn eose_with_a_refused_insert_keeps_the_prior_revision() {
+  bounded_trace(async {
+    let (pool, mut remotes) = relays(&[R1]);
+    let size = Capacity::new(1).unwrap();
+    let mut store = EventStore::new().with_event_capacity(size);
+    store.insert(verified(OLD_41), None, NOW);
+    let (client, driver) = Client::open(store, size, || NOW);
+    let task = tokio::spawn(driver);
+    let _pin = client.watch_profile(ALICE).await.unwrap();
+    let notes = Filter {
+      kinds: Some(vec![1]),
+      ..Filter::default()
+    };
+    let (report, ()) = tokio::join!(
+      client.refresh(&pool[0], notes.clone(), Duration::from_secs(5)),
+      async {
+        remotes[0].accept().await;
+        remotes[0].send(event(fixtures::NOTE_60));
+        remotes[0].eose();
+      }
+    );
+    let report = report.unwrap();
+    assert!(report.is_complete());
+    assert_eq!((report.accepted, report.dropped), (0, 1));
+    let page = client.timeline(&notes, size).await.unwrap();
+    assert_eq!(page.revision, 1);
+    assert!(page.events.is_empty());
+    client.shutdown();
+    assert_eq!(task.await.unwrap().len(), 1);
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1]);
+    let r = &mut remote[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(2).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let mut old = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    r.send(event(OLD_41));
+    r.eose();
+    while !old.report().is_complete() {
+      old.changed().await.unwrap();
+    }
+    r.disconnect();
+    while old.changed().await.is_ok() {}
+    assert!(matches!(old.report().end, Some(FetchEnd::Failed(_))));
+    assert!(r.reqs.try_recv().is_err());
+    let retired = r.sub.clone();
+    let mut fresh = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    assert_ne!(retired, r.sub);
+    let active = std::mem::replace(&mut r.sub, retired);
+    r.send(event(BROKEN_43));
+    r.sub = active;
+    r.send(event(LOW_42));
+    r.eose();
+    while !fresh.report().is_complete() {
+      fresh.changed().await.unwrap();
+    }
+    assert_eq!(fresh.report().accepted, 1);
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert_eq!(store.len(), 2);
+    assert!(store.get(&id(BROKEN_43)).is_none());
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_read_and_shutdown_make_progress_during_a_burst() {
+  bounded_trace(async {
+    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 1024);
+    let r = &mut remote[0];
+    let size = Capacity::new(1).unwrap();
+    let (client, driver) = Client::open(EventStore::new(), size, || NOW);
+    let task = tokio::spawn(driver);
+    let mut live = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    let note = event(OLD_41);
+    for _ in 0..1024 {
+      r.send(note.clone());
+    }
+    live.changed().await.unwrap();
+    let page = client.timeline(&alice_profiles(), size).await.unwrap();
+    assert_eq!(page.events[0].as_event().id, note.id);
+    assert!(live.report().accepted < 1024);
+    client.shutdown();
+    assert_eq!(task.await.unwrap().revision(), 1);
+    assert!(r.closed.lock().unwrap().contains(&r.sub));
+  })
+  .await
+}
+
+#[path = "sdk/admission.rs"]
+mod admission;
+#[path = "sdk/history.rs"]
+mod history;
+
+#[tokio::test]
+#[ignore = "manual release measurement with APPLECIDER_NOTES signed fixture"]
+async fn bench_live_timeline_with_profile_refresh() {
+  tokio::time::timeout(Duration::from_secs(180), measure_live_timeline())
+    .await
+    .expect("manual timeline replay stalled");
+}
+
+async fn measure_live_timeline() {
+  use std::time::Instant;
+
+  let input = std::fs::read(std::env::var_os("APPLECIDER_NOTES").unwrap()).unwrap();
+  let mut rows: Vec<Event> = serde_json::from_slice(&input).unwrap();
+  assert!((512..=65_536).contains(&rows.len()));
+  assert!(rows.iter().all(|row| row.kind == 1));
+  rows.sort_by(applecider::compare_events_newest_first);
+  let (newest, cached) = rows.split_at(256);
+  let mut store = EventStore::new();
+  for row in cached {
+    let verified = applecider::VerifiedEvent::try_from(row.clone()).unwrap();
+    assert!(store.insert(verified, None, NOW).stored);
+  }
+
+  let (pool, mut remotes) = relays(&[R1, R2]);
+  let [notes, profiles] = &mut remotes[..] else {
+    unreachable!()
+  };
+  let (client, driver) = Client::open(store, Capacity::new(2).unwrap(), || NOW);
+  let task = tokio::spawn(driver);
+  let size = Capacity::new(50).unwrap();
+  let filter = Filter {
+    kinds: Some(vec![1]),
+    ..Filter::default()
+  };
+  let mut feed = client.observe(filter.clone(), size);
+  let mut slow = client.observe(filter.clone(), size);
+  for view in [&mut feed, &mut slow] {
+    assert_eq!(
+      view.next().await.unwrap().unwrap().events[0].as_event().id,
+      cached[0].id
+    );
+  }
+  let mut alice = client.watch_profile(ALICE).await.unwrap();
+  assert!(alice.next().await.unwrap().current.is_none());
+  let mut live = client.follow(&pool[0], filter).await.unwrap();
+  notes.accept().await;
+  notes.eose();
+  while !live.report().is_complete() {
+    live.changed().await.unwrap();
+  }
+  let mut latency = Vec::new();
+  let refresh = client.refresh(&pool[1], alice_profiles(), Duration::from_secs(30));
+  let (report, ()) = tokio::join!(refresh, async {
+    profiles.accept().await;
+    let mut revision = cached.len() as u64;
+    for (i, batch) in newest.as_chunks::<4>().0.iter().rev().enumerate() {
+      if i == 0 || i == 32 {
+        let profile = if i == 0 { OLD_41 } else { LOW_42 };
+        profiles.send(event(profile));
+        assert_eq!(current_id(&alice.next().await.unwrap()), id(profile));
+        revision += 1;
+      }
+      let start = Instant::now();
+      for row in batch {
+        notes.send(row.clone());
+      }
+      notes.send(batch[0].clone());
+      revision += 4;
+      loop {
+        let page = feed.next().await.unwrap().unwrap();
+        if page.revision == revision {
+          latency.push(start.elapsed().as_nanos());
+          assert_eq!(page.events[0].as_event().id, batch[0].id);
+          break;
+        }
+        assert!(page.revision < revision);
+      }
+      while live.report().accepted < (i + 1) * 5 {
+        live.changed().await.unwrap();
+      }
+    }
+    profiles.eose();
+  });
+  let report = report.unwrap();
+  assert!(report.is_complete());
+  assert_eq!(report.accepted, 2);
+  assert_eq!(live.report().accepted, 320);
+  let last = slow.next().await.unwrap().unwrap();
+  assert!(
+    last
+      .events
+      .iter()
+      .map(|e| &e.as_event().id)
+      .eq(newest[..50].iter().map(|e| &e.id))
+  );
+  client.shutdown();
+  assert_eq!(task.await.unwrap().revision(), last.revision);
+  latency.sort_unstable();
+  println!(
+    "rows={} bursts={} p50_ns={} p95_ns={} max_ns={}",
+    rows.len(),
+    latency.len(),
+    latency[31],
+    latency[60],
+    latency[63]
+  );
+}

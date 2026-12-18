@@ -9,11 +9,11 @@
 //! Every start of the relays begins with empty databases, and the tests can
 //! run again without a restart.
 
+use applecider::Filter;
+use applecider::client::fetch_into;
+use applecider::relay::{PoolConfig, RelayPool, WebSocketRelayFactory};
+use applecider::store::EventStore;
 use futures_util::StreamExt;
-use rustic_applesauce::Filter;
-use rustic_applesauce::client::fetch_into;
-use rustic_applesauce::relay::{PoolConfig, RelayPool, WebSocketRelayFactory};
-use rustic_applesauce::store::EventStore;
 use std::future::pending;
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use std::time::Duration;
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{ALICE, HIGH_42, LOW_42, NOW, OLD_41, event, id};
 

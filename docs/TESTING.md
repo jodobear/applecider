@@ -2,6 +2,52 @@
 
 [Contributing](../CONTRIBUTING.md#checks) defines required checks, including when to run cargo-mutants and what to do with proptest failures.
 
+## Concurrent reads
+
+Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
+
+For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. It uses the local `origin/master` reference by default. Supply another local revision to pin a run. It prints both commits, merges inside a disposable clone with its own Cargo target, then runs both checks. It does not update remote references, publish work or resolve conflicts. Use trusted inputs. The check executes code from both revisions.
+
+### Fresh consumer trial
+
+1. Run [`dev/consumer new`](../dev/consumer) after building the library. It prints a temporary project directory. The offline resolver needs cached Rust dependencies.
+2. Give a fresh agent only the generated project and its task. Keep the library checkout and [relay checks](../tests/consumer.rs) out of its instructions. This measures discoverability. The path dependency gives filesystem access, so this is an honor system.
+3. Review the code before running it. Check for public APIs, one store, checked imports, SDK paging and cleanup on errors. Run `dev/consumer check PROJECT`. It builds offline and runs the binary against loopback WebSockets. Expected rejection cases can write diagnostics to stderr.
+4. Record compile attempts, source repairs and confusion. Check inference cost when available. Repeat after relevant API or docs changes. The trial checks one live update within a bounded feed. It cannot establish arbitrary late-event handling or prove cleanup on every failure.
+
+### Paired import and read check
+
+Run [`dev/bench/run 512 5 1000`](../dev/bench/run) for 512 signed notes, five measured pairs per verifier and 1,000 queries per selector. On Linux, use `taskset -c 5 dev/bench/run 8192 5 1000` to repeat the larger workload on an available CPU. Inputs support up to 65,536 notes. Use Node 26, npm, Rust release builds, curl, tar, sha256sum and lscpu. The runner checks the pinned source archive digest and installs locked JS dependencies in a temporary directory. Set `APPLESAUCE_ARCHIVE` to an absolute path for a cached tarball. With a populated npm cache, use `npm_config_offline=true`.
+
+Each pair parses and verifies identical JSON in fresh stores. Defaults use eight public test keys, shuffled unique seconds and no eviction. After one warmup per verifier, TS runs first by default. The TS worker writes its filters to `queries.json` for the Rust worker. An independent sort checks all ordered IDs and three pages of up to 50 notes each. The pages cover all authors, one author and the first 1,024 exact IDs in shuffled input order (all IDs for smaller inputs). A mismatch fails the run. Read batches exclude import. The printed directory contains `environment`, `events.json`, raw milliseconds in `samples.jsonl` and paired TS/Rust ratios in `summary.jsonl`. Keep the full directory with any performance report. Run on an idle host for decisions. This microbenchmark excludes relay traffic, duplicate sources, tie policies, UI latency and peak memory.
+
+For a feed with many authors, repeat with the Rust worker first and a different shuffle. Choose available CPU numbers.
+
+```sh
+MANY_AUTHORS=1 taskset -c 5 dev/bench/run 8192 5 300
+MANY_AUTHORS=1 RUST_FIRST=1 SHUFFLE_SEED=42 taskset -c 7 dev/bench/run 8192 5 300
+```
+
+This uses a distinct author for each note. Every second note has a URL tag, every fourth a common topic and every 128th a rare topic. Select the authors of the first 1,024 shuffled rows and check four pages, one with no tag constraint and one each for the common, rare and missing topics. The oracle sorts this subset by time and inspects its raw tags. Each author wrote just one note. Keep the seed, CPU and worker order with the result. Seed 13 is the default.
+
+### Index and live feed costs
+
+For a Rust comparison build `cargo build --locked --release --example timeline_measure` on both revisions in separate checkouts. Use workers that support the same measurements. Commit `3fa7cc3` adds the measurement worker to the scan baseline. On Linux with GNU time run [`dev/bench/store`](../dev/bench/store) with the signed JSON batch and the absolute paths of the two binaries.
+
+```sh
+taskset -c 5 dev/bench/store "$BATCH" "$BEFORE" "$AFTER" --pairs 5 --rounds 1000
+```
+
+Use 128 to 65,536 distinct signed kind-1 notes in multiples of 128. The checker alternates workers and validates the ordered IDs. Each pair in `samples.jsonl` lists before then after. Ratios divide before by after. Peak KiB includes the whole process. The second mode verifies first, then times filling a half-size store, duplicate inserts, bursts of 64 inserts with eviction followed by a page read, deep reads and queries for the least frequent retained author. Read timings cover all rounds. Burst p95 has nanosecond units and includes one read. Small datasets provide few bursts.
+
+For the [SDK replay](../tests/profile_trace/sdk.rs), set `APPLECIDER_NOTES` to the absolute path of a batch of at least 512 notes. Run the same test on both revisions. A run must print 64 bursts and pass one test.
+
+```sh
+cargo test --release --locked --test profile_trace -- --ignored --exact sdk::bench_live_timeline_with_profile_refresh --nocapture
+```
+
+The scripted socket sends four new notes and one duplicate per burst. Latency starts before sending and ends when the active observer sees the fourth commit. The test drains the duplicate before the next burst. Verification stays enabled. A second reader skips intermediate revisions and checks the final 50 IDs. A profile refresh stays active across both halves. These times exclude real network delay and UI rendering.
+
 ## Which tool for which question
 
 | Question | Tool | Command |
@@ -204,3 +250,13 @@ rustup component add llvm-tools
 - Snapshot tests for CLI and TUI output, for example with insta. These come with the terminal client.
 - Android in an emulator, and CI runners for macOS, Windows and Linux on ARM.
 - Recording frames from public relays and replaying them in tests.
+
+## Performance target
+
+Aim for **100×** on named application workloads against pinned TypeScript Applesauce. Treat this as a research goal. Keep correctness and resource limits mandatory even when a workload falls short.
+
+Start with signed event import, a populated timeline query, and live feed updates during an independent profile refresh. Compare imports against both the default JS verifier and full WASM verification. Optimize repeated work first. Measure duplicate verification, index scans, redundant subscriptions and snapshot copies separately. Never skip verification or narrow the delivered result to improve a score.
+
+- Before optimizing, freeze dataset, policies, hardware, toolchains, concurrency, cache state, start and end points. Verify identical required IDs, ordering, source evidence, errors and final retention. Record deliberate behavioral differences separately.
+- Run paired release trials. For time, divide TS time by Rust time. For throughput, divide Rust rate by TS rate. Publish median paired ratios, observed spread and raw samples per workload. Repeat independently before claiming a win. Include end-to-end p95 update latency, peak memory, verification counts and relay work.
+- A 100× result applies only to that workload, metric and baseline. Keep misses visible. The [initial pilot](READ-EXPERIMENTS.md#performance-pilot) measured two local workloads. Network waits and signer prompts need separate accounting.

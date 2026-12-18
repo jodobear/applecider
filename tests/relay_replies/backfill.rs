@@ -1,7 +1,7 @@
 //! Raw protocol delivery only. These unique wire events are intentionally unsigned.
 
 use super::*;
-use rustic_applesauce::relay::{PooledRelayError, RelayOperationError};
+use applecider::relay::{PooledRelayError, RelayOperationError};
 use tokio::sync::{mpsc, oneshot};
 
 const EVENTS: usize = 1_000;
@@ -23,13 +23,13 @@ struct BackfillFactory {
 
 impl RelayFactory for BackfillFactory {
   type Socket = Nip01Codec<ManagedSocket>;
-  type Error = rustic_applesauce::transport::ManagedSocketSetupError;
+  type Error = applecider::transport::ManagedSocketSetupError;
 
   fn create(
     &self,
     identity: &RelayIdentity,
     config: &PoolConfig,
-  ) -> Result<(Relay<Self::Socket>, rustic_applesauce::streams::Driver), Self::Error> {
+  ) -> Result<(Relay<Self::Socket>, applecider::streams::Driver), Self::Error> {
     let connector = BackfillConnector {
       gate: self.gate.clone(),
       reads: self.reads.clone(),
@@ -46,7 +46,7 @@ impl RelayFactory for BackfillFactory {
       Box::pin(async move {
         driver
           .await
-          .map_err(|error| rustic_applesauce::streams::DriverError(error.to_string()))
+          .map_err(|error| applecider::streams::DriverError(error.to_string()))
       }),
     ))
   }

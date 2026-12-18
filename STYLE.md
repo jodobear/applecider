@@ -22,7 +22,7 @@ Search literals by meaning, spelling, units, nearby conditions. If one requireme
 - `snake_case` for Rust files, modules, functions, variables; `UpperCamelCase` for types/traits; `SCREAMING_SNAKE_CASE` for constants/statics.
 - Prefer `new` for construction, `with_*` for config. Use `try_new` to distinguish checked constructor from existing `new`. Fallible `new` fine. Follow the [API compatibility policy](CONTRIBUTING.md#api-compatibility) when renaming public items.
 - Choose natural predicates such as `matches`, `contains`, `has_tag_value`, `is_open`. Prefer `*Error` for errors, `*Event` for event enums when suffix clarifies role.
-- Keep internals private. Existing `mod.rs` boundaries own subsystem exports; `src/lib.rs` owns deliberate crate exports. Import owning module internally. Demos/integration tests consume public library through `rustic_applesauce::`.
+- Keep internals private. Existing `mod.rs` boundaries own subsystem exports; `src/lib.rs` owns deliberate crate exports. Import owning module internally. Demos/integration tests consume public library through `applecider::`.
 - Keep test-only imports/helpers with tests. Reuse fixtures. Name doubles for role/behavior, such as `FakeTransport`, `PendingConnector`.
 
 ## Public APIs

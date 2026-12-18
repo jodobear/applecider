@@ -14,6 +14,10 @@
 //! borrow to capture a matching retained-state snapshot without a gap.
 //! Inserts publish without blocking or calling back into caller code.
 
+#[path = "store/timeline.rs"]
+mod timeline;
+pub use timeline::Timeline;
+
 use crate::event::{Event, VerifiedEvent, replacement_rank};
 use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
@@ -52,6 +56,7 @@ const FUTURE_SLACK: u64 = 15 * 60;
 /// revision stay unchanged; no change or profile notification is published.
 pub struct EventStore {
   events: HashMap<String, Stored>,
+  by_time: timeline::Index,
   /// Stored IDs by the revision that stored them, oldest first, for eviction.
   order: BTreeMap<u64, String>,
   capacity: usize,
@@ -208,6 +213,7 @@ impl EventStore {
   pub fn new() -> Self {
     Self {
       events: HashMap::new(),
+      by_time: timeline::Index::default(),
       order: BTreeMap::new(),
       capacity: EVENT_CAPACITY,
       profiles: HashMap::new(),
@@ -300,7 +306,10 @@ impl EventStore {
     }
     let evicted = if outcome.stored {
       match self.make_room(&id) {
-        Some(evicted) => evicted,
+        Some(evicted) => {
+          self.by_time.add(&self.events[&id].event);
+          evicted
+        }
         None => {
           self.drop_new(&id, outcome.profile_changed);
           return InsertOutcome {
@@ -351,6 +360,7 @@ impl EventStore {
     }
     for id in &evicted {
       let stored = self.events.remove(id).expect("queued IDs are stored");
+      self.by_time.remove(&stored.event);
       self.order.remove(&stored.revision);
       self.profile_ids.remove(stored.event.as_event());
       let pubkey = &stored.event.as_event().pubkey;
@@ -459,7 +469,7 @@ impl EventStore {
   /// history. This traversal excludes hidden rank memory and active watches.
   ///
   /// ```
-  /// use rustic_applesauce::store::EventStore;
+  /// use applecider::store::EventStore;
   /// let store = EventStore::new();
   /// let (revision, changes) = store.changes();
   /// let rows: Vec<_> = store.entries().map(|(event, sightings)| {

@@ -1,0 +1,492 @@
+//! Concurrent reads against one host-driven store.
+//!
+//! Each client belongs to one data-sharing policy. All readers see the same
+//! retained events. The host chooses authorized pooled relays and drives their
+//! pool separately. No automatic routing or retries.
+//!
+//! ```
+//! use applecider::{Filter, sdk::WebSocketClient, store::EventStore, streams::Capacity};
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let (client, driver) = WebSocketClient::open(EventStore::new(), Capacity::new(4)?, || 1000);
+//! let task = tokio::spawn(driver);
+//! let notes = Filter { kinds: Some(vec![1]), ..Default::default() };
+//! let page = client.timeline(&notes, Capacity::new(50)?).await?;
+//! assert!(page.events.is_empty());
+//! client.shutdown();
+//! let store = task.await?;
+//! assert_eq!(store.revision(), page.revision);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For network reads, run both drivers. This example makes one history
+//! request. A timeout is one possible interruption. Inspect the report
+//! even after EOSE because the store can refuse events.
+//!
+//! ```no_run
+//! use applecider::{Filter, client::FetchEnd, relay::{PooledRelayError, RelayOperationError,
+//!     WebSocketPool, WebSocketRelayFactory}, sdk::WebSocketClient, store::EventStore,
+//!     streams::Capacity};
+//! use std::time::{Duration, SystemTime, UNIX_EPOCH};
+//!
+//! async fn read(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+//!     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
+//!     let relay = pool.relay(url)?;
+//!     let size = Capacity::new(50)?;
+//!     let (client, driver) = WebSocketClient::open(EventStore::new(), Capacity::new(2)?, || {
+//!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+//!     });
+//!     let network = tokio::spawn(network);
+//!     let owner = tokio::spawn(driver);
+//!     let notes = Filter { kinds: Some(vec![1]), ..Default::default() };
+//!     let mut pages = client.history(&relay, notes, size);
+//!     let result = pages.next_page(Duration::from_secs(5)).await;
+//!     client.shutdown();
+//!     let stopped = owner.await;
+//!     pool.shutdown();
+//!     let drained = network.await;
+//!     let store = stopped?;
+//!     drained??;
+//!     if let Some(page) = result? {
+//!         if matches!(&page.report.end, Some(FetchEnd::Failed(
+//!             PooledRelayError::Relay(RelayOperationError::Timeout { .. })
+//!         ))) {
+//!             eprintln!("timeout, retained {} events", store.len());
+//!         }
+//!         println!("{:?} {:?}", page.progress, page.report);
+//!     }
+//!     Ok(())
+//! }
+//! ```
+
+mod history;
+pub use history::{History, HistoryPage, PageProgress};
+
+use crate::Filter;
+use crate::client::{FetchEnd, FetchError, RelayFetch};
+use crate::profile::PubkeyError;
+use crate::relay::{PooledRelay, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket};
+use crate::store::{EventStore, ProfileView, Timeline};
+use crate::streams::{BoxStream, Capacity, Shutdown};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use std::fmt;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Local admission or lifecycle failure. A relay failure appears in its
+/// [`RelayFetch`] report instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadError {
+  /// Command queue or active relay read budget is full.
+  Busy,
+  /// Driver stopped before answering, or a lease has no further reports.
+  Ended,
+  /// A finite refresh requires a positive deadline.
+  ZeroTimeout,
+  /// Invalid profile key.
+  InvalidKey(PubkeyError),
+}
+
+impl fmt::Display for ReadError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Busy => f.write_str("client read capacity exhausted"),
+      Self::Ended => f.write_str("client or read ended"),
+      Self::ZeroTimeout => f.write_str("refresh timeout must be positive"),
+      Self::InvalidKey(e) => e.fmt(f),
+    }
+  }
+}
+
+impl std::error::Error for ReadError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidKey(error) => Some(error),
+      _ => None,
+    }
+  }
+}
+
+/// A lease on one live request. Clone to share it. Dropping the last
+/// lease frees its read slot at once and wakes the driver to cancel the
+/// request, even when admission is full. No relay acknowledgement is awaited.
+#[derive(Clone)]
+#[must_use]
+pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
+
+#[derive(Clone)]
+struct ReadStatus<E> {
+  report: RelayFetch<E>,
+  oldest: Option<u64>,
+}
+
+impl<E: Clone> Live<E> {
+  /// Latest counts and relay outcome. EOSE leaves a live request open.
+  pub fn report(&self) -> RelayFetch<E> {
+    self.0.borrow().report.clone()
+  }
+
+  /// Waits for a newer report, coalescing intermediate values. Inspect
+  /// [`Self::report`] for the terminal reason. Returns [`ReadError::Ended`]
+  /// once the sender has closed and all updates have been seen.
+  pub async fn changed(&mut self) -> Result<(), ReadError> {
+    self.0.changed().await.map_err(|_| ReadError::Ended)
+  }
+}
+
+/// Client for the built-in [`WebSocketPool`](crate::relay::WebSocketPool).
+pub type WebSocketClient = Client<crate::relay::Nip01Codec<crate::transport::ManagedSocket>>;
+
+/// A cloneable handle. Commands are admitted when their futures are polled.
+#[derive(Clone)]
+pub struct Client<S: TypedRelaySocket> {
+  tx: mpsc::Sender<Command<FetchError<S>>>,
+  revision: watch::Receiver<u64>,
+  stop: Shutdown,
+}
+
+enum Command<E> {
+  Profile(
+    String,
+    oneshot::Sender<Result<BoxStream<ProfileView>, PubkeyError>>,
+  ),
+  Timeline(Filter, Capacity, oneshot::Sender<Timeline>),
+  Start(Active<E>, oneshot::Sender<Result<(), ReadError>>),
+}
+
+impl<S: TypedRelaySocket> Client<S>
+where
+  S::ParentEvent: Sync,
+{
+  /// Returns a handle and a driver that owns the store. Poll the driver
+  /// alongside calls, then await it to recover the store. The driver stops
+  /// on shutdown or when all clients and local timeline streams are gone.
+  /// Keep a client alive while using a live lease. `max_reads` limits active
+  /// relay reads. A slot frees when the read ends or its last lease drops.
+  /// Further starts at capacity fail with [`ReadError::Busy`]. Up to 32
+  /// commands may wait for admission.
+  pub fn open(
+    store: EventStore,
+    max_reads: Capacity,
+    now: impl Fn() -> u64 + Send + 'static,
+  ) -> (Self, impl Future<Output = EventStore> + Send + 'static) {
+    let (tx, rx) = mpsc::channel(32);
+    let (updates, revision) = watch::channel(store.revision());
+    let stop = Shutdown::new();
+    let driver = drive(store, max_reads, now, rx, updates, stop.clone());
+    (Self { tx, revision, stop }, driver)
+  }
+
+  /// Stop accepting work and wake the owner without using a queue slot.
+  pub fn shutdown(&self) {
+    self.stop.shutdown();
+  }
+
+  async fn call<T>(
+    &self,
+    command: impl FnOnce(oneshot::Sender<T>) -> Command<FetchError<S>>,
+  ) -> Result<T, ReadError> {
+    if self.stop.is_shutdown() {
+      return Err(ReadError::Ended);
+    }
+    let (tx, rx) = oneshot::channel();
+    self.tx.try_send(command(tx)).map_err(|error| match error {
+      mpsc::error::TrySendError::Full(_) => ReadError::Busy,
+      mpsc::error::TrySendError::Closed(_) => ReadError::Ended,
+    })?;
+    rx.await.map_err(|_| ReadError::Ended)
+  }
+
+  /// Like [`Self::call`], but waits for a queue slot instead of failing with
+  /// [`ReadError::Busy`]. Dropping the future gives up its place in line.
+  async fn call_when_ready<T>(
+    &self,
+    command: impl FnOnce(oneshot::Sender<T>) -> Command<FetchError<S>>,
+  ) -> Result<T, ReadError> {
+    let answered = async {
+      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
+      let (tx, rx) = oneshot::channel();
+      slot.send(command(tx));
+      rx.await.map_err(|_| ReadError::Ended)
+    };
+    tokio::select! {
+      biased;
+      _ = self.stop.cancelled() => Err(ReadError::Ended),
+      result = answered => result,
+    }
+  }
+
+  /// Open a local store watch. No relay request. The watch belongs to
+  /// the store, so it remains usable after the driver returns the store.
+  pub async fn watch_profile(&self, pubkey: &str) -> Result<BoxStream<ProfileView>, ReadError> {
+    self
+      .call(|reply| Command::Profile(pubkey.to_owned(), reply))
+      .await?
+      .map_err(ReadError::InvalidKey)
+  }
+
+  /// Read a local snapshot. See [`EventStore::timeline`] for selection rules.
+  pub async fn timeline(&self, filter: &Filter, size: Capacity) -> Result<Timeline, ReadError> {
+    self
+      .call(|reply| Command::Timeline(filter.clone(), size, reply))
+      .await
+  }
+
+  /// First snapshot on first poll, then a fresh snapshot when the store
+  /// revision advances. A slow reader skips intermediate states. Unrelated
+  /// changes can yield the same rows at a newer revision. No network demand.
+  /// A full command queue delays the snapshot. Shutdown ends the stream
+  /// with [`ReadError::Ended`] during a snapshot or `None` between snapshots.
+  pub fn observe(&self, filter: Filter, size: Capacity) -> BoxStream<Result<Timeline, ReadError>> {
+    let client = self.clone();
+    let mut revisions = self.revision.clone();
+    Box::pin(async_stream::try_stream! {
+      loop {
+        let page = client
+          .call_when_ready(|reply| Command::Timeline(filter.clone(), size, reply))
+          .await?;
+        let position = page.revision;
+        yield page;
+        // Recheck the current revision even if a write raced snapshot delivery.
+        tokio::select! {
+          biased;
+          _ = client.stop.cancelled() => break,
+          result = revisions.wait_for(|r| *r > position) => {
+            if result.is_err() {
+              break;
+            }
+          }
+        }
+      }
+    })
+  }
+
+  /// Admit one live operation. Admission does not imply connection or EOSE.
+  /// Separate calls create independent operations. Clone the lease to share.
+  pub async fn follow(
+    &self,
+    relay: &PooledRelay<S>,
+    filter: Filter,
+  ) -> Result<Live<FetchError<S>>, ReadError> {
+    let op = relay
+      .clone()
+      .with_retry_attempts(0)
+      .subscribe(vec![filter.clone()]);
+    self
+      .start(relay, filter, Box::pin(op.activate()), ReqMode::Subscribe)
+      .await
+  }
+
+  /// Refresh from one source. Poll independent refreshes together for
+  /// multiple relays. Drop to cancel. Already committed events stay visible.
+  /// Inspect counts as well as EOSE, which does not guarantee local retention.
+  /// If the driver stops after admission, returns the counts so far with
+  /// `end: None`.
+  pub async fn refresh(
+    &self,
+    relay: &PooledRelay<S>,
+    filter: Filter,
+    timeout: Duration,
+  ) -> Result<RelayFetch<FetchError<S>>, ReadError> {
+    Ok(self.request_page(relay, filter, timeout).await?.report)
+  }
+
+  async fn request_page(
+    &self,
+    relay: &PooledRelay<S>,
+    filter: Filter,
+    timeout: Duration,
+  ) -> Result<ReadStatus<FetchError<S>>, ReadError> {
+    if timeout.is_zero() {
+      return Err(ReadError::ZeroTimeout);
+    }
+    let op = relay
+      .clone()
+      .with_retry_attempts(0)
+      .request_with_timeout(vec![filter.clone()], timeout);
+    let replies = op.activate().map(|item| {
+      item.map(|event| match event {
+        RequestEvent::Event(e) => SubscriptionEvent::Event(e),
+        RequestEvent::Eose => SubscriptionEvent::Eose,
+        RequestEvent::Closed { message } => SubscriptionEvent::Closed { message },
+        RequestEvent::UndecodableEvent(e) => SubscriptionEvent::UndecodableEvent(e),
+      })
+    });
+    let mut lease = self
+      .start(relay, filter, Box::pin(replies), ReqMode::Request)
+      .await?;
+    loop {
+      // After admission, keep partial counts even if the driver stops.
+      let stopped = lease.changed().await.is_err();
+      let status = lease.0.borrow();
+      if stopped || status.report.end.is_some() {
+        return Ok(status.clone());
+      }
+    }
+  }
+
+  async fn start(
+    &self,
+    relay: &PooledRelay<S>,
+    filter: Filter,
+    replies: BoxStream<Result<SubscriptionEvent, FetchError<S>>>,
+    mode: ReqMode,
+  ) -> Result<Live<FetchError<S>>, ReadError> {
+    let (status, rx) = watch::channel(ReadStatus {
+      report: RelayFetch::new(relay.identity().clone()),
+      oldest: None,
+    });
+    let read = Active {
+      status: Arc::new(status),
+      replies,
+      filter,
+      mode,
+    };
+    self.call(|reply| Command::Start(read, reply)).await??;
+    Ok(Live(rx))
+  }
+}
+
+struct Active<E> {
+  status: Arc<watch::Sender<ReadStatus<E>>>,
+  replies: BoxStream<Result<SubscriptionEvent, E>>,
+  filter: Filter,
+  mode: ReqMode,
+}
+
+impl<E> Active<E> {
+  async fn next(mut self) -> Option<(Self, Result<SubscriptionEvent, E>)> {
+    let item = tokio::select! {
+      biased;
+      _ = self.status.closed() => return None,
+      item = self.replies.next() => item?,
+    };
+    Some((self, item))
+  }
+
+  fn apply(
+    &self,
+    item: Result<SubscriptionEvent, E>,
+    store: &mut EventStore,
+    now: &impl Fn() -> u64,
+  ) -> bool
+  where
+    E: Clone,
+  {
+    if self.status.is_closed() {
+      return false;
+    }
+    let mut status = self.status.borrow().clone();
+    let report = &mut status.report;
+    let mut keep = true;
+    match item {
+      Ok(SubscriptionEvent::Event(event)) => {
+        let time = event.created_at;
+        let accepted = report.accepted;
+        report.ingest(store, std::slice::from_ref(&self.filter), event, now());
+        if report.accepted > accepted && self.mode == ReqMode::Request {
+          status.oldest = Some(status.oldest.map_or(time, |old| old.min(time)));
+        }
+      }
+      Ok(SubscriptionEvent::Eose) => {
+        report.end = Some(FetchEnd::Eose);
+        keep = self.mode == ReqMode::Subscribe;
+      }
+      Ok(SubscriptionEvent::UndecodableEvent(_)) => report.undecodable += 1,
+      Ok(SubscriptionEvent::Closed { message }) => {
+        report.end = Some(FetchEnd::Closed { message });
+        keep = false;
+      }
+      Err(error) => {
+        report.end = Some(FetchEnd::Failed(error));
+        keep = false;
+      }
+    }
+    self.status.send_replace(status);
+    keep
+  }
+}
+
+async fn drive<E: Clone>(
+  mut store: EventStore,
+  max_reads: Capacity,
+  now: impl Fn() -> u64,
+  mut commands: mpsc::Receiver<Command<E>>,
+  revision: watch::Sender<u64>,
+  stop: Shutdown,
+) -> EventStore {
+  let mut active = FuturesUnordered::new();
+  let mut leases: Vec<Weak<watch::Sender<ReadStatus<E>>>> = Vec::new();
+  let reads = max_reads.get();
+  while !stop.is_shutdown() {
+    // A hot scripted transport can be ready on every poll. Give sibling
+    // tasks a turn even if the transport never touches a Tokio resource.
+    tokio::task::consume_budget().await;
+    tokio::select! {
+      _ = stop.cancelled() => break,
+      command = commands.recv() => match command {
+        None => break,
+        Some(Command::Profile(key, reply)) => {
+          // A canceled caller no longer needs a result or a new watch.
+          if !reply.is_closed() {
+            let _ = reply.send(store.watch_profile(&key));
+          }
+        }
+        Some(Command::Timeline(filter, size, reply)) => {
+          if !reply.is_closed() {
+            let _ = reply.send(store.timeline(&filter, size));
+          }
+        }
+        Some(Command::Start(read, reply)) => {
+          if reply.is_closed() {
+            continue;
+          }
+          // Count leases, not pending futures: a read whose last lease was
+          // just dropped frees its slot before the driver polls it again.
+          leases.retain(|lease| lease.upgrade().is_some_and(|s| !s.is_closed()));
+          if leases.len() >= reads {
+            let _ = reply.send(Err(ReadError::Busy));
+          } else if reply.send(Ok(())).is_ok() {
+            // Keep unreaped reads below the cap. Each has no lease and was
+            // woken when its lease dropped, so this wait ends promptly.
+            while active.len().saturating_sub(leases.len()) >= reads {
+              if let Some(stale) = active.next().await
+                && let Some(read) = step(stale, &mut store, &now, &revision)
+              {
+                active.push(read.next());
+              }
+            }
+            leases.push(Arc::downgrade(&read.status));
+            active.push(read.next());
+          }
+        }
+      },
+      Some(result) = active.next(), if !active.is_empty() => {
+        if let Some(read) = step(result, &mut store, &now, &revision) {
+          active.push(read.next());
+        }
+      }
+    }
+  }
+  store
+}
+
+/// Apply one reply and return the read if it stays open. `None` means the
+/// last lease was dropped.
+fn step<E: Clone>(
+  result: Option<(Active<E>, Result<SubscriptionEvent, E>)>,
+  store: &mut EventStore,
+  now: &impl Fn() -> u64,
+  revision: &watch::Sender<u64>,
+) -> Option<Active<E>> {
+  let (read, item) = result?;
+  let before = store.revision();
+  let keep = read.apply(item, store, now);
+  if before != store.revision() {
+    revision.send_replace(store.revision());
+  }
+  keep.then_some(read)
+}

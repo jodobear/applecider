@@ -5,9 +5,9 @@
 //!
 //! ```no_run
 //! use futures_util::StreamExt;
-//! use rustic_applesauce::Filter;
-//! use rustic_applesauce::relay::{Nip01Codec, Relay, RequestEvent, SubscriptionEvent};
-//! use rustic_applesauce::transport::{ConnectionConfig, managed_socket};
+//! use applecider::Filter;
+//! use applecider::relay::{Nip01Codec, Relay, RequestEvent, SubscriptionEvent};
+//! use applecider::transport::{ConnectionConfig, managed_socket};
 //! use std::time::Duration;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,10 +46,10 @@
 //!
 //! ```no_run
 //! use futures_util::StreamExt;
-//! use rustic_applesauce::Event;
-//! use rustic_applesauce::relay::{Nip01Codec, PublishAck, PublishError, Relay};
-//! use rustic_applesauce::streams::OperationSpec;
-//! use rustic_applesauce::transport::{ConnectionConfig, ManagedSocketEvent, managed_socket};
+//! use applecider::Event;
+//! use applecider::relay::{Nip01Codec, PublishAck, PublishError, Relay};
+//! use applecider::streams::OperationSpec;
+//! use applecider::transport::{ConnectionConfig, ManagedSocketEvent, managed_socket};
 //! use std::time::Duration;
 //!
 //! # async fn example(event: Event) -> Result<(), Box<dyn std::error::Error>> {

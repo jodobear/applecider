@@ -143,12 +143,8 @@ impl Filter {
 
   /// Returns whether `event` satisfies every constraint in this filter.
   ///
-  /// `limit` does not affect matching. Relays apply it to stored history; this
-  /// crate does not apply it locally.
+  /// `limit` does not affect matching. Timeline queries apply it after matching.
   pub fn matches(&self, event: &Event) -> bool {
-    if self.unsupported_tag_key().is_some() {
-      return false;
-    }
     if self
       .ids
       .as_ref()
@@ -156,6 +152,12 @@ impl Filter {
     {
       return false;
     }
+    self.matches_after_id(event)
+  }
+
+  // The caller must establish ID membership first, either here or by
+  // looking up a selected ID in the store's exact-key map.
+  pub(crate) fn matches_after_id(&self, event: &Event) -> bool {
     if self
       .authors
       .as_ref()
@@ -163,6 +165,12 @@ impl Filter {
     {
       return false;
     }
+    self.matches_after_id_and_author(event)
+  }
+
+  // The timeline's selected author ranges establish membership without a
+  // second linear search. This path still checks kind, time and tags.
+  pub(crate) fn matches_after_id_and_author(&self, event: &Event) -> bool {
     if self
       .kinds
       .as_ref()
@@ -177,6 +185,13 @@ impl Filter {
       return false;
     }
 
+    self.tags.is_empty() || self.matches_tags(event)
+  }
+
+  fn matches_tags(&self, event: &Event) -> bool {
+    if self.unsupported_tag_key().is_some() {
+      return false;
+    }
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
       if values.is_empty() {
         continue;

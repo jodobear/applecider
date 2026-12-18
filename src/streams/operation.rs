@@ -21,7 +21,7 @@ type Activator<T, E, L> =
 ///
 /// ```
 /// use futures_util::stream;
-/// use rustic_applesauce::streams::{BoxStream, OperationSpec};
+/// use applecider::streams::{BoxStream, OperationSpec};
 ///
 /// let spec: OperationSpec<u8, (), ()> = OperationSpec::new(|| {
 ///   let values: BoxStream<Result<u8, ()>> = Box::pin(stream::iter([Ok(1)]));
@@ -35,7 +35,7 @@ type Activator<T, E, L> =
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// ```
 ///
@@ -43,7 +43,7 @@ type Activator<T, E, L> =
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// let _ = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// ```
 #[must_use = "operation specifications do nothing until activated and polled"]
@@ -181,7 +181,7 @@ impl<T, E, L> OperationSpec<T, E, L> {
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// spec.activate();
 /// ```
@@ -190,7 +190,7 @@ impl<T, E, L> OperationSpec<T, E, L> {
 ///
 /// ```
 /// #![deny(unused_must_use)]
-/// use rustic_applesauce::streams::OperationSpec;
+/// use applecider::streams::OperationSpec;
 /// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
 /// let _ = spec.activate();
 /// ```

@@ -13,6 +13,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "applecider"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "futures-util",
+ "lru",
+ "nostr",
+ "proptest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,24 +975,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rustic-applesauce"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "futures-util",
- "lru",
- "nostr",
- "proptest",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite",
- "url",
 ]
 
 [[package]]

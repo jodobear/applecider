@@ -4,7 +4,7 @@ use super::{
   compare,
   fixtures::{self, ALICE, LOW_42, NOW},
 };
-use rustic_applesauce::{
+use applecider::{
   Event, Filter, VerifiedEvent,
   relay::{RelayIdentity, RelayMessage, decode_relay_message},
   store::EventStore,

@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Test committed HEAD against one locally available revision in a disposable clone."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def check(base):
+    if git("status", "--porcelain"):
+        sys.exit("Uncommitted files. Commit the intended change before integration.")
+    tip = git("rev-parse", "HEAD")
+    other = git("rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    print(f"Checking {tip} with {other}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="applecider-integration-") as scratch:
+        repo = Path(scratch) / "repo"
+        git("clone", "--no-hardlinks", "--quiet", "--no-checkout", str(root), str(repo))
+        os.chdir(repo)
+        git("checkout", "--quiet", "--detach", tip)
+        git("fetch", "--quiet", "--no-tags", str(root), other)
+        git("remote", "remove", "origin")
+        subprocess.run([
+            "git", "-c", "user.name=Integration", "-c", "user.email=local@localhost",
+            "merge", "--no-commit", "--no-ff", other
+        ], check=True)
+        git("diff", "--check", other)
+        os.environ["CARGO_TARGET_DIR"] = str(Path(scratch) / "target")
+        for args in (["reads"], []):
+            subprocess.run(["dev/check", *args], check=True)
+        os.chdir(root)
+    if git("rev-parse", "HEAD") != tip or git("rev-parse", "--verify", "--end-of-options", base + "^{commit}") != other:
+        sys.exit("A branch moved during verification. Results apply only to printed commits.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        sys.exit("usage: dev/integrate [LOCAL_REVISION]")
+    try:
+        check(sys.argv[1] if len(sys.argv) == 2 else "origin/master")
+    except subprocess.CalledProcessError as failure:
+        if failure.output:
+            print(failure.output, file=sys.stderr)
+        sys.exit(failure.returncode)

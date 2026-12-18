@@ -2,12 +2,12 @@
 //! whatever order events and their sightings arrive in. Past it, eviction
 //! depends on arrival order by design (decision 28).
 
+use applecider::VerifiedEvent;
+use applecider::relay::RelayIdentity;
+use applecider::store::EventStore;
+use applecider::streams::Capacity;
 use futures_util::{FutureExt, StreamExt};
 use proptest::prelude::*;
-use rustic_applesauce::VerifiedEvent;
-use rustic_applesauce::relay::RelayIdentity;
-use rustic_applesauce::store::EventStore;
-use rustic_applesauce::streams::Capacity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 
 // Independent bounded-store policy model. Rows keep admission order, cutoffs
@@ -162,6 +162,35 @@ impl Model {
       (self.rows.len(), self.revision)
     );
     assert!(store.len() <= capacity);
+    // Compare every retained version against a full sort after each step,
+    // including dropped inserts, new sightings and evictions.
+    let mut rows: Vec<_> = self.rows.iter().map(|(i, _)| raw(*i)).collect();
+    rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), &row.id));
+    let page = store.timeline(&Default::default(), Capacity::new(capacity).unwrap());
+    assert_eq!(page.revision, self.revision);
+    assert!(
+      page
+        .events
+        .iter()
+        .map(|e| &e.as_event().id)
+        .eq(rows.iter().map(|e| &e.id))
+    );
+    for author in [
+      fixtures::ALICE,
+      raw(6).pubkey.as_str(),
+      raw(8).pubkey.as_str(),
+    ] {
+      let filter = applecider::Filter {
+        authors: Some(vec![author.to_owned()]),
+        ..Default::default()
+      };
+      let page = store.timeline(&filter, Capacity::new(capacity).unwrap());
+      let expected = rows
+        .iter()
+        .filter(|row| row.pubkey == author)
+        .map(|row| &row.id);
+      assert!(page.events.iter().map(|e| &e.as_event().id).eq(expected));
+    }
     for index in 0..STATE_EVENTS.len() {
       let row = self.rows.iter().find(|(id, _)| *id == index);
       assert_eq!(

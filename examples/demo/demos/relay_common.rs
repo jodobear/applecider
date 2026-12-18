@@ -1,5 +1,5 @@
+use applecider::relay::{GroupOperationError, RelayIdentity, RelayTagged, RequestEvent};
 use futures_util::StreamExt;
-use rustic_applesauce::relay::{GroupOperationError, RelayIdentity, RelayTagged, RequestEvent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
@@ -175,7 +175,7 @@ pub fn printable(text: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
   use super::{printable, relay_host, short_id, url_host};
-  use rustic_applesauce::relay::RelayIdentity;
+  use applecider::relay::RelayIdentity;
 
   #[test]
   fn printable_escapes_terminal_controls_and_keeps_readable_unicode() {
@@ -233,7 +233,7 @@ mod tests {
   #[tokio::test]
   async fn summary_keeps_overlapping_observations_and_other_group_errors() {
     use super::{format_group_summary, print_group_request};
-    use rustic_applesauce::relay::{GroupOperationError, RelayTagged, RequestEvent};
+    use applecider::relay::{GroupOperationError, RelayTagged, RequestEvent};
     let relay = RelayIdentity::try_new("wss://relay.example/SECRET?token=SECRET").unwrap();
     // Controlled projection input exercises overlap and non-timeout outer errors.
     // A finite single-relay request does not emit CLOSED after its own EOSE.

@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{ALICE, LOW_42, OLD_41, id};
 

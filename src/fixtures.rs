@@ -36,3 +36,41 @@ pub(crate) fn verified(json: &str) -> VerifiedEvent {
 pub(crate) fn id(json: &str) -> String {
   event(json).id
 }
+
+/// Signed kind-1 note with explicit tags and a public test key.
+pub(crate) fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> VerifiedEvent {
+  signed(key, 1, second, tags, "")
+}
+
+/// Signed event with a public test key.
+pub(crate) fn signed(
+  key: u8,
+  kind: u16,
+  second: u64,
+  tags: &[&[&str]],
+  content: &str,
+) -> VerifiedEvent {
+  use nostr::event::{Kind, Tag, UnsignedEvent};
+  use nostr::key::Keys;
+  use nostr::types::Timestamp;
+
+  let keys = Keys::parse(&format!("{key:064x}")).unwrap();
+  // EventBuilder links a clock fallback even with a fixed timestamp on WASM.
+  let unsigned = UnsignedEvent::new(
+    keys.public_key(),
+    Timestamp::from_secs(second),
+    Kind::from_u16(kind),
+    tags
+      .iter()
+      .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+    content,
+  );
+  let signature = keys.sign_schnorr_with_aux_rand(
+    &Default::default(),
+    unsigned.compute_id().as_bytes(),
+    &[0; 32],
+  );
+  let signed = unsigned.add_signature(signature).unwrap();
+  let row: Event = serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap();
+  row.try_into().unwrap()
+}

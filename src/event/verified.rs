@@ -26,7 +26,7 @@ use std::sync::Arc;
 /// There is no unchecked deserialization into this type:
 ///
 /// ```compile_fail
-/// use rustic_applesauce::event::VerifiedEvent;
+/// use applecider::event::VerifiedEvent;
 ///
 /// let _: VerifiedEvent = serde_json::from_str("{}").unwrap();
 /// ```

@@ -145,7 +145,7 @@ impl PoolConfig {
   ///
   /// ```compile_fail
   /// #![deny(unused_must_use)]
-  /// use rustic_applesauce::relay::PoolConfig;
+  /// use applecider::relay::PoolConfig;
   /// PoolConfig::default().with_retry_attempts(1);
   /// ```
   ///
@@ -153,7 +153,7 @@ impl PoolConfig {
   ///
   /// ```
   /// #![deny(unused_must_use)]
-  /// use rustic_applesauce::relay::PoolConfig;
+  /// use applecider::relay::PoolConfig;
   /// let _ = PoolConfig::default().with_retry_attempts(1);
   /// ```
   #[must_use = "use the returned value to retain this setting"]
