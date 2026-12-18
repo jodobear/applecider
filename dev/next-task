@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Validate and claim local roadmap tasks. Python stdlib only; Unix local disk."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique_object)
+
+
+def fields(value, keys, label):
+    require(type(value) is dict and set(value) == set(keys), f"invalid {label} fields")
+
+
+def text(value):
+    return type(value) is str and bool(value.strip())
+
+
+def strings(value):
+    return type(value) is list and bool(value) and all(text(x) for x in value)
+
+
+def backlog(path):
+    data = load(path)
+    fields(data, ('version', 'tasks'), 'backlog')
+    require(type(data['version']) is int and data['version'] == 1, 'unsupported backlog version')
+    require(type(data['tasks']) is list and data['tasks'], 'tasks must be nonempty array')
+    tasks = {}
+    for task in data['tasks']:
+        fields(task, ('id', 'title', 'depends_on', 'owns', 'closure'), 'task')
+        ident = task['id']
+        require(text(ident) and re.fullmatch(r'[A-Z][A-Z0-9]*', ident), 'invalid task ID')
+        require(ident not in tasks, f'duplicate task: {ident}')
+        require(text(task['title']), f'invalid title: {ident}')
+        deps = task['depends_on']
+        require(type(deps) is list and all(text(d) for d in deps), f'invalid dependencies: {ident}')
+        require(len(deps) == len(set(deps)), f'duplicate dependencies: {ident}')
+        require(strings(task['owns']) and strings(task['closure']), f'missing ownership/closure: {ident}')
+        for scope in task['owns']:
+            require(not scope.startswith('/') and
+                    all(p not in ('.', '..') for p in scope.rstrip('/').split('/')) and
+                    not any(c in scope for c in '*?[]\\'), f'invalid ownership: {scope}')
+        require(len(set(task['owns'])) == len(task['owns']), f'duplicate ownership: {ident}')
+        tasks[ident] = task
+    visited, visiting = set(), set()
+
+    def visit(ident):
+        require(ident in tasks, f'missing dependency: {ident}')
+        require(ident not in visiting, f'dependency cycle: {ident}')
+        if ident in visited:
+            return
+        visiting.add(ident)
+        for dep in tasks[ident]['depends_on']:
+            visit(dep)
+        visiting.remove(ident)
+        visited.add(ident)
+
+    for ident in tasks:
+        visit(ident)
+    return tasks
+
+
+def overlap(left, right):
+    return any(a.rstrip('/') == b.rstrip('/') or
+               a.rstrip('/').startswith(b.rstrip('/') + '/') or
+               b.rstrip('/').startswith(a.rstrip('/') + '/')
+               for a in left['owns'] for b in right['owns'])
+
+
+def validate_state(state, tasks):
+    fields(state, ('version', 'tasks'), 'state')
+    require(type(state['version']) is int and state['version'] == 1, 'unsupported state version')
+    require(type(state['tasks']) is dict, 'state tasks must be object')
+    records = state['tasks']
+    require(all(type(r) is dict for r in records.values()), 'state records must be objects')
+    owners, active = set(), []
+    for ident, record in records.items():
+        require(ident in tasks, f'unknown state task: {ident}')
+        status = record.get('status')
+        require(status in ('claimed', 'done'), f'invalid status: {ident}')
+        fields(record, ('status', 'owner') if status == 'claimed' else
+               ('status', 'owner', 'revision', 'checks', 'artifacts'), 'record')
+        require(text(record['owner']), f'invalid owner: {ident}')
+        for dep in tasks[ident]['depends_on']:
+            require(records.get(dep, {}).get('status') == 'done', f'incomplete dependency: {ident}/{dep}')
+        if status == 'claimed':
+            require(record['owner'] not in owners, 'duplicate active owner')
+            owners.add(record['owner'])
+            require(all(not overlap(tasks[ident], tasks[other]) for other in active),
+                    f'conflicting active ownership: {ident}')
+            active.append(ident)
+        else:
+            require(text(record['revision']) and re.fullmatch(r'[0-9a-f]{40}', record['revision']),
+                    f'invalid revision: {ident}')
+            require(strings(record['checks']) and strings(record['artifacts']), f'missing evidence: {ident}')
+
+
+def eligible(tasks, state):
+    records = state['tasks']
+    active = [tasks[i] for i, r in records.items() if r['status'] == 'claimed']
+    return [task for ident, task in tasks.items() if ident not in records and
+            all(records.get(d, {}).get('status') == 'done' for d in task['depends_on']) and
+            all(not overlap(task, other) for other in active)]
+
+
+@contextmanager
+def locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep this inode stable across state replacement and process restarts.
+    with Path(str(path) + '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def save(path, state):
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, prefix=path.name + '.', delete=False) as out:
+            pending = Path(out.name)
+            json.dump(state, out, indent=2)
+            out.write('\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(pending, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def run(args):
+    tasks = backlog(args.backlog)
+    require(args.state.is_absolute(), 'state path must be absolute')
+    state_path = args.state.resolve()
+    require(not state_path.is_relative_to(ROOT), 'state must be outside source checkout')
+    with locked(state_path):
+        state = load(state_path) if state_path.exists() else {'version': 1, 'tasks': {}}
+        validate_state(state, tasks)
+        ready = eligible(tasks, state)
+        if args.command == 'validate':
+            return {'valid': True, 'eligible': [t['id'] for t in ready]}
+        if args.command == 'next':
+            return {'task': ready[0] if ready else None}
+        require(text(args.owner), 'owner must be nonempty')
+        if args.command == 'claim':
+            for ident, record in state['tasks'].items():
+                if record['status'] == 'claimed' and record['owner'] == args.owner:
+                    return {'task': tasks[ident], 'resumed': True}
+            if not ready:
+                return {'task': None, 'resumed': False}
+            task = ready[0]
+            state['tasks'][task['id']] = {'status': 'claimed', 'owner': args.owner}
+            save(state_path, state)
+            return {'task': task, 'resumed': False}
+        record = state['tasks'].get(args.task)
+        require(record == {'status': 'claimed', 'owner': args.owner}, 'task must be claimed by this owner')
+        state['tasks'][args.task] = dict(status='done', owner=args.owner, revision=args.revision,
+                                        checks=args.check, artifacts=args.artifact)
+        validate_state(state, tasks)
+        save(state_path, state)
+        return {'completed': args.task}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog='See docs/ROADMAP.md. JSON stdout; errors exit 2.')
+    parser.add_argument('--backlog', type=Path, default=ROOT / 'docs/backlog.json')
+    parser.add_argument('--state', type=Path, default=Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'applecider/tasks.json', help='shared absolute state path outside source checkout')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('validate', help='validate backlog and state; list eligible IDs')
+    commands.add_parser('next', help='preview first eligible task without claiming')
+    claim = commands.add_parser('claim', help='resume owner claim or claim first eligible task')
+    claim.add_argument('--owner', required=True)
+    complete = commands.add_parser('complete', help='record reviewed closure evidence for owned claim')
+    complete.add_argument('--owner', required=True)
+    complete.add_argument('--task', required=True)
+    complete.add_argument('--revision', required=True)
+    complete.add_argument('--check', action='append', required=True)
+    complete.add_argument('--artifact', action='append', required=True)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(run(args), sort_keys=True))
+    except (ValueError, OSError, RecursionError) as error:
+        print(f'next-task: {error}', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
