@@ -149,8 +149,6 @@ struct State<T, E> {
 struct Inner<T, E> {
   factory: Arc<Factory<T, E>>,
   config: ShareConfig,
-  on_demand: Arc<dyn Fn() + Send + Sync>,
-  on_idle: Arc<dyn Fn(ResetPolicy) + Send + Sync>,
   state: Mutex<State<T, E>>,
 }
 
@@ -202,26 +200,10 @@ where
   where
     F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
   {
-    Self::new_with_lifecycle(factory, config, || {}, |_| {})
-  }
-
-  pub(crate) fn new_with_lifecycle<F, D, I>(
-    factory: F,
-    config: ShareConfig,
-    on_demand: D,
-    on_idle: I,
-  ) -> Result<Self, CapacityError>
-  where
-    F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
-    D: Fn() + Send + Sync + 'static,
-    I: Fn(ResetPolicy) + Send + Sync + 'static,
-  {
     Ok(Self {
       inner: Arc::new(Inner {
         factory: Arc::new(factory),
         config,
-        on_demand: Arc::new(on_demand),
-        on_idle: Arc::new(on_idle),
         state: Mutex::new(State {
           next_id: 0,
           generation: None,
@@ -323,8 +305,6 @@ where
         terminal: Arc::clone(&generation.terminal),
       };
       self.lease_generation = Some(generation.id);
-      drop(state);
-      (self.inner.on_demand)();
       return;
     }
 
@@ -350,7 +330,6 @@ where
     });
     drop(state);
     Inner::start(&self.inner, id);
-    (self.inner.on_demand)();
   }
 }
 
@@ -476,7 +455,6 @@ where
       generation.refs == 0
     };
     if should_reset {
-      (inner.on_idle)(inner.config.reset_on_ref_count_zero);
       Self::schedule_reset(inner, id, inner.config.reset_on_ref_count_zero);
     }
   }
