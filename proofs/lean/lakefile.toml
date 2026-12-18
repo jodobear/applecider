@@ -1,0 +1,6 @@
+name = "profile_pilot"
+version = "0.1.0"
+defaultTargets = ["Profile"]
+
+[[lean_lib]]
+name = "Profile"
