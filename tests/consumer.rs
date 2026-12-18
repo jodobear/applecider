@@ -357,6 +357,7 @@ fn cargo_paths_override_is_checked_before_build() {
     r#"#!/bin/sh
 if [ "$1" = build ]; then
   pwd > "$CONSUMER_BUILD_MARKER"
+  printf '%s\n' "$@" > "$CONSUMER_BUILD_MARKER.args"
   exit 1
 fi
 exec "$CONSUMER_REAL_CARGO" "$@"
@@ -372,7 +373,10 @@ exec "$CONSUMER_REAL_CARGO" "$@"
   for (dependency, rejected) in [(foreign.as_path(), true), (root, false)] {
     std::fs::write(
       project.join(".cargo/config.toml"),
-      format!("paths = {}\n", json!([dependency])),
+      format!(
+        "paths = {}\n[build]\ntarget = \"wasm32-unknown-unknown\"\n",
+        json!([dependency])
+      ),
     )
     .unwrap();
     let output = Command::new(root.join("dev/consumer"))
@@ -399,7 +403,8 @@ exec "$CONSUMER_REAL_CARGO" "$@"
       String::from_utf8_lossy(&output.stderr)
     );
     let metadata: Value =
-      serde_json::from_slice(&std::fs::read(evidence.join("metadata.json")).unwrap()).unwrap();
+      serde_json::from_slice(&std::fs::read(evidence.join("metadata.json")).unwrap())
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
     let actual = metadata["packages"]
       .as_array()
       .unwrap()
@@ -422,11 +427,34 @@ exec "$CONSUMER_REAL_CARGO" "$@"
     if rejected {
       assert!(String::from_utf8_lossy(&output.stderr).contains("dependency differs"));
     } else {
+      let target = std::fs::read_to_string(evidence.join("target")).unwrap();
+      let args = std::fs::read_to_string(marker.with_extension("args")).unwrap();
+      assert!(args.contains(&format!("--target\n{}\n", target.trim())));
+      assert!(!target.trim().starts_with("wasm32"));
       assert_eq!(
         std::fs::read_to_string(&marker).unwrap().trim(),
         project.to_str().unwrap()
       );
     }
   }
+  std::fs::remove_file(&marker).unwrap();
+  std::fs::write(project.join(".cargo/config.toml"), "paths = [").unwrap();
+  let output = Command::new(root.join("dev/consumer"))
+    .current_dir(root)
+    .arg("check")
+    .arg(&project)
+    .env("PATH", &path)
+    .env("CONSUMER_REAL_CARGO", env!("CARGO"))
+    .env("CONSUMER_BUILD_MARKER", &marker)
+    .output()
+    .unwrap();
+  assert!(!output.status.success());
+  assert!(!marker.exists());
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(
+    stderr.contains("Offline consumer metadata failed"),
+    "{stderr}"
+  );
+  assert!(stderr.contains("config.toml"), "{stderr}");
   std::fs::remove_dir_all(scratch).unwrap();
 }

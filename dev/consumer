@@ -60,8 +60,18 @@ TASK
     git -C "$root" status --short > "$log/status"
     echo 'Inference cost unknown; source repairs and prior compile attempts unknown.' > "$log/limits"
     echo 'not run' > "$log/evaluator"
+    # The evaluator executes a native binary. Pin both resolution and build
+    # to its host, even when project config names a cross-compilation target.
+    consumer_target=$(cd "$project" && rustc -vV | sed -n 's/^host: //p')
+    test -n "$consumer_target" || { echo "Cannot determine native consumer target" >&2; exit 1; }
+    echo "Native consumer target $consumer_target"
+    echo "$consumer_target" > "$log/target"
     # Cargo discovers config from cwd, including project paths overrides.
-    (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo metadata --offline --locked --format-version 1) > "$log/metadata.json"
+    if ! (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo metadata --offline --locked --format-version 1 --filter-platform "$consumer_target") > "$log/metadata.json" 2> "$log/metadata.stderr"; then
+      echo "Offline consumer metadata failed; see $log/metadata.stderr. Cache dependencies for $consumer_target with the project's locked manifest." >&2
+      cat "$log/metadata.stderr" >&2
+      exit 1
+    fi
     python3 - "$root" "$project" "$log" <<'PYTHON'
 import hashlib, json, pathlib, sys
 root, project, log = map(pathlib.Path, sys.argv[1:])
@@ -77,12 +87,12 @@ files = sorted((project / "src").rglob("*"))
     for p in files if p.is_file()))
 PYTHON
     echo 'attempt 1' > "$log/build-attempts"
-    if ! (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline) > "$log/build.log" 2>&1; then
+    if ! (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline --target "$consumer_target") > "$log/build.log" 2>&1; then
       cat "$log/build.log" >&2
       exit 1
     fi
     cd "$root"
-    export FEED_PROBE="$project/target/debug/feed-probe"
+    export FEED_PROBE="$project/target/$consumer_target/debug/feed-probe"
     echo 'started' > "$log/evaluator"
     if ! cargo test --locked --test consumer -- --ignored --exact public_feed --nocapture 2>&1 | tee "$log/evaluator.log"; then
       echo 'failed' > "$log/evaluator"
