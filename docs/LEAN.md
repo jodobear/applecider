@@ -38,7 +38,11 @@ If `Arc`, containers or library calls block extraction, keep the narrower result
 
 ### Where the theorem stops
 
-A slot theorem says nothing about which events reach the slot. At capacity one, insert Alice 42, then Bob 50. Watch Bob. Carol 50 gets dropped, but her rank displaces Alice's remembered rank without advancing the revision. Release the watch and insert Alice 41. She becomes current. Omit Carol and Alice has no current profile. A backend replaying published changes up to revision 2 sees identical histories. Before promising restart parity, specify which state survives. Test short histories with watches, drops and evictions against an independent model after each step.
+A slot theorem says nothing about which events reach the slot. At capacity one, insert Alice `HIGH_42`, then `BOB_50`. Watch Bob. `CAROL_50` gets dropped, but her rank displaces Alice's remembered rank without advancing the revision. Release the watch and insert Alice `OLD_41`. She becomes current. Omit Carol and Alice has no current profile.
+
+Both branches have identical retained rows, sightings, current profiles and published changes at revision 2. The drop publishes no change or profile notification. [Store regression](../src/store.rs) `dropped_rank_can_displace_an_evicted_rank` preserves both branches. A backend replaying published changes up to revision 2 sees identical histories. Before promising restart parity, specify which state survives.
+
+Equal remembered ranks may return after eviction; older ranks may win after their cutoff is forgotten. Current-state recovery excludes private rank memory and active watches. It cannot promise restart equivalence. Test short histories with watches, drops and evictions against an independent model after each step. Admission, future-time checks, exact-ID provenance, eviction, watch lifetime and delivery remain outside the comparator claim.
 
 ## Proof workflow
 
