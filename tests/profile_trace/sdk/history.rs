@@ -26,7 +26,7 @@ async fn reduced_cap_flags_a_gap_and_still_reaches_older_notes() {
   for first in [2, 5] {
     bounded_trace(async {
       let rows = notes();
-      let (pool, mut remote) = relays(&[R1]);
+      let (pool, mut remote) = relays(&[R1, R2]);
       let r = &mut remote[0];
       let size = Capacity::new(7).unwrap();
       let (client, driver) = Client::open(EventStore::new(), size, || NOW);
@@ -67,8 +67,46 @@ async fn reduced_cap_flags_a_gap_and_still_reaches_older_notes() {
       let feed = client.timeline(&interval(), size).await.unwrap();
       assert_eq!(feed.events.len(), 6);
       assert_eq!(feed.events.last().unwrap().as_event().created_at, 99);
+
+      // Try only the unresolved second on a different source. A sighting
+      // from R2 must not credit R1 for the missing note.
+      let second = Filter {
+        since: Some(100),
+        until: Some(100),
+        limit: Some(3),
+        ..interval()
+      };
+      let mut repair = client.history(&pool[1], second.clone(), size);
+      let other = &mut remote[1];
+      let (result, ()) = tokio::join!(repair.next_page(TIMEOUT), async {
+        assert_eq!(json!(other.accept().await), json!([second]));
+        for row in rows.iter().filter(|r| r.created_at == 100) {
+          other.send(row.clone());
+        }
+        other.eose();
+      });
+      assert_eq!(
+        result.unwrap().unwrap().progress,
+        PageProgress::Overlap(100)
+      );
+      let repaired = client.timeline(&interval(), size).await.unwrap();
+      assert_eq!(repaired.events.len(), 7);
       client.shutdown();
-      task.await.unwrap();
+      let store = task.await.unwrap();
+      for (i, row) in rows.iter().enumerate() {
+        let sources: Vec<_> = store
+          .seen_on(&row.id)
+          .unwrap()
+          .iter()
+          .map(|r| r.as_str())
+          .collect();
+        let expected: &[_] = match i {
+          3 | 4 => &[R1, R2],
+          5 => &[R2],
+          _ => &[R1],
+        };
+        assert_eq!(sources, expected);
+      }
     })
     .await;
   }
@@ -107,6 +145,45 @@ async fn timeout_forgery_and_cancellation_preserve_the_request() {
     }
     client.shutdown();
     assert_eq!(task.await.unwrap().len(), 1);
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_limit_skips_contact_and_full_store_blocks_progress() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1]);
+    let size = Capacity::new(1).unwrap();
+    let mut store = EventStore::new().with_event_capacity(size);
+    store.insert(verified(OLD_41), None, NOW);
+    let (client, driver) = Client::open(store, size, || NOW);
+    let task = tokio::spawn(driver);
+    let _pin = client.watch_profile(ALICE).await.unwrap();
+    let zero = Filter {
+      limit: Some(0),
+      ..interval()
+    };
+    assert!(
+      client
+        .history(&pool[0], zero, size)
+        .next_page(TIMEOUT)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let mut cursor = client.history(&pool[0], interval(), size);
+    let original = cursor.pending().cloned().unwrap();
+    let (response, ()) = tokio::join!(cursor.next_page(TIMEOUT), async {
+      assert_eq!(json!(remote[0].accept().await), json!([original]));
+      remote[0].send(notes()[0].clone());
+      remote[0].eose();
+    });
+    let page = response.unwrap().unwrap();
+    assert_eq!(page.report.dropped, 1);
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(json!(cursor.pending()), json!(original));
+    client.shutdown();
+    assert_eq!(task.await.unwrap().revision(), 1);
   })
   .await
 }
