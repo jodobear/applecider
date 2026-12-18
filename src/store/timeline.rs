@@ -2,7 +2,7 @@ use super::EventStore;
 use crate::event::{Filter, VerifiedEvent, replacement_rank};
 use crate::streams::Capacity;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Only rows enter the tree. A seek key sorts before every verified ID at
 // its second, so inclusive upper bounds work even at u64::MAX.
@@ -58,11 +58,11 @@ impl Index {
     self.0.remove(&Key::Author(event.clone()));
   }
 
-  fn window<'a>(&'a self, filter: &'a Filter) -> impl Iterator<Item = &'a VerifiedEvent> {
-    let author = match filter.authors.as_deref() {
-      Some([author]) => Some(author.as_str()),
-      _ => None,
-    };
+  fn window<'a>(
+    &'a self,
+    filter: &Filter,
+    author: Option<&'a str>,
+  ) -> impl Iterator<Item = &'a VerifiedEvent> {
     let since = filter.since.unwrap_or(0);
     let start = Key::Before(author, filter.until.unwrap_or(u64::MAX));
     self.0.range(start..).map_while(move |key| {
@@ -72,6 +72,29 @@ impl Index {
         _ => return None,
       };
       (row.as_event().created_at >= since).then_some(row)
+    })
+  }
+
+  // Keep one head per nonempty author range. Equal ranks imply the same
+  // event ID and author, so repeated selectors share one cursor.
+  fn merged<'a>(
+    &'a self,
+    filter: &'a Filter,
+    authors: &'a [String],
+  ) -> impl Iterator<Item = &'a VerifiedEvent> {
+    let mut heads = BTreeMap::new();
+    for author in authors {
+      let mut range = self.window(filter, Some(author));
+      if let Some(row) = range.next() {
+        heads.insert(replacement_rank(row.as_event()), (row, range));
+      }
+    }
+    std::iter::from_fn(move || {
+      let (_, (row, mut range)) = heads.pop_first()?;
+      if let Some(next) = range.next() {
+        heads.insert(replacement_rank(next.as_event()), (next, range));
+      }
+      Some(row)
     })
   }
 }
@@ -91,24 +114,54 @@ impl EventStore {
   /// Reads local history without starting network work or pinning rows.
   ///
   /// Matches the full filter before applying the smaller of `size` and
-  /// `filter.limit`. Ties use the lower event ID. Seeks to the time window
-  /// and stops when the requested page fills. An empty page proves no local match
-  /// only when the requested limit is positive and the filter is supported.
+  /// `filter.limit`. Ties use the lower event ID. Exact IDs use direct lookups.
+  /// Other queries seek to the time window, merging selected author ranges
+  /// when needed. An empty page proves no local match only when the requested
+  /// limit is positive and the filter is supported.
   /// Use [`Self::profile`] for the current profile and its eviction rules.
   pub fn timeline(&self, filter: &Filter, size: Capacity) -> Timeline {
     let limit = size.get().min(filter.limit.unwrap_or(usize::MAX));
-    let events = self
-      .by_time
-      .window(filter)
-      .filter(|row| filter.matches(row.as_event()))
-      .take(limit)
-      .cloned()
-      .collect();
+    let events = if limit == 0 {
+      Vec::new()
+    } else if let Some(ids) = &filter.ids {
+      // Exact IDs already have an index. Keep only the best matching K.
+      let mut best = BTreeMap::new();
+      for row in ids
+        .iter()
+        .filter_map(|id| self.get(id))
+        .filter(|row| filter.matches(row.as_event()))
+      {
+        best.insert(replacement_rank(row.as_event()), row);
+        if best.len() > limit {
+          best.pop_last();
+        }
+      }
+      best.into_values().cloned().collect()
+    } else {
+      let index = &self.by_time;
+      match filter.authors.as_deref() {
+        Some([author]) => page(index.window(filter, Some(author)), filter, limit),
+        Some(authors) => page(index.merged(filter, authors), filter, limit),
+        None => page(index.window(filter, None), filter, limit),
+      }
+    };
     Timeline {
       revision: self.revision(),
       events,
     }
   }
+}
+
+fn page<'a>(
+  rows: impl Iterator<Item = &'a VerifiedEvent>,
+  filter: &Filter,
+  limit: usize,
+) -> Vec<VerifiedEvent> {
+  rows
+    .filter(|row| filter.matches(row.as_event()))
+    .take(limit)
+    .cloned()
+    .collect()
 }
 
 #[cfg(test)]
@@ -134,7 +187,7 @@ mod tests {
     };
     let rows: Vec<_> = store
       .by_time
-      .window(&filter)
+      .window(&filter, None)
       .map(|row| row.as_event().created_at)
       .collect();
     assert_eq!(rows, [42, 42]);
@@ -152,13 +205,10 @@ mod tests {
       ..Filter::default()
     };
     let expected = verified(LOW_42);
-    let mut window = store.by_time.window(&filter);
+    let mut window = store.by_time.window(&filter, Some(ALICE));
     assert_eq!(window.next().unwrap().as_event().id, expected.as_event().id);
     assert!(window.next().is_none());
-    let missing = Filter {
-      authors: Some(vec!["0".repeat(64)]),
-      ..Filter::default()
-    };
-    assert_eq!(store.by_time.window(&missing).count(), 0);
+    let missing = "0".repeat(64);
+    assert_eq!(store.by_time.window(&filter, Some(&missing)).count(), 0);
   }
 }

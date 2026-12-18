@@ -135,3 +135,68 @@ fn shrinking_a_populated_store_removes_every_evicted_row_from_history() {
     [id(NOTE_60), id(BOB_50)]
   );
 }
+
+#[test]
+fn merged_authors_and_exact_ids_match_scan_with_duplicates_and_exclusions() {
+  let rows = [NOTE_60, BOB_50, fixtures::CAROL_50, LOW_42, HIGH_42, OLD_41].map(verified);
+  let mut store = EventStore::new();
+  for row in &rows {
+    store.insert(row.clone(), None, NOW);
+  }
+  let mut ordered: Vec<_> = rows.iter().map(|v| v.as_event()).collect();
+  ordered.sort_by_key(|e| (std::cmp::Reverse(e.created_at), &e.id));
+  let all_authors = rows
+    .iter()
+    .rev()
+    .map(|e| e.as_event().pubkey.clone())
+    .collect::<Vec<_>>();
+  let mut all_ids = rows
+    .iter()
+    .rev()
+    .map(|e| e.as_event().id.clone())
+    .collect::<Vec<_>>();
+  all_ids.extend([id(BOB_50), "0".repeat(64)]);
+  for authors in [
+    None,
+    Some(all_authors),
+    Some(vec![ALICE.into(), ALICE.into()]),
+    Some(vec![rows[1].as_event().pubkey.clone(), ALICE.into()]),
+  ] {
+    for selected in [
+      None,
+      Some(all_ids.clone()),
+      Some(vec![]),
+      Some(vec![id(LOW_42), id(LOW_42), id(BOB_50)]),
+    ] {
+      for kinds in [None, Some(vec![0]), Some(vec![1])] {
+        let mut filter = Filter {
+          authors: authors.clone(),
+          ids: selected.clone(),
+          kinds,
+          since: Some(42),
+          until: Some(60),
+          ..Filter::default()
+        };
+        for tag in [None, Some("#t"), Some("unsupported")] {
+          filter.tags.clear();
+          if let Some(key) = tag {
+            filter.tags.insert(key.to_owned(), vec!["missing".into()]);
+          }
+          let scan: Vec<_> = ordered
+            .iter()
+            .filter(|r| filter.matches(r))
+            .map(|r| &r.id)
+            .collect();
+          for size in 1..=rows.len() {
+            assert!(
+              ids(&store, &filter, size)
+                .iter()
+                .eq(scan.iter().copied().take(size)),
+              "{filter:?} {size}"
+            );
+          }
+        }
+      }
+    }
+  }
+}
