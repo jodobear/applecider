@@ -35,6 +35,8 @@ Inactive profile-watch senders are reclaimed during valid watch registrations, p
 5. Group adds source identity, merges member work, suppresses repeated claimed event IDs within bounded activation cache. Finite default is first EOSE plus grace. Drain until stream ends; other members can still reply during grace. Source exhaustion can finish sooner.
 6. App drops views, requests shutdown, awaits returned driver. Retry requires explicit caller policy. [Live demo](../examples/demo/demos/relay_websocket.rs) reactivates subscription after terminal sessions.
 
+Lazy specs and views warn when discarded, as do consuming builders whose returned settings would be lost. Poll retained operations/views to run them; use `let _ = ...` for intentional discard. Direct operation drop releases its owned stream and lease. Shared views follow their configured reset policy: `Shared` defaults to 60 seconds after final active-view drop, while `OperationSpec::share` requests immediate source-task cancellation. Task cleanup may finish later. Relay cancellation attempts bounded, best-effort CLOSE on the original session; it does not await a flush or acknowledgement. Await the owned driver after shutdown to confirm cleanup.
+
 `ManagedSocket::events()` registers a bounded receiver immediately and acquires connection demand on first poll. `ManagedSocket::subscribe()` acquires a lease immediately and yields `Result<ConnectionEvent, StreamError>`. Both views report one terminal event and end with their selected session. `ConnectionLease::wait_open()` returns that session's retained setup, EOF, I/O or shutdown error; fresh demand is required for a replacement. `state()`, `current_state()`, `backoff_state()` remain passive.
 
 ### Relay capabilities

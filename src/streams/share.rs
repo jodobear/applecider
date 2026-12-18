@@ -64,18 +64,21 @@ impl ShareConfig {
   }
 
   /// Sets the policy applied after a source error.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_error_reset(mut self, policy: ResetPolicy) -> Self {
     self.reset_on_error = policy;
     self
   }
 
   /// Sets the policy applied after source completion.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_complete_reset(mut self, policy: ResetPolicy) -> Self {
     self.reset_on_complete = policy;
     self
   }
 
   /// Sets the policy applied when the final live view is dropped.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_ref_count_reset(mut self, policy: ResetPolicy) -> Self {
     self.reset_on_ref_count_zero = policy;
     self
@@ -86,6 +89,7 @@ impl ShareConfig {
   ///
   /// Replay remains bounded to one value and is cleared when its generation is
   /// discarded by one of the configured reset policies.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_replay_latest(mut self) -> Self {
     self.replay_latest = true;
     self
@@ -151,6 +155,27 @@ struct Inner<T, E> {
 }
 
 /// A cloneable, inert specification that shares one cold source generation.
+///
+/// The first polled view starts the source task. Dropping the final active view
+/// follows [`ShareConfig::with_ref_count_reset`], which defaults to a 60-second
+/// delay. Reset requests task cancellation; resource cleanup may finish later.
+///
+/// Poll a view to start the shared source.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// let _ = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
+/// ```
+#[must_use = "shared sources do nothing until a view is polled"]
 pub struct Shared<T, E> {
   inner: Arc<Inner<T, E>>,
 }
@@ -238,6 +263,28 @@ enum ViewState<T, E> {
 }
 
 /// One independently polled view of a [`Shared`] source.
+///
+/// Unpolled views acquire no demand. Dropping one active view preserves its
+/// siblings; dropping the last follows the source's configured reset policy.
+///
+/// Poll the view to receive values.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// let shared = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
+/// shared.events();
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::{Shared, ShareConfig};
+/// let shared = Shared::<u8, ()>::new(|| Box::pin(futures_util::stream::empty()), ShareConfig::default()).unwrap();
+/// let _ = shared.events();
+/// ```
+#[must_use = "shared views receive no values unless polled"]
 pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   inner: Arc<Inner<T, E>>,
   state: ViewState<T, E>,

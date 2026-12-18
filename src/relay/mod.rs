@@ -32,7 +32,7 @@
 //! })
 //! .await;
 //!
-//! // Dropping the live view sends CLOSE and releases its demand.
+//! // Dropping the live view attempts best-effort CLOSE and releases demand.
 //! drop(live);
 //! relay.shutdown();
 //! driver.await??;

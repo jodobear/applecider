@@ -119,24 +119,44 @@ impl PoolConfig {
   }
 
   /// Returns a derived config with different physical connection defaults.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_connection_config(mut self, connection: ConnectionConfig) -> Self {
     self.connection = connection;
     self
   }
 
   /// Returns a derived config with different typed-relay defaults.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_relay_config(mut self, relay: RelayConfig) -> Self {
     self.relay = relay;
     self
   }
 
   /// Returns a derived config with a different bounded delivery default.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_operation_capacity(mut self, operation_capacity: usize) -> Self {
     self.operation_capacity = operation_capacity;
     self
   }
 
   /// Returns a derived config with a different opt-in retry count.
+  ///
+  /// Ignoring the returned configuration loses the override.
+  ///
+  /// ```compile_fail
+  /// #![deny(unused_must_use)]
+  /// use rustic_applesauce::relay::PoolConfig;
+  /// PoolConfig::default().with_retry_attempts(1);
+  /// ```
+  ///
+  /// Intentional discard remains explicit:
+  ///
+  /// ```
+  /// #![deny(unused_must_use)]
+  /// use rustic_applesauce::relay::PoolConfig;
+  /// let _ = PoolConfig::default().with_retry_attempts(1);
+  /// ```
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_retry_attempts(mut self, retry_attempts: usize) -> Self {
     self.retry_attempts = retry_attempts;
     self
@@ -603,6 +623,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Derives a handle with an operation-local retry override.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_retry_attempts(mut self, retry_attempts: usize) -> Self {
     self.retry_attempts = retry_attempts;
     self
@@ -628,6 +649,10 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Creates a finite request with an activation-local deadline override.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, as for [`Relay::request_with_timeout`].
   pub fn request_with_timeout(
     &self,
     filters: Vec<Filter>,
@@ -650,6 +675,10 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Creates a publish operation with an activation-local deadline override.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, as for [`Relay::publish_with_timeout`].
   pub fn publish_with_timeout(
     &self,
     event: crate::event::Event,
