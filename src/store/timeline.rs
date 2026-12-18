@@ -124,12 +124,13 @@ impl EventStore {
     let events = if limit == 0 {
       Vec::new()
     } else if let Some(ids) = &filter.ids {
-      // Exact IDs already have an index. Keep only the best matching K.
+      // Each lookup establishes ID membership. Rechecking the ID list
+      // for every hit would be quadratic. Keep only the best matching K.
       let mut best = BTreeMap::new();
       for row in ids
         .iter()
         .filter_map(|id| self.get(id))
-        .filter(|row| filter.matches(row.as_event()))
+        .filter(|row| filter.matches_after_id(row.as_event()))
       {
         best.insert(replacement_rank(row.as_event()), row);
         if best.len() > limit {

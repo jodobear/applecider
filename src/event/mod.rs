@@ -152,6 +152,12 @@ impl Filter {
     {
       return false;
     }
+    self.matches_after_id(event)
+  }
+
+  // The caller must establish ID membership first, either here or by
+  // looking up a selected ID in the store's exact-key map.
+  pub(crate) fn matches_after_id(&self, event: &Event) -> bool {
     if self
       .authors
       .as_ref()
