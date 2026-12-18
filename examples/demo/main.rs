@@ -1,7 +1,7 @@
 mod demos;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
   // Select explicitly so dependency feature unification cannot make the
   // process-level provider ambiguous before the first TLS handshake.
   rustls::crypto::aws_lc_rs::default_provider()
@@ -12,11 +12,6 @@ async fn main() {
   let demo = args.next().unwrap_or_default();
   let options: Vec<String> = args.collect();
   let endpoint = options.iter().find(|arg| !arg.starts_with("--")).cloned();
-  let count = options
-    .iter()
-    .find_map(|arg| arg.strip_prefix("--count="))
-    .and_then(|value| value.parse().ok())
-    .unwrap_or(5);
   let seconds = options
     .iter()
     .find_map(|arg| arg.strip_prefix("--seconds="))
@@ -24,7 +19,13 @@ async fn main() {
 
   match demo.as_str() {
     "relay-websocket" => demos::relay_websocket::run(endpoint, seconds).await,
-    "relay-group" => demos::relay_group::run(endpoint, count).await,
+    "relay-group" => match demos::relay_group::Options::parse(&options) {
+      Ok(options) => demos::relay_group::run(options).await,
+      Err(error) => {
+        eprintln!("[demo] {error}");
+        return std::process::ExitCode::FAILURE;
+      }
+    },
     _ => {
       println!("Nostr client stream demo");
       println!();
@@ -34,10 +35,11 @@ async fn main() {
         "  relay-websocket [url] [--seconds=N]  live reconnecting subscription (default: wss://nos.lol, until Ctrl-C)"
       );
       println!(
-        "  relay-group [monitor] [--count=N]  one request across N random NIP-66 relays (default: wss://relay.nostr.watch, 5)"
+        "  relay-group [monitor] [--count=N] [--allow-relay=URL]...  request up to N verified, explicitly permitted NIP-66 relays (default monitor: wss://relay.nostr.watch, count: 5, permissions: none)"
       );
     }
   }
 
   tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+  std::process::ExitCode::SUCCESS
 }

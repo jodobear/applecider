@@ -26,8 +26,8 @@ Native TLS enables rustls's aws-lc-rs provider and prefers hybrid post-quantum k
 # Live subscription, explicit retry across transport sessions. Stop after 10 seconds.
 cargo run --locked --example demo -- relay-websocket wss://nos.lol --seconds=10
 
-# Discover NIP-66 relays, request across five selected relays.
-cargo run --locked --example demo -- relay-group wss://relay.nostr.watch --count=5
+# Query NIP-66 monitor, then request up to two discovered, permitted relays.
+cargo run --locked --example demo -- relay-group wss://relay.nostr.watch --count=2 --allow-relay=wss://nos.lol --allow-relay=wss://relay.damus.io
 
 # Fetch one author's profile from two relays, then follow it for a minute,
 # reconnecting a lost relay up to three times in a row.
@@ -39,6 +39,8 @@ cargo doc --locked --no-deps --open
 ```
 
 [Demo dispatcher](examples/demo/main.rs) defines flags/defaults. [relay-websocket](examples/demo/demos/relay_websocket.rs) shows live retry and shutdown. [relay-group](examples/demo/demos/relay_group.rs) shows discovery and fan-out. The [profile CLI](examples/profile/main.rs) reads a profile from a file of signed events (`read --import=FILE`), fetches it, or follows it. It prints JSON lines to stdout and diagnostics to stderr. Relay text and decoded events remain untrusted input.
+
+Group discovery checks original request filter and event signature before reading relay hints. Repeat `--allow-relay=URL` for each permitted destination. Permissions match canonical URLs exactly, including paths and queries. Without permissions, only monitor query runs. Monitor permission does not authorize its URL as a discovered destination. `--count` accepts 1 through 64, defaults to 5, and limits selection after permission checks.
 
 ## Documentation
 

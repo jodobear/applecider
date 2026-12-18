@@ -78,15 +78,9 @@ pub fn stamp(elapsed: Duration) -> String {
   format!("+{:.2}s", elapsed.as_secs_f64())
 }
 
-/// Returns a relay identity without its scheme and root slash for compact log
-/// lines. Discovered identities come from peers, so the rest is [`printable`].
+/// Names a relay identity by host and port, omitting possible path/query tokens.
 pub fn relay_host(relay: &RelayIdentity) -> String {
-  let text = relay.as_str();
-  let text = text
-    .strip_prefix("wss://")
-    .or_else(|| text.strip_prefix("ws://"))
-    .unwrap_or(text);
-  printable(text.strip_suffix('/').unwrap_or(text))
+  url_host(relay.as_str())
 }
 
 /// Names a relay URL from the command line by host and port alone, since its
@@ -127,7 +121,8 @@ pub fn printable(text: impl std::fmt::Display) -> String {
 
 #[cfg(test)]
 mod tests {
-  use super::{printable, short_id, url_host};
+  use super::{printable, relay_host, short_id, url_host};
+  use rustic_applesauce::relay::RelayIdentity;
 
   #[test]
   fn printable_escapes_terminal_controls_and_keeps_readable_unicode() {
@@ -171,5 +166,14 @@ mod tests {
     ] {
       assert_eq!(url_host(url), expected, "{url}");
     }
+  }
+
+  #[test]
+  fn relay_host_omits_permission_path_and_query() {
+    let relay =
+      RelayIdentity::try_new("wss://relay.example:4443/SECRET/feed?token=SECRET").unwrap();
+    assert_eq!(relay_host(&relay), "relay.example:4443");
+    let relay = RelayIdentity::try_new("ws://[::1]:7777/SECRET?token=SECRET").unwrap();
+    assert_eq!(relay_host(&relay), "[::1]:7777");
   }
 }

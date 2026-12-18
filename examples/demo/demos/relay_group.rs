@@ -1,7 +1,9 @@
 use super::relay_common::{print_group_request, printable, relay_host, stamp, url_host};
 use futures_util::StreamExt;
+use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::relay::{
-  PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent, WebSocketRelayFactory,
+  GroupConfig, PoolConfig, RelayFactory, RelayGroup, RelayIdentity, RelayPool, RequestEvent,
+  TypedRelaySocket, WebSocketRelayFactory,
 };
 use rustic_applesauce::{Event, Filter};
 use std::collections::BTreeSet;
@@ -12,8 +14,58 @@ const DEFAULT_MONITOR: &str = "wss://relay.nostr.watch";
 /// Kind 30166: NIP-66 relay discovery.
 const RELAY_DISCOVERY_KIND: u64 = 30166;
 
-pub async fn run(monitor: Option<String>, count: usize) {
-  let monitor = monitor.unwrap_or_else(|| DEFAULT_MONITOR.into());
+/// Explicit monitor permission and exact discovered destinations for this run.
+#[derive(Debug)]
+pub struct Options {
+  monitor: RelayIdentity,
+  count: usize,
+  allowed: BTreeSet<RelayIdentity>,
+}
+
+impl Options {
+  pub fn parse(args: &[String]) -> Result<Self, String> {
+    let mut monitor = None;
+    let mut count = None;
+    let mut allowed = BTreeSet::new();
+    let max = GroupConfig::default().membership_capacity().get();
+    for arg in args {
+      if let Some(url) = arg.strip_prefix("--allow-relay=") {
+        allowed.insert(RelayIdentity::try_new(url).map_err(|_| "invalid --allow-relay URL")?);
+      } else if let Some(value) = arg.strip_prefix("--count=") {
+        if count.is_some() {
+          return Err("--count may appear only once".into());
+        }
+        count = Some(
+          value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| format!("--count must be an integer in 1..={max}"))?,
+        );
+      } else if arg == "--allow-relay" {
+        return Err("expected --allow-relay=URL".into());
+      } else if arg == "--count" {
+        return Err("expected --count=N".into());
+      } else if arg.starts_with('-') {
+        return Err("unknown relay-group option".into());
+      } else {
+        if monitor.is_some() {
+          return Err("relay-group accepts only one monitor URL".into());
+        }
+        monitor = Some(RelayIdentity::try_new(arg).map_err(|_| "invalid monitor URL")?);
+      }
+    }
+    Ok(Self {
+      monitor: monitor
+        .unwrap_or_else(|| RelayIdentity::try_new(DEFAULT_MONITOR).expect("valid default monitor")),
+      count: count.unwrap_or(5),
+      allowed,
+    })
+  }
+}
+
+pub async fn run(options: Options) {
+  let count = options.count;
   println!("=== one request across {count} random NIP-66 relays ===");
   println!("[demo] group requests complete on the first EOSE plus a 5 second grace");
 
@@ -28,11 +80,22 @@ pub async fn run(monitor: Option<String>, count: usize) {
   };
   let driver = tokio::spawn(driver);
 
-  let discovered = discover_relays(&pool, &monitor).await;
+  run_with_pool(&pool, options.monitor.as_str(), count, &options.allowed).await;
+  shutdown(&pool, driver).await;
+}
+
+async fn run_with_pool<F: RelayFactory>(
+  pool: &RelayPool<F>,
+  monitor: &str,
+  count: usize,
+  allowed: &BTreeSet<RelayIdentity>,
+) where
+  <F::Socket as TypedRelaySocket>::ParentEvent: std::fmt::Debug,
+{
+  let discovered = discover_relays(pool, monitor, allowed).await;
   let chosen = choose(discovered, count);
   if chosen.is_empty() {
-    println!("[discovery] no usable relays");
-    shutdown(&pool, driver).await;
+    println!("[discovery] no verified permitted relays");
     return;
   }
   println!("[discovery] requesting from {} relays:", chosen.len());
@@ -44,7 +107,6 @@ pub async fn run(monitor: Option<String>, count: usize) {
     Ok(group) => group,
     Err(error) => {
       eprintln!("[demo] group setup failed: {error}");
-      shutdown(&pool, driver).await;
       return;
     }
   };
@@ -98,15 +160,17 @@ pub async fn run(monitor: Option<String>, count: usize) {
       relay_host(relay)
     );
   }
-
-  shutdown(&pool, driver).await;
 }
 
 /// Drains one finite request for NIP-66 discovery events from a single monitor.
-async fn discover_relays(
-  pool: &RelayPool<WebSocketRelayFactory>,
+async fn discover_relays<F: RelayFactory>(
+  pool: &RelayPool<F>,
   monitor: &str,
-) -> BTreeSet<RelayIdentity> {
+  allowed: &BTreeSet<RelayIdentity>,
+) -> BTreeSet<RelayIdentity>
+where
+  <F::Socket as TypedRelaySocket>::ParentEvent: std::fmt::Debug,
+{
   println!(
     "[discovery] querying {} for kind {RELAY_DISCOVERY_KIND} events",
     url_host(monitor)
@@ -125,7 +189,7 @@ async fn discover_relays(
   };
   let mut events = Box::pin(
     monitor_relay
-      .request_with_timeout(vec![filter], Duration::from_secs(10))
+      .request_with_timeout(vec![filter.clone()], Duration::from_secs(10))
       .activate(),
   );
 
@@ -135,11 +199,22 @@ async fn discover_relays(
     match item {
       Ok(RequestEvent::Event(event)) => {
         seen += 1;
-        // RelayIdentity canonicalizes and rejects anything that is not a ws or
-        // wss URL, which drops the tor, i2p, and malformed `d` values monitors
-        // publish alongside clearnet relays.
-        if let Some(url) = discovery_url(&event)
+        if !filter.matches(&event) {
+          println!("[discovery] rejected EVENT outside original filter");
+          continue;
+        }
+        let event = match VerifiedEvent::try_from(event) {
+          Ok(event) => event,
+          Err(_) => {
+            println!("[discovery] rejected unverifiable EVENT");
+            continue;
+          }
+        };
+        // Verification authenticates the hint, never its destination permission.
+        // Only exact canonical permissions may reach group admission/pool lookup.
+        if let Some(url) = discovery_url(event.as_event())
           && let Ok(identity) = RelayIdentity::try_new(url)
+          && allowed.contains(&identity)
         {
           relays.insert(identity);
         }
@@ -156,7 +231,7 @@ async fn discover_relays(
     }
   }
   println!(
-    "[discovery] {seen} discovery events yielded {} usable relays",
+    "[discovery] {seen} discovery events yielded {} verified permitted relays",
     relays.len()
   );
   relays
@@ -211,5 +286,349 @@ async fn shutdown(
     Ok(Ok(())) => println!("[driver] stopped cleanly"),
     Ok(Err(error)) => println!("[driver] {error}"),
     Err(error) => println!("[driver] task failed: {error}"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use futures_util::future::BoxFuture;
+  use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
+  use nostr::key::Keys;
+  use nostr::types::Timestamp;
+  use rustic_applesauce::event::VerifiedEvent;
+  use rustic_applesauce::relay::{
+    Relay, RelayCapabilities, RelayEvent, RelayMessage, ReqAdmissionError, ReqMode,
+    TypedRelaySocket,
+  };
+  use rustic_applesauce::streams::{BoxStream, Driver, SendCleanup, SendError};
+  use std::convert::Infallible;
+  use std::sync::{Arc, Mutex};
+  use tokio::sync::{Notify, broadcast, watch};
+  use tokio_stream::wrappers::BroadcastStream;
+
+  fn signed(kind: u16, tags: Vec<Vec<&str>>) -> Event {
+    let keys = Keys::parse(&format!("{:064x}", 3)).unwrap();
+    let unsigned = EventBuilder::new(Kind::from_u16(kind), "")
+      .tags(tags.into_iter().map(|tag| Tag::parse(tag).unwrap()))
+      .custom_created_at(Timestamp::from_secs(60))
+      .finalize_unsigned(keys.public_key());
+    let signature = keys.sign_schnorr_with_aux_rand(
+      &Default::default(),
+      unsigned.compute_id().as_bytes(),
+      &[0; 32],
+    );
+    let event = unsigned.add_signature(signature).unwrap();
+    let event: Event = serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
+    VerifiedEvent::try_from(event).unwrap().into_event()
+  }
+
+  fn discovery(url: &str) -> Event {
+    signed(RELAY_DISCOVERY_KIND as u16, vec![vec!["d", url]])
+  }
+
+  #[derive(Clone, Debug)]
+  struct Parent;
+  impl rustic_applesauce::relay::ParentSignal for Parent {}
+
+  #[derive(Default)]
+  struct Attempts {
+    created: Mutex<Vec<RelayIdentity>>,
+    driven: Mutex<Vec<RelayIdentity>>,
+    requested: Mutex<Vec<RelayIdentity>>,
+  }
+
+  #[derive(Clone)]
+  struct ScriptedSocket {
+    identity: RelayIdentity,
+    script: Vec<Event>,
+    attempts: Arc<Attempts>,
+    replies: broadcast::Sender<RelayEvent<Parent>>,
+    started: watch::Receiver<bool>,
+    stopped: Arc<Notify>,
+  }
+
+  impl TypedRelaySocket for ScriptedSocket {
+    type ParentEvent = Parent;
+
+    fn relay_events(&self) -> BoxStream<RelayEvent<Parent>> {
+      Box::pin(BroadcastStream::new(self.replies.subscribe()).map(|item| item.unwrap()))
+    }
+
+    fn send_req(
+      &self,
+      id: String,
+      filters: Vec<Filter>,
+      _: ReqMode,
+      mut cleanup: SendCleanup,
+    ) -> BoxFuture<'static, Result<SendCleanup, ReqAdmissionError>> {
+      let mut socket = self.clone();
+      Box::pin(async move {
+        // Requests cannot complete unless the real pool driver polls this child.
+        socket.started.wait_for(|started| *started).await.unwrap();
+        cleanup.arm();
+        socket
+          .attempts
+          .requested
+          .lock()
+          .unwrap()
+          .push(socket.identity);
+        if filters[0].kinds == Some(vec![RELAY_DISCOVERY_KIND]) {
+          assert_eq!(filters.len(), 1);
+          assert_eq!(filters[0].limit, Some(500));
+          for event in socket.script {
+            socket
+              .replies
+              .send(RelayEvent::Message(RelayMessage::Event {
+                id: id.clone(),
+                event,
+              }))
+              .unwrap();
+          }
+        } else {
+          assert_eq!(filters[0].kinds, Some(vec![1]));
+        }
+        socket
+          .replies
+          .send(RelayEvent::Message(RelayMessage::Eose { id }))
+          .unwrap();
+        Ok(cleanup)
+      })
+    }
+
+    fn close_req(&self, _: String) -> Result<(), SendError> {
+      Ok(())
+    }
+    fn send_event(
+      &self,
+      _: Event,
+    ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Parent>>> {
+      Box::pin(async { Ok(()) })
+    }
+    fn capabilities(&self) -> RelayCapabilities {
+      RelayCapabilities::WIRE
+    }
+    fn shutdown(&self) {
+      self.stopped.notify_one();
+    }
+  }
+
+  struct ScriptedFactory {
+    script: Vec<Event>,
+    attempts: Arc<Attempts>,
+  }
+
+  impl RelayFactory for ScriptedFactory {
+    type Socket = ScriptedSocket;
+    type Error = Infallible;
+
+    fn create(
+      &self,
+      identity: &RelayIdentity,
+      _: &PoolConfig,
+    ) -> Result<(Relay<Self::Socket>, Driver), Infallible> {
+      self.attempts.created.lock().unwrap().push(identity.clone());
+      let (started, observed) = watch::channel(false);
+      let stopped = Arc::new(Notify::new());
+      let socket = ScriptedSocket {
+        identity: identity.clone(),
+        script: self.script.clone(),
+        attempts: self.attempts.clone(),
+        replies: broadcast::channel(64).0,
+        started: observed,
+        stopped: stopped.clone(),
+      };
+      let attempts = self.attempts.clone();
+      let identity = identity.clone();
+      let driver = Box::pin(async move {
+        attempts.driven.lock().unwrap().push(identity);
+        started.send(true).unwrap();
+        stopped.notified().await;
+        Ok(())
+      });
+      Ok((Relay::new(socket), driver))
+    }
+  }
+
+  async fn run_script(
+    script: Vec<Event>,
+    count: usize,
+    allowed: BTreeSet<RelayIdentity>,
+  ) -> Arc<Attempts> {
+    let attempts = Arc::new(Attempts::default());
+    let (pool, driver) = RelayPool::new(
+      ScriptedFactory {
+        script,
+        attempts: attempts.clone(),
+      },
+      PoolConfig::default(),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    tokio::time::timeout(Duration::from_secs(60), async {
+      run_with_pool(&pool, "wss://monitor.example/", count, &allowed).await;
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+    })
+    .await
+    .expect("discovery, group request and joined shutdown must finish");
+    attempts
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn discovery_requires_verified_permitted_destination() {
+    let monitor = "wss://monitor.example/";
+    let good = "wss://relay.example/feed?token=one";
+    let other = "wss://other.example/";
+    let wrong_kind = "wss://wrong-kind.example/";
+    let invalid = "wss://invalid.example/";
+    let mut forged = discovery(good);
+    forged.sig = "0".repeat(128);
+    let mut invalid_only = discovery(invalid);
+    invalid_only.sig = "0".repeat(128);
+    let script = vec![
+      signed(1, vec![vec!["d", wrong_kind]]),
+      invalid_only,
+      forged,
+      signed(30166, vec![]),
+      signed(30166, vec![vec!["d"]]),
+      discovery("not a URL"),
+      discovery("ws://127.0.0.1:7777/"),
+      discovery("wss://relay.example/feed?token=two"),
+      discovery("wss://relay.example/other?token=one"),
+      discovery("ws://relay.example/feed?token=one"),
+      discovery("wss://relay.example:444/feed?token=one"),
+      discovery(monitor),
+      discovery(good),
+      discovery("WSS://RELAY.EXAMPLE:443//feed?token=one"),
+      discovery(other),
+    ];
+    let allowed: BTreeSet<_> = [good, other, wrong_kind, invalid]
+      .map(|url| RelayIdentity::try_new(url).unwrap())
+      .into_iter()
+      .collect();
+    for (count, allowed, expected) in [
+      (64, allowed, vec![monitor, good, other]),
+      (64, BTreeSet::new(), vec![monitor]),
+    ] {
+      let attempts = run_script(script.clone(), count, allowed).await;
+      let mut expected: Vec<_> = expected
+        .into_iter()
+        .map(|url| RelayIdentity::try_new(url).unwrap())
+        .collect();
+      expected.sort();
+      for observed in [&attempts.created, &attempts.driven, &attempts.requested] {
+        let mut observed = observed.lock().unwrap().clone();
+        observed.sort();
+        assert_eq!(observed, expected);
+      }
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn count_limits_permitted_destinations_and_monitor_permission_is_separate() {
+    let monitor = RelayIdentity::try_new("wss://monitor.example/").unwrap();
+    let permitted: BTreeSet<_> = ["wss://one.example/", "wss://two.example/"]
+      .map(|url| RelayIdentity::try_new(url).unwrap())
+      .into_iter()
+      .collect();
+    let script = vec![
+      discovery("ws://127.0.0.1/"),
+      discovery("wss://one.example/"),
+      discovery("wss://two.example/"),
+    ];
+    let attempts = run_script(script, 1, permitted.clone()).await;
+    let created = attempts.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0], monitor);
+    assert!(permitted.contains(&created[1]));
+    assert_eq!(*attempts.driven.lock().unwrap(), created);
+    assert_eq!(*attempts.requested.lock().unwrap(), created);
+
+    for (allowed, requests) in [(BTreeSet::new(), 1), (BTreeSet::from([monitor.clone()]), 2)] {
+      let attempts = run_script(vec![discovery(monitor.as_str())], 5, allowed).await;
+      assert_eq!(*attempts.created.lock().unwrap(), vec![monitor.clone()]);
+      assert_eq!(*attempts.driven.lock().unwrap(), vec![monitor.clone()]);
+      assert_eq!(
+        *attempts.requested.lock().unwrap(),
+        vec![monitor.clone(); requests]
+      );
+    }
+  }
+
+  #[test]
+  fn group_options_validate_before_network_and_canonicalize_permissions() {
+    let parse =
+      |args: &[&str]| Options::parse(&args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>());
+    let defaults = parse(&[]).unwrap();
+    assert_eq!(defaults.monitor.as_str(), DEFAULT_MONITOR.to_owned() + "/");
+    assert_eq!(defaults.count, 5);
+    assert!(defaults.allowed.is_empty());
+    let options = parse(&[
+      "--count=1",
+      "wss://monitor.example/",
+      "--allow-relay=WSS://RELAY.EXAMPLE:443//feed?token=one",
+      "--allow-relay=wss://relay.example/feed?token=one",
+      "--allow-relay=wss://relay.example/feed?token=two",
+    ])
+    .unwrap();
+    assert_eq!(options.count, 1);
+    assert_eq!(options.monitor.as_str(), "wss://monitor.example/");
+    assert_eq!(
+      options.allowed,
+      [
+        "wss://relay.example/feed?token=one",
+        "wss://relay.example/feed?token=two"
+      ]
+      .map(|url| RelayIdentity::try_new(url).unwrap())
+      .into_iter()
+      .collect()
+    );
+    let max = GroupConfig::default().membership_capacity().get();
+    assert_eq!(parse(&[&format!("--count={max}")]).unwrap().count, max);
+    let range_error = format!("--count must be an integer in 1..={max}");
+    for args in [
+      vec!["--count=0".into()],
+      vec!["--count=SECRET".into()],
+      vec!["--count=-1".into()],
+      vec!["--count=".into()],
+      vec![format!("--count={}", max + 1)],
+      vec![format!("--count={}0", usize::MAX)],
+    ] {
+      assert_eq!(Options::parse(&args).unwrap_err(), range_error);
+    }
+    for (args, expected) in [
+      (vec!["--allow-relay"], "expected --allow-relay=URL"),
+      (vec!["--allow-relay="], "invalid --allow-relay URL"),
+      (
+        vec!["--allow-relay=wss://user:SECRET@relay.example/feed"],
+        "invalid --allow-relay URL",
+      ),
+      (
+        vec!["--allow-relay=https://relay.example/SECRET"],
+        "invalid --allow-relay URL",
+      ),
+      (
+        vec!["--allow-relay=wss://relay.example/#SECRET"],
+        "invalid --allow-relay URL",
+      ),
+      (vec!["--count"], "expected --count=N"),
+      (
+        vec!["--count=1", "--count=2"],
+        "--count may appear only once",
+      ),
+      (vec!["--allow-relays=SECRET"], "unknown relay-group option"),
+      (vec!["--seconds=SECRET"], "unknown relay-group option"),
+      (
+        vec!["wss://monitor.example/", "wss://extra.example/SECRET"],
+        "relay-group accepts only one monitor URL",
+      ),
+      (
+        vec!["wss://user:SECRET@monitor.example/"],
+        "invalid monitor URL",
+      ),
+    ] {
+      assert_eq!(parse(&args).unwrap_err(), expected);
+    }
   }
 }
