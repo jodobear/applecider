@@ -200,3 +200,60 @@ fn merged_authors_and_exact_ids_match_scan_with_duplicates_and_exclusions() {
     }
   }
 }
+
+#[test]
+fn recovery_traversal_and_index_agree_after_lag_and_eviction() {
+  use applecider::relay::RelayIdentity;
+  use applecider::streams::StreamError;
+  use futures_util::{FutureExt, StreamExt};
+
+  let capacity = Capacity::new(3).unwrap();
+  let mut store = EventStore::new().with_event_capacity(capacity);
+  store.set_change_capacity(1).unwrap();
+  let r1 = RelayIdentity::try_new("wss://one.example/").unwrap();
+  let r2 = RelayIdentity::try_new("wss://two.example/").unwrap();
+  let (start, mut lagging) = store.changes();
+  for row in [NOTE_60, HIGH_42, LOW_42, OLD_41] {
+    store.insert(verified(row), Some(r1.clone()), NOW);
+  }
+  store.insert(verified(LOW_42), Some(r2.clone()), NOW);
+  assert_eq!(start, 0);
+  assert!(matches!(
+    lagging.next().now_or_never().unwrap(),
+    Some(Err(StreamError::Lagged { missed: 4 }))
+  ));
+
+  let (revision, mut next) = store.changes();
+  assert_eq!(revision, 5);
+  let mut snapshot: Vec<_> = store
+    .entries()
+    .map(|(v, sources)| {
+      let row = v.as_event();
+      assert!(sources.contains(&r1));
+      assert_eq!(sources.contains(&r2), row.id == id(LOW_42));
+      (std::cmp::Reverse(row.created_at), row.id.clone())
+    })
+    .collect();
+  snapshot.sort();
+  let alice = Filter {
+    authors: Some(vec![ALICE.to_owned()]),
+    ..Filter::default()
+  };
+  let page = store.timeline(&alice, capacity);
+  assert_eq!(page.revision, revision);
+  assert_eq!(snapshot.len(), 3);
+  assert!(
+    page
+      .events
+      .iter()
+      .map(|e| &e.as_event().id)
+      .eq(snapshot.iter().map(|(_, id)| id))
+  );
+
+  store.insert(verified(BOB_50), None, NOW);
+  let change = next.next().now_or_never().unwrap().unwrap().unwrap();
+  assert_eq!(change.revision, revision + 1);
+  assert_eq!(change.evicted, [id(HIGH_42)]);
+  assert_eq!(ids(&store, &alice, 3), [id(LOW_42), id(OLD_41)]);
+  assert_eq!(page.events[1].as_event().id, id(HIGH_42));
+}
