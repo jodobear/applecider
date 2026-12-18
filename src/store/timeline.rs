@@ -1,3 +1,6 @@
+#[path = "timeline/tags.rs"]
+mod tags;
+
 use super::EventStore;
 use crate::event::{Filter, VerifiedEvent, replacement_rank};
 use crate::streams::Capacity;
@@ -45,17 +48,22 @@ impl PartialEq for Key<'_> {
 impl Eq for Key<'_> {}
 
 #[derive(Default)]
-pub(super) struct Index(BTreeSet<Key<'static>>);
+pub(super) struct Index {
+  rows: BTreeSet<Key<'static>>,
+  tags: tags::Index,
+}
 
 impl Index {
   pub(super) fn add(&mut self, event: &VerifiedEvent) {
-    self.0.insert(Key::All(event.clone()));
-    self.0.insert(Key::Author(event.clone()));
+    self.tags.add(event);
+    self.rows.insert(Key::All(event.clone()));
+    self.rows.insert(Key::Author(event.clone()));
   }
 
   pub(super) fn remove(&mut self, event: &VerifiedEvent) {
-    self.0.remove(&Key::All(event.clone()));
-    self.0.remove(&Key::Author(event.clone()));
+    self.tags.remove(event);
+    self.rows.remove(&Key::All(event.clone()));
+    self.rows.remove(&Key::Author(event.clone()));
   }
 
   fn window<'a>(
@@ -65,7 +73,7 @@ impl Index {
   ) -> impl Iterator<Item = &'a VerifiedEvent> {
     let since = filter.since.unwrap_or(0);
     let start = Key::Before(author, filter.until.unwrap_or(u64::MAX));
-    self.0.range(start..).map_while(move |key| {
+    self.rows.range(start..).map_while(move |key| {
       let row = match key {
         Key::All(row) => row,
         Key::Author(row) if author == Some(row.as_event().pubkey.as_str()) => row,
@@ -144,6 +152,8 @@ impl EventStore {
         }
       }
       best.into_values().cloned().collect()
+    } else if let Some(page) = self.by_time.tags.page(filter, limit) {
+      page
     } else {
       let index = &self.by_time;
       match filter.authors.as_deref() {
@@ -159,8 +169,8 @@ impl EventStore {
   }
 }
 
-// Only reached with no ID selector. The index supplies rows from exactly
-// the requested author ranges, or the global range if authors are absent.
+// Call only with no ID selector and after establishing author membership
+// through the selected ranges or the tag query's author set.
 fn page<'a>(
   rows: impl Iterator<Item = &'a VerifiedEvent>,
   filter: &Filter,

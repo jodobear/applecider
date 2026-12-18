@@ -271,3 +271,92 @@ fn store_debug_summarizes_the_index_without_exposing_retained_data() {
     assert!(!summary.contains(field));
   }
 }
+
+fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> applecider::VerifiedEvent {
+  use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
+  use nostr::key::Keys;
+  use nostr::types::Timestamp;
+
+  let keys = Keys::parse(&format!("{key:064x}")).unwrap();
+  let unsigned = EventBuilder::new(Kind::from_u16(1), "")
+    .tags(
+      tags
+        .iter()
+        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+    )
+    .custom_created_at(Timestamp::from_secs(second))
+    .finalize_unsigned(keys.public_key());
+  let signature = keys.sign_schnorr_with_aux_rand(
+    &Default::default(),
+    unsigned.compute_id().as_bytes(),
+    &[0; 32],
+  );
+  let signed = unsigned.add_signature(signature).unwrap();
+  let row: applecider::Event =
+    serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap();
+  row.try_into().unwrap()
+}
+
+#[test]
+fn tag_pages_match_retained_history_before_and_after_eviction() {
+  let rows = [
+    tagged(1, 40, &[&["t", "x"], &["t", "x", "extra"], &["t", "y"]]),
+    tagged(2, 42, &[&["t", "x"], &["T", "X"]]),
+    tagged(3, 42, &[&["t", "x"]]),
+    tagged(4, 43, &[&["t", "x"]]),
+    tagged(4, 44, &[&["t", "x"]]),
+    tagged(4, 45, &[&["t", "y"], &["t"], &["topic", "x"]]),
+    tagged(3, 46, &[&["t", ""], &["r", "x"]]),
+  ];
+  let mut store = EventStore::new().with_event_capacity(Capacity::new(5).unwrap());
+  let author = |i: usize| rows[i].as_event().pubkey.clone();
+  for (i, row) in rows.iter().enumerate() {
+    store.insert(row.clone(), None, NOW);
+    store.insert(row.clone(), None, NOW);
+    let mut scan: Vec<_> = store.entries().map(|(row, _)| row.as_event()).collect();
+    scan.sort_by_key(|e| (std::cmp::Reverse(e.created_at), &e.id));
+    for (key, values) in [
+      ("#t", vec!["x"]),
+      ("&t", vec!["x"]),
+      ("#T", vec!["X"]),
+      ("#t", vec![""]),
+      ("#t", vec!["missing"]),
+      ("#topic", vec!["x"]),
+      ("#t", vec!["x", "y"]),
+      ("&t", vec![]),
+    ] {
+      for authors in [
+        None,
+        Some(vec![]),
+        Some(vec![author(0)]),
+        Some(vec![author(0), author(1)]),
+        Some(vec![author(2), author(2), author(3)]),
+      ] {
+        let mut filter = Filter {
+          authors,
+          ..Default::default()
+        };
+        filter
+          .tags
+          .insert(key.into(), values.iter().map(|v| v.to_string()).collect());
+        for (since, until) in [(None, None), (Some(42), Some(42)), (Some(43), Some(41))] {
+          filter.since = since;
+          filter.until = until;
+          let expected: Vec<_> = scan
+            .iter()
+            .filter(|e| filter.matches(e))
+            .map(|e| &e.id)
+            .collect();
+          for size in [1, 2, 6] {
+            assert!(
+              ids(&store, &filter, size)
+                .iter()
+                .eq(expected.iter().copied().take(size)),
+              "step {i}, size {size}, {filter:?}"
+            );
+          }
+        }
+      }
+    }
+  }
+}

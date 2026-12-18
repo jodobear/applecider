@@ -1,0 +1,120 @@
+//! Ordered postings for single-letter NIP-01 tags.
+use super::{Filter, VerifiedEvent, page, replacement_rank};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeSet, HashSet};
+
+// Store offsets into immutable rows. Equal name, value and ID describe
+// the same posting even when the tag occurs more than once.
+enum Tag<'a> {
+  Before(u8, &'a str, u64),
+  Row(VerifiedEvent, usize),
+}
+
+fn tag_rows(event: &VerifiedEvent) -> impl Iterator<Item = Tag<'static>> + '_ {
+  event
+    .as_event()
+    .tags
+    .iter()
+    .enumerate()
+    .filter_map(|(i, tag)| {
+      let [name, _, ..] = tag.as_slice() else {
+        return None;
+      };
+      let [letter] = name.as_bytes() else {
+        return None;
+      };
+      letter
+        .is_ascii_alphabetic()
+        .then(|| Tag::Row(event.clone(), i))
+    })
+}
+
+impl Tag<'_> {
+  fn rank(&self) -> (u8, &str, (Reverse<u64>, &str)) {
+    match self {
+      Self::Before(k, v, t) => (*k, v, (Reverse(*t), "")),
+      Self::Row(row, i) => {
+        let event = row.as_event();
+        let tag = &event.tags[*i];
+        (tag[0].as_bytes()[0], &tag[1], replacement_rank(event))
+      }
+    }
+  }
+}
+impl Ord for Tag<'_> {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.rank().cmp(&other.rank())
+  }
+}
+impl PartialOrd for Tag<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+impl PartialEq for Tag<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.cmp(other).is_eq()
+  }
+}
+impl Eq for Tag<'_> {}
+
+#[derive(Default)]
+pub(super) struct Index(BTreeSet<Tag<'static>>);
+
+impl Index {
+  pub(super) fn add(&mut self, event: &VerifiedEvent) {
+    self.0.extend(tag_rows(event));
+  }
+
+  pub(super) fn remove(&mut self, event: &VerifiedEvent) {
+    for tag in tag_rows(event) {
+      self.0.remove(&tag);
+    }
+  }
+
+  // A single value under either operator must occur. Other shapes use
+  // the ordinary time and author ranges, including empty AND constraints.
+  pub(super) fn page(&self, filter: &Filter, limit: usize) -> Option<Vec<VerifiedEvent>> {
+    if filter.tags.len() != 1 {
+      return None;
+    }
+    let (selector, values) = filter.tags.iter().next()?;
+    let [b'#' | b'&', name] = selector.as_bytes() else {
+      return None;
+    };
+    let [value] = values.as_slice() else {
+      return None;
+    };
+    if !name.is_ascii_alphabetic() {
+      return None;
+    }
+    let before = Tag::Before(*name, value, filter.until.unwrap_or(u64::MAX));
+    let mut rows = self
+      .0
+      .range(before..)
+      .map_while(|tag| {
+        let Tag::Row(row, _) = tag else { return None };
+        let (key, v, (Reverse(t), _)) = tag.rank();
+        (key == *name && v == value && t >= filter.since.unwrap_or(0)).then_some(row)
+      })
+      .peekable();
+    let Some(authors) = &filter.authors else {
+      return Some(page(rows, filter, limit));
+    };
+    if rows.peek().is_none() || authors.is_empty() {
+      return Some(Vec::new());
+    }
+    if authors.len() == 1 {
+      return None;
+    }
+    // Spend at most one tag candidate per requested author. If a popular
+    // tag still hasn't filled the page, restart from the author ranges.
+    let selected: HashSet<_> = authors.iter().map(String::as_str).collect();
+    let candidates = rows
+      .by_ref()
+      .take(authors.len())
+      .filter(|row| selected.contains(row.as_event().pubkey.as_str()));
+    let found = page(candidates, filter, limit);
+    (found.len() == limit || rows.next().is_none()).then_some(found)
+  }
+}
