@@ -20,6 +20,9 @@
 //! # }
 //! ```
 
+mod history;
+pub use history::{History, HistoryPage, PageProgress};
+
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};
 use crate::profile::PubkeyError;
@@ -70,12 +73,18 @@ impl std::error::Error for ReadError {
 /// lease wakes the driver to cancel the request, even when admission is full.
 #[derive(Clone)]
 #[must_use]
-pub struct Live<E>(watch::Receiver<RelayFetch<E>>);
+pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
+
+#[derive(Clone)]
+struct ReadStatus<E> {
+  report: RelayFetch<E>,
+  oldest: Option<u64>,
+}
 
 impl<E: Clone> Live<E> {
   /// Latest counts and relay outcome. EOSE leaves a live request open.
   pub fn report(&self) -> RelayFetch<E> {
-    self.0.borrow().clone()
+    self.0.borrow().report.clone()
   }
 
   /// Waits for a newer report, coalescing intermediate values. Inspect
@@ -207,6 +216,15 @@ where
     filter: Filter,
     timeout: Duration,
   ) -> Result<RelayFetch<FetchError<S>>, ReadError> {
+    Ok(self.request_page(relay, filter, timeout).await?.report)
+  }
+
+  async fn request_page(
+    &self,
+    relay: &PooledRelay<S>,
+    filter: Filter,
+    timeout: Duration,
+  ) -> Result<ReadStatus<FetchError<S>>, ReadError> {
     if timeout.is_zero() {
       return Err(ReadError::ZeroTimeout);
     }
@@ -227,8 +245,9 @@ where
       .await?;
     loop {
       lease.changed().await?;
-      if lease.0.borrow().end.is_some() {
-        return Ok(lease.report());
+      let status = lease.0.borrow();
+      if status.report.end.is_some() {
+        return Ok(status.clone());
       }
     }
   }
@@ -240,7 +259,10 @@ where
     replies: BoxStream<Result<SubscriptionEvent, FetchError<S>>>,
     mode: ReqMode,
   ) -> Result<Live<FetchError<S>>, ReadError> {
-    let (status, rx) = watch::channel(RelayFetch::new(relay.identity().clone()));
+    let (status, rx) = watch::channel(ReadStatus {
+      report: RelayFetch::new(relay.identity().clone()),
+      oldest: None,
+    });
     let read = Active {
       status,
       replies,
@@ -253,7 +275,7 @@ where
 }
 
 struct Active<E> {
-  status: watch::Sender<RelayFetch<E>>,
+  status: watch::Sender<ReadStatus<E>>,
   replies: BoxStream<Result<SubscriptionEvent, E>>,
   filter: Filter,
   mode: ReqMode,
@@ -281,11 +303,17 @@ impl<E> Active<E> {
     if self.status.is_closed() {
       return false;
     }
-    let mut report = self.status.borrow().clone();
+    let mut status = self.status.borrow().clone();
+    let report = &mut status.report;
     let mut keep = true;
     match item {
       Ok(SubscriptionEvent::Event(event)) => {
-        report.ingest(store, std::slice::from_ref(&self.filter), event, now())
+        let time = event.created_at;
+        let accepted = report.accepted;
+        report.ingest(store, std::slice::from_ref(&self.filter), event, now());
+        if report.accepted > accepted && self.mode == ReqMode::Request {
+          status.oldest = Some(status.oldest.map_or(time, |old| old.min(time)));
+        }
       }
       Ok(SubscriptionEvent::Eose) => {
         report.end = Some(FetchEnd::Eose);
@@ -301,7 +329,7 @@ impl<E> Active<E> {
         keep = false;
       }
     }
-    self.status.send_replace(report);
+    self.status.send_replace(status);
     keep
   }
 }

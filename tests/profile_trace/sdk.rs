@@ -316,3 +316,6 @@ async fn local_read_and_shutdown_make_progress_during_a_burst() {
   })
   .await
 }
+
+#[path = "sdk/history.rs"]
+mod history;
