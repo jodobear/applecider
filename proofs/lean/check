@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Build model proofs, audit axioms, compare shared fixtures with production Rust."""
+import argparse
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+if not __debug__:
+    raise SystemExit("Proof checks require Python assertions. Unset PYTHONOPTIMIZE and omit -O.")
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+CLAIMS = ["wins_policy", "equal_keeps", "newer_wins", "lower_id_wins", "select_best",
+          "arrival_order", "fold_prefix", "finite_offers", "duplicate_offer", "duplicate_history", "tie_witness",
+          "equality_witness", "timestamp_witness", "negative_control"]
+ALLOWED = {"propext", "Classical.choice", "Quot.sound"}
+
+
+def run(args, cwd=HERE, env=None, reject=False):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True)
+    if (result.returncode == 0) == reject:
+        raise RuntimeError(f"Unexpected exit {result.returncode}: {args}\n{result.stdout[-4000:]}{result.stderr[-4000:]}")
+    return result.stdout + result.stderr
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rust-negative", action="store_true", help="also reject and restore the Rust tie reversal")
+    args = parser.parse_args()
+    start = time.monotonic()
+    assert "version 4.19.0" in run(["lean", "--version"]), "Use pinned Lean 4.19.0"
+    # Invoke Lean directly so every run emits fresh audit output, including warm runs.
+    run(["lake", "build"])
+    print("Model build passed", flush=True)
+    audit = run(["lake", "env", "lean", "Profile.lean"])
+    for name in CLAIMS:
+        match = re.search(r"'Profile\." + name + r"' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", audit)
+        assert match, f"Missing axiom audit: {name}"
+        axioms = set(filter(None, (match[1] or "").split(", ")))
+        assert axioms <= ALLOWED, (name, axioms)
+    sources = [HERE / "Profile/Model.lean", HERE / "Profile/Spec.lean", HERE / "Profile.lean"]
+    for source in sources:
+        assert not re.search(r"\b(sorry|axiom|admit|native_decide)\b", source.read_text())
+    print(f"Axioms allowed for {len(CLAIMS)} claims", flush=True)
+    cache = Path(os.environ.get("PILOT_CACHE", tempfile.gettempdir()))
+    with tempfile.TemporaryDirectory(prefix="profile-pilot-", dir=cache) as tmp:
+        tmp = Path(tmp)
+        env = os.environ.copy()
+        env.setdefault("CARGO_BUILD_JOBS", "2")
+        env.setdefault("CARGO_TARGET_DIR", str(tmp / "target"))
+        env["CARGO_TARGET_DIR"] = str(Path(env["CARGO_TARGET_DIR"]).resolve())
+        output = run(["cargo", "build", "--locked", "--lib", "--message-format=json"], ROOT, env)
+        artifacts = []
+        dependency_dirs = set()
+        for line in output.splitlines():
+            if line.startswith("{"):
+                item = json.loads(line)
+                if item.get("reason") == "compiler-artifact":
+                    dependency_dirs.update(str(Path(p).parent) for p in item["filenames"])
+                if item.get("reason") == "compiler-artifact" and item["target"]["name"] == "applecider":
+                    artifacts += [p for p in item["filenames"] if p.endswith(".rlib")]
+        assert len(artifacts) == 1, artifacts
+        print("Production crate built", flush=True)
+        fixtures = (ROOT / "src/fixtures.rs").read_text()
+        events = [json.loads(re.search(r"const " + name + r': &str = r#"(.*?)"#;', fixtures).group(1))
+                  for name in ["OLD_41", "HIGH_42", "LOW_42", "BROKEN_43"]]
+        assert all(e["kind"] == 0 and e["tags"] == [] for e in events), "Fixture shape changed"
+        assert len({e["pubkey"] for e in events}) == 1, "Fixtures must share author"
+        ranks = [(e["created_at"], int(e["id"], 16)) for e in events]
+        # Independent table: OLD_41, HIGH_42, LOW_42, BROKEN_43.
+        expected = [[False, False, False, False], [True, False, False, False],
+                    [True, True, False, False], [True, True, True, False]]
+        rust = ['use applecider::event::{Event, VerifiedEvent, candidate_wins};',
+                'use applecider::profile::ProfileSlot;', 'fn main() {', 'let events = vec![']
+        for e in events:
+            fields = ",".join(f"{k}: {json.dumps(e[k])}.into()" for k in ["id", "pubkey", "content", "sig"])
+            rust.append(f'Event {{ {fields}, created_at: {e["created_at"]}, kind: 0, tags: vec![] }},')
+        rust.append('];')
+        lean = ['import Profile', 'open Profile']
+        for i, a in enumerate(ranks):
+            for j, b in enumerate(ranks):
+                val = str(expected[i][j]).lower()
+                rust.append(f'assert_eq!(candidate_wins(&events[{i}], &events[{j}]), {val}, "pair {i},{j}");')
+                lean.append(f'example : wins ⟨{a[0]}, {a[1]}⟩ ⟨{b[0]}, {b[1]}⟩ = {val} := by decide')
+        rust.append('let verified: Vec<_> = events.into_iter().map(|e| VerifiedEvent::try_from(e).unwrap()).collect();')
+        count = 0
+        histories = [seq for length in range(6) for seq in itertools.product(range(3), repeat=length)]
+        histories += [(2, 3), (3, 2), (2, 3, 2, 3)]
+        for seq in histories:
+            winner = min(seq, key=lambda i: (-ranks[i][0], ranks[i][1])) if seq else None
+            rust.append('{ let mut slot = ProfileSlot::new(verified[0].as_event().pubkey.clone()).unwrap();')
+            for i in seq:
+                rust.append(f'let _ = slot.offer(verified[{i}].clone());')
+            if winner is None:
+                rust.append('assert!(slot.current().is_none()); }')
+            else:
+                rust.append(f'assert_eq!(slot.current().unwrap().as_event().id, verified[{winner}].as_event().id); }}')
+            inputs = ', '.join(f'⟨{ranks[i][0]}, {ranks[i][1]}⟩' for i in seq)
+            result = 'none' if winner is None else f'some ⟨{ranks[winner][0]}, {ranks[winner][1]}⟩'
+            lean.append(f'example : select [{inputs}] = {result} := by decide')
+            count += 1
+        rust.append('}')
+        (tmp / "bridge.rs").write_text('\n'.join(rust))
+        (tmp / "Bridge.lean").write_text('\n'.join(lean))
+        search = [arg for directory in sorted(dependency_dirs) for arg in ["-L", f"dependency={directory}"]]
+        run(["rustc", "--edition=2024", str(tmp / "bridge.rs"), "--extern", f"applecider={artifacts[0]}",
+             *search, "-o", str(tmp / "bridge")], ROOT, env)
+        run([str(tmp / "bridge")])
+        print("Rust fixture bridge passed", flush=True)
+        run(["lake", "env", "lean", str(tmp / "Bridge.lean")])
+        # Preserve original theorem and witnesses, mutate executable model only.
+        original = "\n".join(re.sub(r"^import Profile.*\n", "", source.read_text(), flags=re.M) for source in sources)
+        mutated = original.replace('then a.id < b.id else false', 'then b.id < a.id else false')
+        assert mutated != original
+        (tmp / "Reversed.lean").write_text(mutated)
+        rejection = run(["lake", "env", "lean", str(tmp / "Reversed.lean")], reject=True)
+        # Require the concrete tie witness to fail, even if other proofs fail too.
+        witness = "wins { time := 42, id := 1 } { time := 42, id := 2 } = true"
+        assert f"{witness}\nis false" in rejection, rejection
+        if args.rust_negative:
+            env["PILOT_SEED_TARGET"] = env["CARGO_TARGET_DIR"]
+            print(run([str(HERE / "check-rust-negative")], env=env), end="", flush=True)
+    print(f"14 claims audited; 16 signed fixture pairs; {count} histories, lengths 0..5; Lean reversal rejected; {time.monotonic()-start:.2f}s")
+
+
+if __name__ == "__main__":
+    main()

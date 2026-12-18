@@ -49,7 +49,7 @@ Reassess this policy before releasing `0.5.0`.
 
 ## Checks
 
-Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean plan](docs/LEAN.md) proposes future checks. No Lean setup required.
+Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean profile pilot](docs/LEAN.md#first-pilot) runs separately in advisory CI. Normal Rust builds and checks need no Lean setup.
 
 | Change | Required evidence |
 |---|---|

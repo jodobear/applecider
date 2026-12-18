@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Reverse the production tie-break in a disposable source copy; preserve logs."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+if not __debug__:
+    raise SystemExit("Proof checks require Python assertions. Unset PYTHONOPTIMIZE and omit -O.")
+
+root = Path(__file__).resolve().parents[2]
+source = root / "src/event/mod.rs"
+before = hashlib.sha256(source.read_bytes()).digest()
+cache = Path(os.environ.get("PILOT_CACHE", tempfile.gettempdir()))
+copy = Path(tempfile.mkdtemp(prefix="profile-reversed-", dir=cache))
+for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml"]:
+    shutil.copy2(root / name, copy / name)
+shutil.copytree(root / "src", copy / "src")
+p = copy / "src/event/mod.rs"
+s = p.read_text()
+old = 'replacement_rank(a).cmp(&replacement_rank(b))'
+new = 'replacement_rank(a).0.cmp(&replacement_rank(b).0).then_with(|| b.id.cmp(&a.id))'
+assert s.count(old) == 1, "Comparator source changed; inspect mutation"
+p.write_text(s.replace(old, new))
+env = os.environ.copy()
+env["CARGO_TARGET_DIR"] = str(copy / "target")
+env.setdefault("CARGO_BUILD_JOBS", "2")
+# Optional copy of already-built dependencies; distinct target and crate fingerprints.
+seed = os.environ.get("PILOT_SEED_TARGET")
+if seed:
+    subprocess.run(["cp", "-a", "--reflink=auto", str(Path(seed).resolve()), str(copy / "target")], check=True)
+    for pattern in ["debug/.fingerprint/applecider-*", "debug/deps/applecider-*", "debug/deps/libapplecider*", "debug/build/applecider"]:
+        for artifact in (copy / "target").glob(pattern):
+            if artifact.is_dir():
+                shutil.rmtree(artifact)
+            else:
+                artifact.unlink()
+command = ["cargo", "test", "--locked", "--lib", "--", "every_arrival_order_selects_newest_then_lowest_id"]
+with (copy / "rejected.log").open("w") as log:
+    result = subprocess.run(command, cwd=copy, env=env, stdout=log, stderr=subprocess.STDOUT)
+log = (copy / "rejected.log").read_text()
+assert result.returncode != 0 and "assertion `left == right` failed" in log and "1 failed" in log, log[-3000:]
+# Restore disposable source too; rerun exact test as positive control.
+p.write_text(s)
+with (copy / "restored.log").open("w") as log:
+    result = subprocess.run(command, cwd=copy, env=env, stdout=log, stderr=subprocess.STDOUT)
+assert result.returncode == 0 and "1 passed" in (copy / "restored.log").read_text()
+assert hashlib.sha256(source.read_bytes()).digest() == before, "Original source changed"
+print(f"Rust reversal rejected; restored test passed. Source unchanged. Evidence {copy}")

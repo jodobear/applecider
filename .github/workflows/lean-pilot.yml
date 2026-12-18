@@ -1,0 +1,46 @@
+name: Lean model pilot (advisory)
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TARGET_DIR: ${{ github.workspace }}/proofs/lean/.cargo-target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reject disabled Python assertions
+        run: |
+          for check in proofs/lean/check proofs/lean/check-rust-negative; do
+            if output=$(python3 -O "$check" 2>&1); then exit 1; fi
+            grep -F "Proof checks require Python assertions" <<< "$output"
+          done
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            proofs/lean/.cargo-target
+            proofs/lean/.lake
+            ${{ runner.temp }}/lean-4.19.0-linux
+          key: lean-pilot-${{ runner.os }}-4.19.0-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Install pinned Lean
+        shell: bash
+        run: |
+          if [[ ! -x "$RUNNER_TEMP/lean-4.19.0-linux/bin/lean" ]]; then
+            curl --fail --location --retry 3 -o "$RUNNER_TEMP/lean.tar.zst" \
+              https://github.com/leanprover/lean4/releases/download/v4.19.0/lean-4.19.0-linux.tar.zst
+            echo "6fe3ce97a58f44e2b3567d455b994eacec5bfe9ae7774f2a573444480ba813fe  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check
+            tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          fi
+          echo "$RUNNER_TEMP/lean-4.19.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Prove model, audit axioms, check real Rust fixtures
+        env:
+          PILOT_CACHE: ${{ runner.temp }}
+        run: proofs/lean/check --rust-negative
