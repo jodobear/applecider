@@ -10,6 +10,9 @@ import subprocess
 import tempfile
 import time
 
+if not __debug__:
+    raise SystemExit("Proof checks require Python assertions. Unset PYTHONOPTIMIZE and omit -O.")
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CLAIMS = ["wins_policy", "equal_keeps", "newer_wins", "lower_id_wins", "select_best",
@@ -116,7 +119,9 @@ def main():
         assert mutated != original
         (tmp / "Reversed.lean").write_text(mutated)
         rejection = run(["lake", "env", "lean", str(tmp / "Reversed.lean")], reject=True)
-        assert "unsolved goals" in rejection or "decide" in rejection, rejection
+        # Require the concrete tie witness to fail, even if other proofs fail too.
+        witness = "wins { time := 42, id := 1 } { time := 42, id := 2 } = true"
+        assert f"{witness}\nis false" in rejection, rejection
         if args.rust_negative:
             env["PILOT_SEED_TARGET"] = env["CARGO_TARGET_DIR"]
             print(run([str(HERE / "check-rust-negative")], env=env), end="", flush=True)

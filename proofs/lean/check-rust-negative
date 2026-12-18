@@ -7,6 +7,9 @@ import shutil
 import subprocess
 import tempfile
 
+if not __debug__:
+    raise SystemExit("Proof checks require Python assertions. Unset PYTHONOPTIMIZE and omit -O.")
+
 root = Path(__file__).resolve().parents[2]
 source = root / "src/event/mod.rs"
 before = hashlib.sha256(source.read_bytes()).digest()

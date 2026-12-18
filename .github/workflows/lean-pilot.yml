@@ -12,9 +12,16 @@ jobs:
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_TARGET_DIR: ${{ github.workspace }}/proofs/lean/.cargo-target
-      PILOT_CACHE: ${{ runner.temp }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Reject disabled Python assertions
+        run: |
+          for check in proofs/lean/check proofs/lean/check-rust-negative; do
+            if output=$(python3 -O "$check" 2>&1); then exit 1; fi
+            grep -F "Proof checks require Python assertions" <<< "$output"
+          done
       - uses: actions/cache@v4
         with:
           path: |
@@ -34,4 +41,6 @@ jobs:
           fi
           echo "$RUNNER_TEMP/lean-4.19.0-linux/bin" >> "$GITHUB_PATH"
       - name: Prove model, audit axioms, check real Rust fixtures
+        env:
+          PILOT_CACHE: ${{ runner.temp }}
         run: proofs/lean/check --rust-negative
