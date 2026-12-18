@@ -50,6 +50,20 @@ PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --i
 
 Readers drain stdout/stderr concurrently. REQ, output and reader-completion barriers coordinate peers; wall-clock deadlines bound process cases. Child guards kill and reap on failure. Tests observe socket closure/EOF and process exit. Application CLOSE remains best-effort during whole-pool shutdown; these tests do not require every queued CLOSE to flush. No public relay or nested Cargo build.
 
+## Backfill queue sizing
+
+```sh
+cargo test --locked --test relay_replies backfill::
+```
+
+Backfills pass through two bounded queues. `ConnectionConfig.event_capacity` retains session events before protocol decoding. `PoolConfig::with_operation_capacity` sizes each pooled operation's delivery queue. Raising either alone leaves the other as a loss boundary. Both defaults remain 256 slots. Tokio broadcast rounds requested capacities up to a power of two; capacities count items, not bytes. Budget for EOSE and other control/lifecycle items as well as EVENTs, plus traffic arriving while consumers stall.
+
+The [backfill controls](../tests/relay_replies/backfill.rs) use a real managed socket, driver, codec and pooled per-relay request. With both capacities 2,048, a stalled receiver retains 1,000 distinct EVENT payloads followed by EOSE and normal end. Fixtures are explicitly untrusted wire events; these tests establish delivery, not signature verification or store ingestion. REQ flush stays pending while an independent socket witness observes all 1,001 frames. Per-frame witness permits prevent witness loss without allowing the protocol receiver to advance.
+
+With manager capacity 4 and operation capacity 2,048, the request reports `PooledRelayError::Relay(RelayOperationError::Lagged)` and ends without EOSE. With manager capacity 2,048 and operation capacity 4, the stalled caller reports `PooledRelayError::Lagged`, then receives the retained tail and EOSE under the existing shared-stream contract. That later EOSE does not restore missing events or establish a complete backfill. Lost counts plus retained distinct payloads account for the original 1,000 events. Actual CLOSE observation bounds the caller stall; peer commands and joined pool shutdown are checked.
+
+This supplies bounded offline delivery evidence toward [#27](https://github.com/jodobear/rustic-applesauce/issues/27). Queue sizing still depends on traffic, control frames, scheduling and event sizes. Defaults remain unchanged.
+
 ## Lease acquire/release
 
 ```sh
