@@ -31,6 +31,55 @@ mod event {
 
 const LIMIT: Duration = Duration::from_secs(2);
 
+#[tokio::test]
+async fn invalid_subscription_ids_never_reach_managed_transport() {
+  use rustic_applesauce::relay::{ReqAdmissionError, ReqMode, TypedRelaySocket};
+  use rustic_applesauce::streams::{SendCleanup, SendError};
+
+  timeout(LIMIT, async {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (socket, driver) = managed_socket_with_connector(
+      "wss://example.test",
+      ConnectionConfig::default(),
+      Arc::new(Script {
+        delay: Duration::ZERO,
+        reply: Reply::Eose,
+        commands: Some(commands.clone()),
+      }),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let codec = Nip01Codec::new(socket.clone());
+    for id in [String::new(), "🦀".repeat(65)] {
+      let request = codec
+        .send_req(
+          id.clone(),
+          vec![Filter::default()],
+          ReqMode::Request,
+          SendCleanup::new(|| {}),
+        )
+        .await;
+      assert!(matches!(request, Err(ReqAdmissionError::InvalidInput(_))));
+      assert!(matches!(codec.close_req(id), Err(SendError::Failed(_))));
+    }
+    // A successful later write is a FIFO barrier for any earlier command.
+    let _cleanup = codec
+      .send_req(
+        "valid".into(),
+        vec![Filter::default()],
+        ReqMode::Request,
+        SendCleanup::new(|| {}),
+      )
+      .await
+      .unwrap();
+    assert_eq!(*commands.lock().unwrap(), vec![json!(["REQ", "valid", {}])]);
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  })
+  .await
+  .unwrap();
+}
+
 struct Script {
   delay: Duration,
   reply: Reply,
