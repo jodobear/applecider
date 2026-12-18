@@ -23,7 +23,9 @@
       "title": "Paired benchmark scoreboard",
       "depends_on": [],
       "owns": [
-        "applecider/dev/bench/"
+        "applecider/dev/bench/",
+        "applecider/docs/TESTING.md",
+        "applecider/.github/workflows/checks.yml"
       ],
       "closure": [
         "Reproducible report records pinned baselines, workload, pair order, variability and misses",
@@ -37,7 +39,9 @@
       "depends_on": [],
       "owns": [
         "applecider/dev/consumer",
-        "applecider/dev/consumer-replay/"
+        "applecider/dev/consumer-replay/",
+        "applecider/tests/consumer.rs",
+        "applecider/tests/consumer/"
       ],
       "closure": [
         "Fixed public replay protocol with hidden evaluator outside builder context",
@@ -69,10 +73,11 @@
         "E"
       ],
       "owns": [
-        "nostr-cli/"
+        "nostr-cli/",
+        "dev-relay/"
       ],
       "closure": [
-        "Separate app repo; help, JSON and exit codes usable by agents",
+        "CLI and dev relay in separate repos; help, JSON and exit codes usable by agents",
         "Deterministic relay reproduces reads, reconnect, publication rejection and unknown"
       ]
     },
@@ -112,11 +117,11 @@
         "H"
       ],
       "owns": [
-        "timeline-tui/",
+        "headless-timeline/",
         "uzel/"
       ],
       "closure": [
-        "Separate TUI repo; thread close preserves feed demand",
+        "TUI in timeline repo; thread close preserves feed demand",
         "Debian/KDE host lifecycle plus target build/runtime evidence",
         "Document exercised portable subsets without unsupported device claims"
       ]

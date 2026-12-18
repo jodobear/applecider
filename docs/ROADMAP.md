@@ -2,7 +2,9 @@
 
 Direction, not shipped app support. [Product](PRODUCT.md), [application cases](APPLICATIONS.md) and [read experiments](READ-EXPERIMENTS.md) own behavior and boundaries. [Phase D tracking issue](https://github.com/jodobear/rustic-applesauce/issues/83) remains open until all three D changes have reviewed commits, CI evidence and resulting fork revisions.
 
-[backlog.json](backlog.json) owns task IDs, dependencies, ownership and closure evidence. Array order breaks ties. D1, D2 and D3 have no dependencies and disjoint ownership. E waits for all three. F follows E, G follows F, H follows G, I follows H. Independent tasks may run concurrently in separate checkouts. Ownership uses repository-prefixed relative paths; directory prefixes overlap descendants. These are declared scopes, not filesystem enforcement. Expand scope before editing outside it. Keep each application in its own repo; shared library fixes need their own scoped task and regression.
+[backlog.json](backlog.json) owns task IDs, dependencies, ownership and closure evidence. Array order breaks ties. D1, D2 and D3 have no dependencies and disjoint ownership. E waits for all three. F follows E, G follows F, H follows G, I follows H. Independent tasks may run concurrently in separate checkouts. Ownership uses repository-prefixed relative paths; directory prefixes overlap descendants. These are declared scopes, not filesystem enforcement. Expand scope before editing outside it. Repo labels are generic public scope names. E and Ghostty TUI share the timeline repo; F owns CLI and separate dev relay repos; G reuses CLI; H and I share Uzel. Shared library fixes need their own scoped task and regression.
+
+D2 owns `dev/bench/`, `docs/TESTING.md` and `.github/workflows/checks.yml`. D3 owns `dev/consumer`, `dev/consumer-replay/`, `tests/consumer.rs` and D3-specific tests under `tests/consumer/`. D1 can run independently of D2/D3. Optional D3 edits to shared testing docs must serialize with D2 and update declared ownership before dispatch.
 
 | Task | Caller outcome | Closure evidence |
 |---|---|---|
@@ -10,10 +12,10 @@ Direction, not shipped app support. [Product](PRODUCT.md), [application cases](A
 | D2 | Paired samples produce reproducible scoreboard | Baseline revision, input identity, verification mode, workload, pair order/count, ratios and variability. Show misses and wins. Separate warm reads from end-to-end delivery |
 | D3 | Public SDK consumer replays deterministically | Fixed public protocol and seed, hidden evaluator kept outside builder context, saved failing inputs, manual repairs and inference cost. Fresh agent uses public docs only |
 | E | External headless timeline stays usable | Cached first render, forged cache rejection, live updates during profile refresh, timeout beside partial success, changing-cap gap and repair, reconnect, bounded slow reader, clean close. Paired live metrics |
-| F | Scripts and agents use nak-style CLI | Machine-readable results, help and exit codes, deterministic dev relay, finite/live reads, publication rejection versus unknown, offline replay. App in separate repo |
+| F | Scripts and agents use nak-style CLI | Machine-readable results, help and exit codes, deterministic dev relay, finite/live reads, publication rejection versus unknown, offline replay. CLI and dev relay in separate repos |
 | G | Host executes durable authorized scheduled publication | Exact signed event or distinct sign-later mode, explicit destinations/deadline policy, exclusive claims, durable attempt before send, permission recheck. Crash before send and after acceptance, mixed destination outcomes, unknown requires explicit retry authorization |
 | H | Two headless Uzel grants stay isolated | Separate scoped handles, R1/R2 cache and diagnostic isolation, revoke in flight, discard queued/late old-grant delivery, reopen, sibling continues, eviction/rank-history cases. Separate Uzel repo |
-| I | Ghostty TUI and Debian/KDE Uzel host use public SDK | Separate TUI repo and Uzel native-host work in Uzel repo. Preserve feed while closing thread, host suspend/reconnect/close, target build plus runtime evidence. Advertise only exercised capabilities |
+| I | Ghostty TUI and Debian/KDE Uzel host use public SDK | TUI in E's timeline repo; Uzel native-host work in H's Uzel repo. Preserve feed while closing thread, host suspend/reconnect/close, target build plus runtime evidence. Advertise only exercised capabilities |
 
 ## Behavioral and measurement gates
 
