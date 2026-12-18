@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Summarize one saved dev/bench/run directory, offline. No cross-run pooling."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+
+
+PARAMETERS = re.compile(
+    r"([0-9a-f]{40}) ([1-9][0-9]*) ([1-9][0-9]*) ([1-9][0-9]*) "
+    r"MANY_AUTHORS=([01]) RUST_FIRST=([01]) SHUFFLE_SEED=([0-9]{1,9})"
+)
+SCOPE = ("Local verified import and warm read batches only. No global score, "
+         "end-to-end latency, memory or sustained-speed claim. "
+         "Saved samples do not independently prove runner correctness. "
+         "CPU affinity was not recorded by this runner.")
+
+
+def unique_object(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def stats(values):
+    if not all(math.isfinite(v) and v > 0 for v in values):
+        raise ValueError("derived statistics must be finite positive values")
+    low, high = statistics.median_low(values), statistics.median_high(values)
+    return dict(median=low + (high - low) / 2, min=min(values), max=max(values))
+
+
+def summarize(directory):
+    environment = (directory / "environment").read_bytes()
+    samples = (directory / "samples.jsonl").read_bytes()
+    lines = environment.decode().splitlines()
+    if len(lines) < 5 or not re.fullmatch(r"[0-9a-f]{40}", lines[0]):
+        raise ValueError("environment: missing full Rust revision")
+    match = PARAMETERS.fullmatch(lines[1])
+    if not match:
+        raise ValueError("environment: invalid parameters or dirty checkout evidence")
+    revision, count, pairs, rounds, many, first, seed = match.groups()
+    count, pairs, rounds = int(count), int(pairs), int(rounds)
+    if count > 65536:
+        raise ValueError("environment: COUNT exceeds runner limit")
+    if not lines[2].startswith("rustc ") or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", lines[3]):
+        raise ValueError("environment: missing Rust/Node versions")
+    if not any(line.startswith("Architecture:") for line in lines[4:]):
+        raise ValueError("environment: missing lscpu evidence")
+    keys = ["import", "dense", "sparse", "exact"]
+    if many == "1":
+        keys += ["group", "common", "rare", "absent"]
+    paired = {mode: {} for mode in ("js", "wasm")}
+    for number, line in enumerate(samples.decode().splitlines(), 1):
+        try:
+            row = json.loads(line, object_pairs_hook=unique_object)
+        except ValueError as error:
+            raise ValueError(f"samples.jsonl:{number}: {error}") from error
+        if not isinstance(row, dict) or set(row) != {"mode", "i", "ts", "rust"}:
+            raise ValueError(f"samples.jsonl:{number}: expected mode, i, ts, rust")
+        mode, index = row["mode"], row["i"]
+        if not isinstance(mode, str) or mode not in paired:
+            raise ValueError(f"samples.jsonl:{number}: unknown verifier mode")
+        if type(index) is not int or not 0 <= index < pairs or index in paired[mode]:
+            raise ValueError(f"samples.jsonl:{number}: invalid or duplicate pair index")
+        for worker in ("ts", "rust"):
+            times = row[worker]
+            if not isinstance(times, dict) or set(times) != set(keys):
+                raise ValueError(f"samples.jsonl:{number}: incomparable {worker} workloads")
+            for key, value in times.items():
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"samples.jsonl:{number}: {worker}.{key} must be finite positive milliseconds")
+        paired[mode][index] = row
+    results = []
+    for mode, rows in paired.items():
+        if set(rows) != set(range(pairs)):
+            raise ValueError(f"samples.jsonl: incomplete {mode} pairs, expected {pairs}, got {len(rows)}")
+        for key in keys:
+            ts = [rows[i]["ts"][key] for i in range(pairs)]
+            rust = [rows[i]["rust"][key] for i in range(pairs)]
+            ratios = [t / r for t, r in zip(ts, rust)]
+            if not all(math.isfinite(r) and r > 0 for r in ratios):
+                raise ValueError(f"{mode}.{key}: non-finite or zero TS/Rust ratio")
+            ratio = stats(ratios)
+            hits = sum(r >= 100 for r in ratios)
+            result = dict(mode=mode, workload=key, samples=pairs,
+                          paired_ts_over_rust=ratio, ts_batch_ms=stats(ts),
+                          rust_batch_ms=stats(rust), pairs_at_least_100x=hits,
+                          pairs_below_100x=pairs - hits,
+                          median_at_least_100x=ratio["median"] >= 100)
+            if key != "import":
+                result.update(ts_query_us=stats([t / rounds * 1000 for t in ts]),
+                              rust_query_us=stats([r / rounds * 1000 for r in rust]))
+            results.append(result)
+    return dict(directory=str(directory.resolve()), rust_revision=lines[0],
+                ts_revision=revision,
+                parameters=dict(count=count, pairs_per_verifier=pairs, rounds=rounds,
+                                many_authors=int(many), rust_first=int(first), shuffle_seed=int(seed)),
+                rust_toolchain=lines[2], node=lines[3], host=lines[4:],
+                evidence_sha256={"environment": hashlib.sha256(environment).hexdigest(),
+                                 "samples.jsonl": hashlib.sha256(samples).hexdigest()},
+                scope=SCOPE, results=results)
+
+
+def format_stats(value):
+    return f'{value["median"]:.6g} [{value["min"]:.6g}, {value["max"]:.6g}]'
+
+
+def render(report):
+    lines = [f'Run {report["directory"]}',
+             f'Rust {report["rust_revision"]}; TS {report["ts_revision"]}',
+             json.dumps(report["parameters"], sort_keys=True),
+             f'{report["rust_toolchain"]}; Node {report["node"]}']
+    lines += [line for line in report["host"] if line.startswith(("Architecture:", "Model name:"))]
+    lines += [report["scope"], "Spread = observed min/max. Times = median [min, max]. Read batch = ROUNDS queries.", "",
+              "| Verifier | Workload | n | Paired TS/Rust | TS batch ms | Rust batch ms | TS query µs | Rust query µs | Median ≥100× | Pairs hit/miss |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---|---:|"]
+    for row in report["results"]:
+        query = [format_stats(row[key]) if key in row else "n/a" for key in ("ts_query_us", "rust_query_us")]
+        lines.append(f'| {row["mode"]} | {row["workload"]} | {row["samples"]} | '
+                     f'{format_stats(row["paired_ts_over_rust"])} | {format_stats(row["ts_batch_ms"])} | '
+                     f'{format_stats(row["rust_batch_ms"])} | {query[0]} | {query[1]} | '
+                     f'{"hit" if row["median_at_least_100x"] else "miss"} | '
+                     f'{row["pairs_at_least_100x"]}/{row["pairs_below_100x"]} |')
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="one saved run, containing environment and samples.jsonl")
+    parser.add_argument("--json", action="store_true", help="emit structured evidence and per-workload statistics")
+    args = parser.parse_args()
+    try:
+        report = summarize(args.directory)
+    except (OSError, ValueError, OverflowError) as error:
+        parser.exit(2, f"scoreboard: {error}\n")
+    print(json.dumps(report, indent=2, allow_nan=False) if args.json else render(report))
+
+
+if __name__ == "__main__":
+    main()
