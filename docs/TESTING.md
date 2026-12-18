@@ -30,6 +30,16 @@ MANY_AUTHORS=1 RUST_FIRST=1 SHUFFLE_SEED=42 taskset -c 7 dev/bench/run 8192 5 30
 
 This uses a distinct author for each note. Every second note has a URL tag, every fourth a common topic and every 128th a rare topic. Select the authors of the first 1,024 shuffled rows and check four pages, one with no tag constraint and one each for the common, rare and missing topics. The oracle sorts this subset by time and inspects its raw tags. Each author wrote just one note. Keep the seed, CPU and worker order with the result. Seed 13 is the default.
 
+Summarize one saved run offline with Python 3, no npm install or benchmark rerun:
+
+```sh
+dev/bench/scoreboard /absolute/path/to/applecider-bench.RUN
+dev/bench/scoreboard /absolute/path/to/applecider-bench.RUN --json
+python3 -B -m unittest discover -s dev/bench -p 'test_*.py'
+```
+
+Scoreboard reads `environment` and raw `samples.jsonl`; ignores saved summaries. Output keeps JS/WASM separate, including import. Each workload reports median paired TS/Rust ratio, observed min/max, absolute batch times, per-query times for reads, sample count, median 100× attainment and pair hits/misses. JSON adds evidence hashes and full recorded host metadata. Missing pairs, invalid timings, dirty revision evidence or mismatched workloads fail with exit 2. One directory per call prevents cross-run pooling. Keep separate reports for different revisions, seeds, order or parameters. Saved evidence does not recheck signatures or ordered-ID agreement. Existing runner records no CPU affinity. No global score or end-to-end claim.
+
 ### Index and live feed costs
 
 For a Rust comparison build `cargo build --locked --release --example timeline_measure` on both revisions in separate checkouts. Use workers that support the same measurements. Commit `3fa7cc3` adds the measurement worker to the scan baseline. On Linux with GNU time run [`dev/bench/store`](../dev/bench/store) with the signed JSON batch and the absolute paths of the two binaries.
