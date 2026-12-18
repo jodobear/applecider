@@ -14,12 +14,11 @@ use crate::transport::websocket::{
 use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Future, FutureExt, Sink, SinkExt, Stream, StreamExt};
-use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -663,8 +662,6 @@ struct ManagerState {
   state: Latest<ConnectionState>,
   backoff: Latest<BackoffState>,
   demand: AtomicUsize,
-  demand_sequence: AtomicU64,
-  active_demands: Mutex<HashSet<u64>>,
   handles: AtomicUsize,
   shutdown: AtomicBool,
   changed: Notify,
@@ -701,14 +698,14 @@ impl ManagerState {
     self.demand.load(Ordering::Acquire) > 0
   }
 
-  #[cfg(test)]
-  fn has_demand_after(&self, id: u64) -> bool {
-    self
-      .active_demands
-      .lock()
-      .unwrap()
-      .iter()
-      .any(|active| *active > id)
+  fn demand_error(&self, scope: &Session) -> Option<LeaseSendError> {
+    if self.should_stop() {
+      Some(LeaseSendError::DriverStopped)
+    } else if scope.demand.load(Ordering::Acquire) == 0 {
+      Some(LeaseSendError::NotOpen)
+    } else {
+      None
+    }
   }
 
   fn should_stop(&self) -> bool {
@@ -742,17 +739,24 @@ impl ManagerState {
     self.state.set(state);
   }
 
-  fn publish_open(&self, scope: &Arc<Session>, commands: SessionSender) -> bool {
+  fn publish_open(
+    &self,
+    scope: &Arc<Session>,
+    commands: SessionSender,
+  ) -> Result<(), LeaseSendError> {
     let mut snapshot = self.session.lock().unwrap();
-    if !Arc::ptr_eq(&snapshot.scope, scope) || scope.ended() || self.should_stop() {
-      return false;
+    if !Arc::ptr_eq(&snapshot.scope, scope) || scope.ended() {
+      return Err(LeaseSendError::DriverStopped);
+    }
+    if let Some(error) = self.demand_error(scope) {
+      return Err(error);
     }
     snapshot.state = ConnectionState::Open;
     snapshot.commands = Some(commands.clone());
     self.backoff.set(BackoffState::Ready);
     scope.state.send_replace(SessionState::Open(commands));
     self.state.set(ConnectionState::Open);
-    true
+    Ok(())
   }
 
   fn finish(&self, scope: &Arc<Session>, error: LeaseSendError) {
@@ -909,8 +913,8 @@ impl Sender for ManagedSocket {
     let socket = self.clone();
     Box::pin(async move {
       let lease = socket.lease();
-      lease.wait_open().await.map_err(map_send_error)?;
-      lease.send(frame).await.map_err(map_send_error)
+      lease.wait_open().await.map_err(SendError::from)?;
+      lease.send(frame).await.map_err(SendError::from)
     })
   }
 
@@ -922,17 +926,17 @@ impl Sender for ManagedSocket {
     let socket = self.clone();
     Box::pin(async move {
       let lease = socket.lease();
-      lease.wait_open().await.map_err(map_send_error)?;
+      lease.wait_open().await.map_err(SendError::from)?;
       lease
         .send_inner(frame, Some(cleanup))
         .await
-        .map_err(|error| map_send_error(error.into_cause()))
+        .map_err(|error| SendError::from(error.into_cause()))
         .map(|cleanup| cleanup.expect("scoped acknowledgement"))
     })
   }
 
   fn try_send(&self, frame: Self::Outbound) -> Result<(), SendError> {
-    ManagedSocket::try_send(self, frame).map_err(map_send_error)
+    ManagedSocket::try_send(self, frame).map_err(SendError::from)
   }
 }
 
@@ -942,34 +946,21 @@ impl Duplex for ManagedSocket {
   }
 }
 
-fn map_send_error(error: LeaseSendError) -> SendError {
-  match error {
-    LeaseSendError::NotOpen => SendError::NotOpen,
-    LeaseSendError::Saturated => SendError::Failed("connection command queue is saturated".into()),
-    LeaseSendError::DriverStopped => SendError::Stopped,
-    LeaseSendError::Write(error) => SendError::Failed(error.to_string()),
-  }
-}
-
 /// RAII demand token used by higher-level operations.
 pub struct ConnectionLease {
   shared: Arc<ManagerState>,
-  id: u64,
   scope: Arc<Session>,
   commands: Mutex<Option<SessionSender>>,
 }
 
 impl ConnectionLease {
   fn new(shared: Arc<ManagerState>, scope: Arc<Session>) -> Self {
-    let id = shared.demand_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-    shared.active_demands.lock().unwrap().insert(id);
     shared.demand.fetch_add(1, Ordering::AcqRel);
     scope.demand.fetch_add(1, Ordering::AcqRel);
     shared.refresh_demand(&scope);
     shared.changed.notify_waiters();
     Self {
       shared,
-      id,
       scope,
       commands: Mutex::new(None),
     }
@@ -1038,7 +1029,6 @@ impl ConnectionLease {
 
 impl Drop for ConnectionLease {
   fn drop(&mut self) {
-    self.shared.active_demands.lock().unwrap().remove(&self.id);
     self.shared.demand.fetch_sub(1, Ordering::AcqRel);
     self.scope.demand.fetch_sub(1, Ordering::AcqRel);
     self.shared.refresh_demand(&self.scope);
@@ -1143,8 +1133,6 @@ pub fn managed_socket_with_connector(
     state: Latest::new(ConnectionState::Dormant),
     backoff: Latest::new(BackoffState::Ready),
     demand: AtomicUsize::new(0),
-    demand_sequence: AtomicU64::new(0),
-    active_demands: Mutex::new(HashSet::new()),
     handles: AtomicUsize::new(1),
     shutdown: AtomicBool::new(false),
     changed: Notify::new(),
@@ -1249,12 +1237,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   loop {
     let changed = shared.changed.notified();
     tokio::pin!(changed);
-    if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
-      let error = if shared.should_stop() {
-        LeaseSendError::DriverStopped
-      } else {
-        LeaseSendError::NotOpen
-      };
+    if let Some(error) = shared.demand_error(&scope) {
       shared.finish(&scope, error);
       return;
     }
@@ -1262,6 +1245,12 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       () = &mut ready => break,
       _ = &mut changed => {}
     }
+  }
+  // Readiness can win against an already signalled demand change. Recheck
+  // before constructing a connector future, which may start work eagerly.
+  if let Some(error) = shared.demand_error(&scope) {
+    shared.finish(&scope, error);
+    return;
   }
   shared.set_state(ConnectionState::Connecting {
     attempt: backoff.failed_attempts() + 1,
@@ -1274,12 +1263,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   let connected = loop {
     let changed = shared.changed.notified();
     tokio::pin!(changed);
-    if shared.should_stop() || scope.demand.load(Ordering::Acquire) == 0 {
-      let error = if shared.should_stop() {
-        LeaseSendError::DriverStopped
-      } else {
-        LeaseSendError::NotOpen
-      };
+    if let Some(error) = shared.demand_error(&scope) {
       shared.finish(&scope, error);
       return;
     }
@@ -1288,6 +1272,13 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       _ = &mut changed => {}
     }
   };
+  if let Some(error) = shared.demand_error(&scope) {
+    shared.finish(&scope, error);
+    if let Ok(Ok(mut transport)) = connected {
+      let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
+    }
+    return;
+  }
   let mut transport = match connected {
     Ok(Ok(transport)) => transport,
     Ok(Err(error)) => {
@@ -1321,8 +1312,8 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
     commands: command_tx,
     terminal: Arc::new(Mutex::new(None)),
   };
-  if !shared.publish_open(&scope, commands.clone()) {
-    shared.finish(&scope, LeaseSendError::DriverStopped);
+  if let Err(error) = shared.publish_open(&scope, commands.clone()) {
+    shared.finish(&scope, error);
     let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
     return;
   }
@@ -2552,6 +2543,23 @@ mod tests {
     attempts: AtomicUsize,
   }
 
+  struct ReadyConnector {
+    result: Mutex<Option<oneshot::Receiver<BoxTransport>>>,
+    delivered: Arc<AtomicBool>,
+  }
+
+  impl TransportConnector for ReadyConnector {
+    fn connect(&self, _: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
+      let result = self.result.lock().unwrap().take().unwrap();
+      let delivered = self.delivered.clone();
+      Box::pin(async move {
+        let transport = result.await.unwrap();
+        delivered.store(true, Ordering::Release);
+        Ok(transport)
+      })
+    }
+  }
+
   impl TransportConnector for PendingConnector {
     fn connect(&self, _url: Arc<str>) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
       self.attempts.fetch_add(1, Ordering::SeqCst);
@@ -2573,6 +2581,100 @@ mod tests {
       websocket: WebSocketConfig::default(),
       stable_interval: Duration::from_secs(60),
     }
+  }
+
+  #[tokio::test(flavor = "current_thread")]
+  #[ignore = "release measurement of 10,000 lease cycles on one open loopback WebSocket"]
+  async fn bench_open_socket_lease_cycles() {
+    use std::hint::black_box;
+    use std::time::Instant as WallClock;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    timeout(Duration::from_secs(10), async {
+      let setup = WallClock::now();
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+      let (seen, mut observed) = mpsc::channel(2);
+      let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut wire = accept_async(stream).await.unwrap();
+        for expected in ["before", "after"] {
+          let frame = tokio::select! {
+            extra = listener.accept() => panic!("extra connection: {extra:?}"),
+            frame = wire.next() => frame.unwrap().unwrap(),
+          };
+          assert_eq!(frame, Message::Text(expected.into()));
+          seen.send(()).await.unwrap();
+        }
+        let frame = tokio::select! {
+          extra = listener.accept() => panic!("extra connection: {extra:?}"),
+          frame = wire.next() => frame.unwrap().unwrap(),
+        };
+        assert!(matches!(frame, Message::Close(_)));
+        wire.flush().await.unwrap();
+        listener
+      });
+      let (socket, driver) = managed_socket(endpoint, ConnectionConfig::default()).unwrap();
+      let driver = tokio::spawn(driver);
+      let sibling = socket.lease();
+      sibling.wait_open().await.unwrap();
+      sibling
+        .send(SocketFrame::Text("before".into()))
+        .await
+        .unwrap();
+      observed.recv().await.unwrap();
+      println!("lease_setup elapsed_ns={}", setup.elapsed().as_nanos());
+      let extra = socket.lease();
+      assert_eq!(socket.shared.demand.load(Ordering::Acquire), 2);
+      assert_eq!(sibling.scope.demand.load(Ordering::Acquire), 2);
+      drop(extra);
+      assert_eq!(socket.shared.demand.load(Ordering::Acquire), 1);
+      assert_eq!(sibling.scope.demand.load(Ordering::Acquire), 1);
+
+      // Current-thread batches do not poll the driver concurrently. Only lease
+      // acquisition/drop is timed; real socket setup and peer probes stay out.
+      for batch in 0..=9 {
+        assert!(matches!(socket.current_state(), ConnectionState::Open));
+        assert!(Arc::ptr_eq(&socket.scope(), &sibling.scope));
+        assert_eq!(socket.shared.demand.load(Ordering::Acquire), 1);
+        assert_eq!(sibling.scope.demand.load(Ordering::Acquire), 1);
+        let started = WallClock::now();
+        for _ in 0..10_000 {
+          drop(black_box(socket.lease()));
+        }
+        let elapsed_ns = started.elapsed().as_nanos();
+        assert_eq!(socket.shared.demand.load(Ordering::Acquire), 1);
+        assert_eq!(sibling.scope.demand.load(Ordering::Acquire), 1);
+        assert!(matches!(socket.current_state(), ConnectionState::Open));
+        if batch == 0 {
+          println!("lease_warmup cycles=10000 elapsed_ns={elapsed_ns}");
+        } else {
+          println!("lease_sample batch={batch} cycles=10000 elapsed_ns={elapsed_ns}");
+        }
+      }
+
+      sibling
+        .send(SocketFrame::Text("after".into()))
+        .await
+        .unwrap();
+      observed.recv().await.unwrap();
+      let teardown = WallClock::now();
+      drop(sibling);
+      socket.shutdown();
+      let (driver, peer) = timeout(Duration::from_secs(2), async { tokio::join!(driver, peer) })
+        .await
+        .unwrap();
+      driver.unwrap().unwrap();
+      let listener = peer.unwrap();
+      assert!(listener.accept().now_or_never().is_none());
+      println!(
+        "lease_teardown connections=1 elapsed_ns={}",
+        teardown.elapsed().as_nanos()
+      );
+    })
+    .await
+    .unwrap();
   }
 
   #[tokio::test(start_paused = true)]
@@ -3200,26 +3302,136 @@ mod tests {
 
   #[tokio::test(start_paused = true)]
   async fn cancelled_cooldown_never_constructs() {
-    let connector = FakeConnector::new(vec![
-      Err(ConnectionError::Connect("offline".into())),
-      Err(ConnectionError::Connect("must not run".into())),
-    ]);
-    let (socket, driver) =
-      managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
-    let task = tokio::spawn(driver);
-    let initial = socket.lease();
-    wait_for_state(&socket, |state| matches!(state, ConnectionState::Dormant)).await;
-    let retry = socket.lease();
-    assert!(socket.shared.has_demand_after(1));
-    yield_driver().await;
-    drop(retry);
-    assert!(!socket.shared.has_demand_after(1));
-    tokio::time::advance(Duration::from_secs(20)).await;
-    yield_driver().await;
-    assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
-    drop(initial);
+    for _ in 0..32 {
+      let connector = FakeConnector::new(vec![
+        Err(ConnectionError::Connect("offline".into())),
+        Err(ConnectionError::Connect("must not run".into())),
+      ]);
+      let (socket, mut driver) =
+        managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+      let initial = socket.lease();
+      assert!(matches!(
+        poll_driver_until(&mut driver, initial.wait_open()).await,
+        Err(LeaseSendError::Write(ConnectionError::Connect(reason))) if reason == "offline"
+      ));
+      let retry = socket.lease();
+      let retry_scope = retry.scope.clone();
+      // Poll the real owner into cooldown before cancelling its fresh demand.
+      poll_driver_until(&mut driver, async {
+        assert!(retry.wait_open().now_or_never().is_none());
+      })
+      .await;
+      drop(retry);
+      assert_eq!(socket.shared.demand.load(Ordering::Acquire), 1);
+      assert_eq!(retry_scope.demand.load(Ordering::Acquire), 0);
+      tokio::time::advance(Duration::from_secs(20)).await;
+      poll_driver_until(&mut driver, std::future::ready(())).await;
+      assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+      assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+      drop(initial);
+      socket.shutdown();
+      driver.await.unwrap();
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn shutdown_during_cooldown_never_constructs() {
+    for _ in 0..32 {
+      let connector = FakeConnector::new(vec![
+        Err(ConnectionError::Connect("offline".into())),
+        Err(ConnectionError::Connect("must not run".into())),
+      ]);
+      let (socket, mut driver) =
+        managed_socket_with_connector("wss://example.test", config(), connector.clone()).unwrap();
+      let initial = socket.lease();
+      assert!(
+        poll_driver_until(&mut driver, initial.wait_open())
+          .await
+          .is_err()
+      );
+      let retry = socket.lease();
+      poll_driver_until(&mut driver, async {
+        assert!(retry.wait_open().now_or_never().is_none());
+      })
+      .await;
+      socket.shutdown();
+      tokio::time::advance(Duration::from_secs(20)).await;
+      driver.await.unwrap();
+      assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
+      assert_eq!(retry.wait_open().await, Err(LeaseSendError::DriverStopped));
+      assert!(matches!(socket.current_state(), ConnectionState::Stopped));
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cancelled_ready_connection_never_publishes_open() {
+    for _ in 0..32 {
+      let (transport, peer) = fake_transport();
+      let (ready, result) = oneshot::channel();
+      let delivered = Arc::new(AtomicBool::new(false));
+      let connector = Arc::new(ReadyConnector {
+        result: Mutex::new(Some(result)),
+        delivered: delivered.clone(),
+      });
+      let (socket, mut driver) =
+        managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
+      let lease = socket.lease();
+      let scope = lease.scope.clone();
+      let mut events = scope.events.subscribe();
+      poll_driver_until(&mut driver, async {
+        assert!(lease.wait_open().now_or_never().is_none());
+      })
+      .await;
+      drop(lease);
+      assert!(ready.send(transport).is_ok());
+      poll_driver_until(&mut driver, std::future::ready(())).await;
+      while let Some(Some(event)) = events.next().now_or_never() {
+        assert!(!matches!(event, Ok(ConnectionEvent::Opened)));
+      }
+      assert!(matches!(
+        *scope.state.borrow(),
+        SessionState::Ended(LeaseSendError::NotOpen)
+      ));
+      assert!(peer.incoming.is_closed());
+      if delivered.load(Ordering::Acquire) {
+        assert!(peer.closed.load(Ordering::Acquire));
+      }
+      socket.shutdown();
+      driver.await.unwrap();
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn ready_connection_with_kept_demand_opens_and_sends() {
+    let (transport, mut peer) = fake_transport();
+    let (ready, result) = oneshot::channel();
+    let delivered = Arc::new(AtomicBool::new(false));
+    let connector = Arc::new(ReadyConnector {
+      result: Mutex::new(Some(result)),
+      delivered: delivered.clone(),
+    });
+    let (socket, mut driver) =
+      managed_socket_with_connector("wss://example.test", config(), connector).unwrap();
+    let lease = socket.lease();
+    poll_driver_until(&mut driver, async {
+      assert!(lease.wait_open().now_or_never().is_none());
+    })
+    .await;
+    assert!(ready.send(transport).is_ok());
+    poll_driver_until(&mut driver, lease.wait_open())
+      .await
+      .unwrap();
+    assert!(delivered.load(Ordering::Acquire));
+    poll_driver_until(&mut driver, lease.send(SocketFrame::Text("kept".into())))
+      .await
+      .unwrap();
+    assert_eq!(
+      peer.outgoing.recv().await,
+      Some(SocketFrame::Text("kept".into()))
+    );
     socket.shutdown();
-    task.await.unwrap().unwrap();
+    driver.await.unwrap();
+    assert!(peer.closed.load(Ordering::Acquire));
   }
 
   #[tokio::test]

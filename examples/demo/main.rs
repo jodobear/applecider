@@ -40,6 +40,5 @@ async fn main() -> std::process::ExitCode {
     }
   }
 
-  tokio::time::sleep(std::time::Duration::from_millis(300)).await;
   std::process::ExitCode::SUCCESS
 }

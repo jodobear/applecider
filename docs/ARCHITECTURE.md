@@ -47,6 +47,8 @@ Older `Relay::req` differs: unsupported multiple filters emit `ReqEvent::Capabil
 
 JSON is sole current wire representation. `Nip01Codec` also decodes UTF-8 JSON carried in binary WebSocket messages; binary opcode selects no alternative format. [Connector](../src/transport/connection.rs) currently discards upgrade response, supplies no negotiated profile.
 
+Both codec directions require subscription IDs of 1..=64 Unicode scalar values, including outgoing REQ/CLOSE and relay EVENT/EOSE/CLOSED. `ClientMessage::to_json` and `RelayMessage::to_json` now reject invalid IDs with `Nip01EncodeError`; callers constructing messages directly must supply valid IDs before encoding. Multibyte characters count once per scalar, and combining marks count separately. OK event IDs and client EVENT fields remain separate from subscription-ID validation.
+
 ### Current contract limits
 
 These describe existing code, not fixes delivered by documentation. Prior controlled experiments at pinned baseline inform cases below; no live-relay or platform claim follows.

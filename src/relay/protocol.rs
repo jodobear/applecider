@@ -201,7 +201,17 @@ pub enum ClientMessage {
 
 impl ClientMessage {
   /// Serializes this message as a compact NIP-01 JSON array.
+  ///
+  /// REQ and CLOSE subscription IDs must contain 1..=64 Unicode scalar values.
+  /// Invalid IDs or REQ filters return [`Nip01EncodeError`]. Client EVENT has no
+  /// subscription ID; its event fields remain unverified.
   pub fn to_json(&self) -> Result<String, Nip01EncodeError> {
+    match self {
+      Self::Req { id, .. } | Self::Close { id } if !valid_subscription_id(id) => {
+        return Err(Nip01EncodeError(SUBSCRIPTION_ID_ERROR.into()));
+      }
+      _ => {}
+    }
     let value = match self {
       Self::Req { id, filters } => {
         validate_req_filters(filters)?;
@@ -216,6 +226,12 @@ impl ClientMessage {
     };
     serde_json::to_string(&value).map_err(Nip01EncodeError::from)
   }
+}
+
+const SUBSCRIPTION_ID_ERROR: &str = "subscription id must contain between 1 and 64 characters";
+
+fn valid_subscription_id(id: &str) -> bool {
+  !id.is_empty() && id.chars().count() <= 64
 }
 
 fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01EncodeError> {
@@ -288,11 +304,8 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
       .get(index)
       .and_then(Value::as_str)
       .ok_or_else(|| failure(raw, format!("{label} field {index} is not a string")))?;
-    if id.is_empty() || id.chars().count() > 64 {
-      return Err(failure(
-        raw,
-        "subscription id must contain between 1 and 64 characters",
-      ));
+    if !valid_subscription_id(id) {
+      return Err(failure(raw, SUBSCRIPTION_ID_ERROR));
     }
     Ok(id.to_owned())
   };
@@ -374,7 +387,19 @@ pub struct DecodedRelayMessage {
 
 impl RelayMessage {
   /// Serializes this message as a compact NIP-01 JSON array.
+  ///
+  /// EVENT, EOSE and CLOSED subscription IDs must contain 1..=64 Unicode scalar
+  /// values, or this returns [`Nip01EncodeError`]. OK event IDs use a separate
+  /// field and do not inherit this subscription-ID check.
   pub fn to_json(&self) -> Result<String, Nip01EncodeError> {
+    match self {
+      Self::Event { id, .. } | Self::Eose { id } | Self::Closed { id, .. }
+        if !valid_subscription_id(id) =>
+      {
+        return Err(Nip01EncodeError(SUBSCRIPTION_ID_ERROR.into()));
+      }
+      _ => {}
+    }
     let value = match self {
       Self::Event { id, event } => json!(["EVENT", id, event]),
       Self::Ok {
@@ -473,11 +498,8 @@ pub fn decode_relay_message_with_metadata(
   };
   let subscription_id_at = |index: usize| {
     let id = string_at(index)?;
-    if id.is_empty() || id.chars().count() > 64 {
-      return Err(failure(
-        raw,
-        "subscription id must contain between 1 and 64 characters",
-      ));
+    if !valid_subscription_id(&id) {
+      return Err(failure(raw, SUBSCRIPTION_ID_ERROR));
     }
     Ok(id)
   };
@@ -1866,6 +1888,179 @@ mod tests {
       tags: Vec::new(),
       content: String::new(),
       sig: "signature".into(),
+    }
+  }
+
+  fn subscription_ids() -> Vec<(String, bool)> {
+    vec![
+      (String::new(), false),
+      ("x".into(), true),
+      ("🦀".into(), true),
+      ("x".repeat(64), true),
+      ("🦀".repeat(64), true),
+      ("x".repeat(65), false),
+      ("🦀".repeat(65), false),
+      ("e\u{301}".repeat(32), true),
+      (format!("{}e", "e\u{301}".repeat(32)), false),
+    ]
+  }
+
+  #[test]
+  fn outgoing_client_subscription_ids_match_wire_contract() {
+    let mut accepted = Vec::new();
+    for (id, valid) in subscription_ids() {
+      for (message, expected) in [
+        (
+          ClientMessage::Req {
+            id: id.clone(),
+            filters: vec![Filter::default()],
+          },
+          json!(["REQ", id, {}]),
+        ),
+        (
+          ClientMessage::Close { id: id.clone() },
+          json!(["CLOSE", id]),
+        ),
+      ] {
+        let encoded = message.to_json();
+        if valid {
+          let wire = encoded.unwrap();
+          assert_eq!(wire, expected.to_string());
+          assert_eq!(
+            decode_client_message(&wire).unwrap().to_json().unwrap(),
+            wire
+          );
+        } else {
+          match encoded {
+            Ok(wire) => accepted.push(wire),
+            Err(error) => assert_eq!(
+              error.0,
+              "subscription id must contain between 1 and 64 characters"
+            ),
+          }
+        }
+      }
+    }
+    assert!(
+      accepted.is_empty(),
+      "encoded invalid subscription IDs: {accepted:?}"
+    );
+  }
+
+  #[test]
+  fn incoming_client_subscription_ids_match_wire_contract() {
+    for (id, valid) in subscription_ids() {
+      for frame in [json!(["REQ", id, {}]), json!(["CLOSE", id])] {
+        let wire = frame.to_string();
+        match decode_client_message(&wire) {
+          Ok(message) => {
+            assert!(valid, "accepted {wire}");
+            assert_eq!(message.to_json().unwrap(), wire);
+          }
+          Err(error) => {
+            assert!(!valid, "rejected {wire}");
+            assert_eq!(error.raw, wire);
+            assert_eq!(
+              error.error,
+              "subscription id must contain between 1 and 64 characters"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn outgoing_relay_subscription_ids_match_wire_contract() {
+    let mut accepted = Vec::new();
+    for (id, valid) in subscription_ids() {
+      for (message, expected) in [
+        (
+          RelayMessage::Event {
+            id: id.clone(),
+            event: event("event-id"),
+          },
+          json!(["EVENT", id, event("event-id")]),
+        ),
+        (RelayMessage::Eose { id: id.clone() }, json!(["EOSE", id])),
+        (
+          RelayMessage::Closed {
+            id: id.clone(),
+            message: "closed".into(),
+          },
+          json!(["CLOSED", id, "closed"]),
+        ),
+      ] {
+        let encoded = message.to_json();
+        if valid {
+          let wire = encoded.unwrap();
+          assert_eq!(wire, expected.to_string());
+          assert_eq!(
+            decode_relay_message(&wire).unwrap().to_json().unwrap(),
+            wire
+          );
+        } else {
+          match encoded {
+            Ok(wire) => accepted.push(wire),
+            Err(error) => assert_eq!(
+              error.0,
+              "subscription id must contain between 1 and 64 characters"
+            ),
+          }
+        }
+      }
+    }
+    assert!(
+      accepted.is_empty(),
+      "encoded invalid subscription IDs: {accepted:?}"
+    );
+  }
+
+  #[test]
+  fn incoming_relay_subscription_ids_match_wire_contract() {
+    for (id, valid) in subscription_ids() {
+      for frame in [
+        json!(["EVENT", id, event("event-id")]),
+        json!(["EOSE", id]),
+        json!(["CLOSED", id, "closed"]),
+      ] {
+        let wire = frame.to_string();
+        match decode_relay_message(&wire) {
+          Ok(message) => {
+            assert!(valid, "accepted {wire}");
+            assert_eq!(message.to_json().unwrap(), wire);
+          }
+          Err(error) => {
+            assert!(!valid, "rejected {wire}");
+            assert_eq!(error.raw, wire);
+            assert_eq!(
+              error.error,
+              "subscription id must contain between 1 and 64 characters"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn subscription_ids_do_not_restrict_ok_or_client_event_ids() {
+    for id in [String::new(), "🦀".repeat(65)] {
+      let reply = RelayMessage::Ok {
+        event_id: id.clone(),
+        accepted: true,
+        message: "saved".into(),
+      };
+      let wire = reply.to_json().unwrap();
+      assert_eq!(wire, json!(["OK", id, true, "saved"]).to_string());
+      assert!(
+        matches!(decode_relay_message(&wire).unwrap(), RelayMessage::Ok { event_id, .. } if event_id == id)
+      );
+      let wire = ClientMessage::Event(event(&id)).to_json().unwrap();
+      assert_eq!(wire, json!(["EVENT", event(&id)]).to_string());
+      assert!(
+        matches!(decode_client_message(&wire).unwrap(), ClientMessage::Event(event) if event.id == id)
+      );
     }
   }
 

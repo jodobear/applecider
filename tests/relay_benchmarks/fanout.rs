@@ -1,6 +1,9 @@
 //! One in-memory socket, one bounded broadcast queue and independent live operations.
 //! Compare per-view decoding with two ways to share a decoded reply.
 
+#[path = "managed.rs"]
+mod managed;
+
 use super::{
   compare,
   fixtures::{self, ALICE, LOW_42, NOW},
