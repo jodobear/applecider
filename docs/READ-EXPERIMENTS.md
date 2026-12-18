@@ -77,12 +77,14 @@ Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use 
 
 Maintaining the index cost more per insert. At 8,192 notes, median time to insert the first 4,096 already verified rows rose from 7.2 to 21.1 ms. Median p95 for a 64-insert eviction burst plus one read rose from 0.39 to 0.63 ms. At 65,536 notes the same burst measurement fell from 22.6 to 1.74 ms. The [SDK replay](TESTING.md#index-and-live-feed-costs) at 8,192 notes gave median p95 of 5.37 ms with the scan and 2.57 ms with the index over five pairs.
 
-The [Applesauce comparison](TESTING.md#paired-import-and-read-check) at `20d6d9e` used 8,192 signed notes, unique seconds and eight authors. Each cell shows median paired TypeScript time divided by Rust time and the observed range across five pairs. Each read batch queried 1,000 times. The exact-ID case selects the newest 50 from 1,024 shuffled IDs. The store checks the exact key once, then checks the remaining conditions on the matching row.
+The [Applesauce comparison](TESTING.md#paired-import-and-read-check) at `528bdba` used 8,192 signed notes, unique seconds and eight authors. Each cell shows median paired TypeScript time divided by Rust time and the observed range across five pairs. Each read batch queried 1,000 times. The exact-ID case selects the newest 50 from 1,024 shuffled IDs. The store checks the exact key once, then checks the remaining conditions on the matching row.
 
 | Verifier | Import | Newest 50 | One author | Exact IDs |
 |---|---:|---:|---:|---:|
-| Default JS | 15.4× (13.8–16.1) | 24.7× (19.2–27.4) | 31.6× (26.4–36.2) | 3.1× (2.3–3.2) |
-| Full WASM | 3.2× (2.5–4.2) | 26.5× (21.6–30.5) | 33.9× (24.1–54.3) | 2.1× (1.1–3.4) |
+| Default JS | 14.4× (14.2–14.8) | 22.8× (18.2–29.9) | 29.4× (23.7–39.1) | 3.1× (2.6–3.8) |
+| Full WASM | 3.5× (3.0–3.8) | 24.0× (17.3–26.3) | 32.3× (23.5–43.0) | 3.1× (2.5–4.7) |
+
+Once the page fills, a candidate at or below its last rank cannot improve it. Skipping that insertion improved the shuffled-ID query by a median 1.56× over the prior Rust path in seven alternating pairs (1.31–2.27×). The order of selected IDs matters. With oldest first, each newer match still forces a replacement. That trial ranged from 0.79× to 1.40×.
 
 The verifier runs only during import. Differences between read runs reflect timing variation. All medians fall short of the 100× Applesauce target. Repeat on an idle host before making performance guarantees.
 
