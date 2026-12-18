@@ -12,6 +12,10 @@
 //! taken under the same borrow, so no change falls between snapshot and view.
 //! Inserts publish without blocking or calling back into caller code.
 
+#[path = "store/timeline.rs"]
+mod timeline;
+pub use timeline::Timeline;
+
 use crate::event::{Event, VerifiedEvent, replacement_rank};
 use crate::profile::{ProfileSlot, ProfileUpdate, PubkeyError, check_pubkey};
 use crate::relay::RelayIdentity;
