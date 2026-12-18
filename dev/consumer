@@ -60,16 +60,17 @@ TASK
     git -C "$root" status --short > "$log/status"
     echo 'Inference cost unknown; source repairs and prior compile attempts unknown.' > "$log/limits"
     echo 'not run' > "$log/evaluator"
-    cargo metadata --offline --locked --format-version 1 --manifest-path "$project/Cargo.toml" > "$log/metadata.json"
+    # Cargo discovers config from cwd, including project paths overrides.
+    (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo metadata --offline --locked --format-version 1) > "$log/metadata.json"
     python3 - "$root" "$project" "$log" <<'PYTHON'
 import hashlib, json, pathlib, sys
 root, project, log = map(pathlib.Path, sys.argv[1:])
 metadata = json.loads((log / "metadata.json").read_text())
 packages = [p for p in metadata["packages"] if p["name"] == "applecider"]
 expected = (root / "Cargo.toml").resolve()
+(log / "dependency").write_text("".join(p["manifest_path"] + "\n" for p in packages))
 if len(packages) != 1 or pathlib.Path(packages[0]["manifest_path"]).resolve() != expected:
     sys.exit("Consumer dependency differs from evaluator checkout; use dev/consumer replay PROJECT")
-(log / "dependency").write_text(str(expected) + "\n")
 files = sorted((project / "src").rglob("*"))
 (log / "source.sha256").write_text("".join(
     f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(project)}\n"

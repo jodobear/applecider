@@ -314,3 +314,119 @@ sys.exit(0 if mode == 'interrupted-success' and not invalid else code)
     assert!(String::from_utf8_lossy(&output.stdout).contains("public_feed ... FAILED"));
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn cargo_paths_override_is_checked_before_build() {
+  use std::os::unix::fs::PermissionsExt;
+  let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+  let scratch = std::env::temp_dir().join(format!("consumer-cargo-config-{}", std::process::id()));
+  let project = scratch.join("project");
+  let foreign = scratch.join("other-applecider");
+  let bin = scratch.join("bin");
+  for directory in [
+    project.join("src"),
+    project.join(".cargo"),
+    foreign.join("src"),
+    bin.clone(),
+  ] {
+    std::fs::create_dir_all(directory).unwrap();
+  }
+  std::fs::copy(root.join("Cargo.toml"), foreign.join("Cargo.toml")).unwrap();
+  std::fs::write(foreign.join("src/lib.rs"), "").unwrap();
+  std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+  std::fs::write(project.join("Cargo.toml"), format!(
+    "[package]\nname = \"feed-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\napplecider = {{ path = {} }}\n",
+    json!(root.to_str().unwrap())
+  )).unwrap();
+  let lock = Command::new(env!("CARGO"))
+    .current_dir(&project)
+    .args(["generate-lockfile", "--offline"])
+    .output()
+    .unwrap();
+  assert!(
+    lock.status.success(),
+    "{}",
+    String::from_utf8_lossy(&lock.stderr)
+  );
+  // Run real offline metadata. Intercept only build to prove whether the
+  // guard permitted compilation, without rebuilding every dependency.
+  let cargo = bin.join("cargo");
+  std::fs::write(
+    &cargo,
+    r#"#!/bin/sh
+if [ "$1" = build ]; then
+  pwd > "$CONSUMER_BUILD_MARKER"
+  exit 1
+fi
+exec "$CONSUMER_REAL_CARGO" "$@"
+"#,
+  )
+  .unwrap();
+  std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+  let marker = scratch.join("build-cwd");
+  let path = std::env::join_paths(
+    std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+  )
+  .unwrap();
+  for (dependency, rejected) in [(foreign.as_path(), true), (root, false)] {
+    std::fs::write(
+      project.join(".cargo/config.toml"),
+      format!("paths = {}\n", json!([dependency])),
+    )
+    .unwrap();
+    let output = Command::new(root.join("dev/consumer"))
+      .current_dir(root)
+      .arg("check")
+      .arg(&project)
+      .env("PATH", &path)
+      .env("CONSUMER_REAL_CARGO", env!("CARGO"))
+      .env("CONSUMER_BUILD_MARKER", &marker)
+      .output()
+      .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let evidence = std::path::PathBuf::from(
+      stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Evidence "))
+        .unwrap(),
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+      marker.exists(),
+      !rejected,
+      "{}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value =
+      serde_json::from_slice(&std::fs::read(evidence.join("metadata.json")).unwrap()).unwrap();
+    let actual = metadata["packages"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|p| p["name"] == "applecider")
+      .unwrap();
+    let expected = dependency.join("Cargo.toml").canonicalize().unwrap();
+    assert_eq!(actual["manifest_path"], json!(expected));
+    assert_eq!(
+      std::fs::read_to_string(evidence.join("dependency"))
+        .unwrap()
+        .trim(),
+      expected.to_str().unwrap()
+    );
+    assert_eq!(evidence.join("build-attempts").exists(), !rejected);
+    assert_eq!(
+      std::fs::read_to_string(evidence.join("evaluator")).unwrap(),
+      "not run\n"
+    );
+    if rejected {
+      assert!(String::from_utf8_lossy(&output.stderr).contains("dependency differs"));
+    } else {
+      assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        project.to_str().unwrap()
+      );
+    }
+  }
+  std::fs::remove_dir_all(scratch).unwrap();
+}
