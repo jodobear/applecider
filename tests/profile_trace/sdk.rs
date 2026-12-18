@@ -319,3 +319,111 @@ async fn local_read_and_shutdown_make_progress_during_a_burst() {
 
 #[path = "sdk/history.rs"]
 mod history;
+
+#[tokio::test]
+#[ignore = "manual release measurement with APPLECIDER_NOTES signed fixture"]
+async fn bench_live_timeline_with_profile_refresh() {
+  tokio::time::timeout(Duration::from_secs(180), measure_live_timeline())
+    .await
+    .expect("manual timeline replay stalled");
+}
+
+async fn measure_live_timeline() {
+  use std::time::Instant;
+
+  let input = std::fs::read(std::env::var_os("APPLECIDER_NOTES").unwrap()).unwrap();
+  let mut rows: Vec<Event> = serde_json::from_slice(&input).unwrap();
+  assert!((512..=65_536).contains(&rows.len()));
+  assert!(rows.iter().all(|row| row.kind == 1));
+  rows.sort_by(applecider::compare_events_newest_first);
+  let (newest, cached) = rows.split_at(256);
+  let mut store = EventStore::new();
+  for row in cached {
+    let verified = applecider::VerifiedEvent::try_from(row.clone()).unwrap();
+    assert!(store.insert(verified, None, NOW).stored);
+  }
+
+  let (pool, mut remotes) = relays(&[R1, R2]);
+  let [notes, profiles] = &mut remotes[..] else {
+    unreachable!()
+  };
+  let (client, driver) = Client::open(store, Capacity::new(2).unwrap(), || NOW);
+  let task = tokio::spawn(driver);
+  let size = Capacity::new(50).unwrap();
+  let filter = Filter {
+    kinds: Some(vec![1]),
+    ..Filter::default()
+  };
+  let mut feed = client.observe(filter.clone(), size);
+  let mut slow = client.observe(filter.clone(), size);
+  for view in [&mut feed, &mut slow] {
+    assert_eq!(
+      view.next().await.unwrap().unwrap().events[0].as_event().id,
+      cached[0].id
+    );
+  }
+  let mut alice = client.watch_profile(ALICE).await.unwrap();
+  assert!(alice.next().await.unwrap().current.is_none());
+  let mut live = client.follow(&pool[0], filter).await.unwrap();
+  notes.accept().await;
+  notes.eose();
+  while !live.report().is_complete() {
+    live.changed().await.unwrap();
+  }
+  let mut latency = Vec::new();
+  let refresh = client.refresh(&pool[1], alice_profiles(), Duration::from_secs(30));
+  let (report, ()) = tokio::join!(refresh, async {
+    profiles.accept().await;
+    let mut revision = cached.len() as u64;
+    for (i, batch) in newest.as_chunks::<4>().0.iter().rev().enumerate() {
+      if i == 0 || i == 32 {
+        let profile = if i == 0 { OLD_41 } else { LOW_42 };
+        profiles.send(event(profile));
+        assert_eq!(current_id(&alice.next().await.unwrap()), id(profile));
+        revision += 1;
+      }
+      let start = Instant::now();
+      for row in batch {
+        notes.send(row.clone());
+      }
+      notes.send(batch[0].clone());
+      revision += 4;
+      loop {
+        let page = feed.next().await.unwrap().unwrap();
+        if page.revision == revision {
+          latency.push(start.elapsed().as_nanos());
+          assert_eq!(page.events[0].as_event().id, batch[0].id);
+          break;
+        }
+        assert!(page.revision < revision);
+      }
+      while live.report().accepted < (i + 1) * 5 {
+        live.changed().await.unwrap();
+      }
+    }
+    profiles.eose();
+  });
+  let report = report.unwrap();
+  assert!(report.is_complete());
+  assert_eq!(report.accepted, 2);
+  assert_eq!(live.report().accepted, 320);
+  let last = slow.next().await.unwrap().unwrap();
+  assert!(
+    last
+      .events
+      .iter()
+      .map(|e| &e.as_event().id)
+      .eq(newest[..50].iter().map(|e| &e.id))
+  );
+  client.shutdown();
+  assert_eq!(task.await.unwrap().revision(), last.revision);
+  latency.sort_unstable();
+  println!(
+    "rows={} bursts={} p50_ns={} p95_ns={} max_ns={}",
+    rows.len(),
+    latency.len(),
+    latency[31],
+    latency[60],
+    latency[63]
+  );
+}

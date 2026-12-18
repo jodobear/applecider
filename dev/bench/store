@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Compare two local release workers against one signed events.json batch."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("batch", type=Path)
+parser.add_argument("before", type=Path)
+parser.add_argument("after", type=Path)
+parser.add_argument("--pairs", type=int, default=5)
+parser.add_argument("--rounds", type=int, default=500)
+args = parser.parse_args()
+if min(args.pairs, args.rounds) < 1:
+    parser.error("pairs and rounds must be positive")
+work = Path(tempfile.mkdtemp(prefix="applecider-store-"))
+print(f"Logs {work}", flush=True)
+data = args.batch.read_bytes()
+rows = json.loads(data)
+if not 128 <= len(rows) <= 65536 or len(rows) % 128 or any(r["kind"] != 1 for r in rows):
+    parser.error("expected 128 to 65536 signed notes in multiples of 128")
+(work / "events.json").write_bytes(data)
+ordered = sorted(rows, key=lambda row: (-row["created_at"], row["id"]))
+ids = [row["id"] for row in ordered]
+if len(set(ids)) != len(ids):
+    parser.error("expected distinct IDs")
+common = Counter(row["pubkey"] for row in rows).most_common(1)[0][0]
+rare = Counter(row["pubkey"] for row in rows[len(rows)//2:]).most_common()[-1][0]
+selected = [row["id"] for row in ordered if row["pubkey"] == common][:50]
+workers = [args.before.resolve(), args.after.resolve()]
+manifest = dict(rows=len(rows), rounds=args.rounds, pairs=args.pairs, common=common, rare=rare,
+                cpus=sorted(os.sched_getaffinity(0)),
+                sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in [args.batch, *workers]})
+(work / "run.json").write_text(json.dumps(manifest, indent=2))
+
+
+def sample(binary, detail):
+    env = dict(os.environ, ROUNDS=str(args.rounds), AUTHOR=rare if detail else common)
+    env.pop("DETAIL", None)
+    if detail:
+        env["DETAIL"] = "1"
+    peak = work / "peak"
+    result = subprocess.check_output(
+        ["/usr/bin/time", "-o", peak, "-f", "%M", binary], cwd=work, env=env)
+    report = json.loads(result)
+    if not detail:
+        if (report["all"] != ids or report["dense"]["ids"] != ids[:50]
+                or report["sparse"]["ids"] != selected):
+            raise ValueError(f"incorrect timeline from {binary}")
+        report = dict(import_ms=report["import"], dense_ms=report["dense"]["ms"],
+                      common_ms=report["sparse"]["ms"])
+    report["churn_kib" if detail else "peak_kib"] = int(peak.read_text())
+    return report
+
+
+samples = []
+with (work / "samples.jsonl").open("w") as output:
+    for i in range(args.pairs):
+        pair = [{}, {}]
+        for detail in (False, True):
+            for j in (i % 2, 1 - i % 2):
+                pair[j].update(sample(workers[j], detail))
+        samples.append(pair)
+        print(json.dumps(pair), file=output, flush=True)
+
+for name in samples[0][0]:
+    ratios = [a[name] / b[name] for a, b in samples]
+    print(f"{name} median before/after {statistics.median(ratios):.3f} "
+          f"range {min(ratios):.3f} to {max(ratios):.3f}")
