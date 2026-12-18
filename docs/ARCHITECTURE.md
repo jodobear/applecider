@@ -82,6 +82,10 @@ Finite requests retain failed-identity and eligible EOSE contributor histories u
 
 Group requests no longer use a separate bounded completion observer. The unowned `GroupOperationError::Lagged` variant was removed; callers should remove that match arm and handle membership-source loss under `Membership`, or child loss through tagged pooled/protocol errors. The generic stream `complete_when` operator keeps its existing signal-cutoff contract; it does not promise to forward the observer-consumed prefix.
 
+Fixed groups now return `GroupOperationError<std::convert::Infallible>`, also the default for `GroupOperationError`. This replaces the former `()` default and lets fixed-group errors implement `Display` and `std::error::Error`. Change explicit fixed-operation error annotations from `GroupOperationError<()>` to `GroupOperationError` or `GroupOperationError<Infallible>`. Dynamic groups still return `GroupOperationError<ShareError<M>>` with their concrete membership payload.
+
+Group, pool and protocol error wrappers expose contained errors through `source()` under existing bounds. Display text and typed payloads remain intact. Backend parent values require only `Debug`, so protocol transport/cancellation causes remain inspectable through enum fields, without a `source()` link. Dynamic membership chains expose `ShareError<M>` and stop there. `ShareError` accepts source payloads implementing `Debug` and `Display`, including `String`, without requiring `Error`. Match `ShareError::Source` to inspect original membership payload.
+
 ## Target design
 
 [Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. Keep Rustic relay orchestration; introduce selected rust-nostr types/crypto incrementally.

@@ -648,7 +648,14 @@ impl<P: fmt::Debug> fmt::Display for PublishError<P> {
   }
 }
 
-impl<P: fmt::Debug> std::error::Error for PublishError<P> {}
+impl<P: fmt::Debug> std::error::Error for PublishError<P> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Admission(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Concrete failure terminating one relay operation.
 #[derive(Clone, Debug)]
@@ -798,7 +805,15 @@ impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
   }
 }
 
-impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {}
+impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidInput(error) => Some(error),
+      Self::Admission(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Failure to admit a typed NIP-01 `REQ`.
 #[derive(Clone, Debug)]
@@ -818,7 +833,14 @@ impl fmt::Display for ReqAdmissionError {
   }
 }
 
-impl std::error::Error for ReqAdmissionError {}
+impl std::error::Error for ReqAdmissionError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidInput(error) => Some(error),
+      Self::Transport(error) => Some(error),
+    }
+  }
+}
 
 #[derive(Clone)]
 /// Client-side NIP-01 codec layered over a raw frame socket.

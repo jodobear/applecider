@@ -61,7 +61,14 @@ impl fmt::Display for PoolConfigError {
   }
 }
 
-impl std::error::Error for PoolConfigError {}
+impl std::error::Error for PoolConfigError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Connection(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 impl Default for PoolConfig {
   fn default() -> Self {
@@ -229,7 +236,16 @@ impl<E: fmt::Display> fmt::Display for RelayPoolError<E> {
   }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for RelayPoolError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for RelayPoolError<E> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Identity(error) => Some(error),
+      Self::Factory(error) => Some(error),
+      Self::Config(error) => Some(error),
+      Self::ConfigurationConflict { .. } | Self::Shutdown => None,
+    }
+  }
+}
 
 /// A terminal reason selected by a pooled operation at activation or while live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,7 +563,14 @@ impl<E: fmt::Display> fmt::Display for PooledRelayError<E> {
   }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for PooledRelayError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for PooledRelayError<E> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Relay(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 impl<S: TypedRelaySocket> PooledRelay<S> {
   /// Returns the immutable canonical identity of this pool entry.
@@ -751,7 +774,13 @@ impl fmt::Display for PoolDriverError {
   }
 }
 
-impl std::error::Error for PoolDriverError {}
+impl std::error::Error for PoolDriverError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::ChildDriver { error, .. } => Some(error),
+    }
+  }
+}
 
 /// Explicit aggregate owner for every driver admitted to a [`RelayPool`].
 #[must_use = "the pool does not run child drivers until PoolDriver is spawned or awaited"]
@@ -862,7 +891,13 @@ impl fmt::Display for WebSocketRelayFactoryError {
   }
 }
 
-impl std::error::Error for WebSocketRelayFactoryError {}
+impl std::error::Error for WebSocketRelayFactoryError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Setup(error) => Some(error),
+    }
+  }
+}
 
 /// The built-in factory for demand-driven NIP-01 WebSocket relays.
 #[derive(Clone, Copy, Debug, Default)]

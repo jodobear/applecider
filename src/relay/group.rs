@@ -16,6 +16,7 @@ use crate::streams::{
 use async_stream::stream;
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,12 +158,24 @@ impl<F: fmt::Display, E: fmt::Display> fmt::Display for GroupRelayError<F, E> {
 impl<F: std::error::Error + 'static, E: std::error::Error + 'static> std::error::Error
   for GroupRelayError<F, E>
 {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Pool(error) => Some(error.as_ref()),
+      Self::Operation(error) => Some(error),
+    }
+  }
 }
 
 /// A terminal failure owned by the group operation tree.
+///
+/// Fixed groups use the default [`Infallible`] membership payload. Dynamic
+/// groups retain their concrete [`ShareError`] payload. `source()` exposes
+/// that payload when it implements [`std::error::Error`]; a shared membership
+/// error's chain stops at `ShareError`, whose source payload need only implement
+/// `Debug` and `Display`. Match [`ShareError::Source`] to inspect that value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum GroupOperationError<E = ()> {
+pub enum GroupOperationError<E = Infallible> {
   /// A normalized dynamic membership snapshot exceeds the configured limit.
   /// No new child starts from the rejected snapshot; the operation ends.
   TooManyMembers { capacity: usize, actual: usize },
@@ -185,7 +198,14 @@ impl<E: fmt::Display> fmt::Display for GroupOperationError<E> {
   }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for GroupOperationError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for GroupOperationError<E> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Membership(error) => Some(error),
+      Self::TooManyMembers { .. } | Self::Timeout { .. } => None,
+    }
+  }
+}
 
 /// A composable finite-request completion policy.
 // The public predicate deliberately exposes concrete NIP-01 request values;
