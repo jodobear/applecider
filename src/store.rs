@@ -8,8 +8,10 @@
 //!
 //! Local observation starts no relay work. [`EventStore::watch_profile`]
 //! coalesces to an author's current profile. [`EventStore::changes`] delivers
-//! every change in revision order and reports lag. Both start from a snapshot
-//! taken under the same borrow, so no change falls between snapshot and view.
+//! every published change in revision order and reports lag. Profile watches
+//! start with a current value; the change feed starts with a revision. Register
+//! that feed and traverse [`EventStore::entries`] under one uninterrupted store
+//! borrow to capture a matching retained-state snapshot without a gap.
 //! Inserts publish without blocking or calling back into caller code.
 
 use crate::event::{Event, VerifiedEvent, replacement_rank};
@@ -431,8 +433,13 @@ impl EventStore {
   /// Returns the current revision and a view of every later change in order.
   ///
   /// Nothing is lost between the two. A reader that falls more than the
-  /// change capacity behind gets [`StreamError::Lagged`]; it should read the
-  /// store again and call this method for a new starting revision.
+  /// change capacity behind gets [`StreamError::Lagged`]. Recover by calling
+  /// this method again, then traversing [`entries`](Self::entries) and querying
+  /// [`profile`](Self::profile) under one uninterrupted store borrow. With an
+  /// external mutex, keep the same guard throughout registration and traversal;
+  /// copy the snapshot if needed, then release the guard before awaiting.
+  /// Repeat recovery on renewed lag. This rebuilds retained state, not private
+  /// rank memory, insertion age or active interests needed for restart parity.
   pub fn changes(&self) -> (u64, BoxStream<Result<StoreChange, StreamError>>) {
     (self.revision, self.changes.subscribe())
   }
@@ -440,6 +447,33 @@ impl EventStore {
   /// Returns the stored event with `id`.
   pub fn get(&self, id: &str) -> Option<&VerifiedEvent> {
     self.events.get(id).map(|stored| &stored.event)
+  }
+
+  /// Borrows all retained events and their exact-ID sighting sets, in no
+  /// specified order. No event or sighting is cloned.
+  ///
+  /// Discover authors through these rows, then query [`profile`](Self::profile)
+  /// for their actual current slots. Retained history may have no current slot;
+  /// choosing its best row would incorrectly promote an evicted winner's older
+  /// history. This traversal excludes hidden rank memory and active watches.
+  ///
+  /// ```
+  /// use rustic_applesauce::store::EventStore;
+  /// let store = EventStore::new();
+  /// let (revision, changes) = store.changes();
+  /// let rows: Vec<_> = store.entries().map(|(event, sightings)| {
+  ///   let current = store.profile(&event.as_event().pubkey)
+  ///     .and_then(|slot| slot.current());
+  ///   (event, sightings, current)
+  /// }).collect();
+  /// assert_eq!(revision, store.revision());
+  /// assert!(rows.is_empty());
+  /// ```
+  pub fn entries(&self) -> impl Iterator<Item = (&VerifiedEvent, &BTreeSet<RelayIdentity>)> + '_ {
+    self
+      .events
+      .values()
+      .map(|stored| (&stored.event, &stored.seen_on))
   }
 
   /// Returns the relays that sent event `id`, or `None` for an unknown ID.
@@ -887,6 +921,15 @@ mod tests {
 
     let (start, mut changes) = store.changes();
     assert_eq!(start, 3);
+    let retained: std::collections::BTreeSet<_> = store
+      .entries()
+      .map(|(event, sightings)| {
+        assert!(sightings.is_empty());
+        event.as_event().id.clone()
+      })
+      .collect();
+    assert_eq!(retained, [OLD_41, HIGH_42, LOW_42].map(id).into());
+    assert_eq!(current_of(&store, LOW_42), Some(id(LOW_42)));
     store.insert(verified(LOW_42), Some(relay("r1")), NOW);
     let expected = StoreChange {
       revision: 4,
