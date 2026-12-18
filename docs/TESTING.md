@@ -26,6 +26,20 @@ dev/behavior/check --json      # machine-readable full report
 
 Reference execution needs Node 26, npm, curl, tar, sha256sum and Cargo. Runner verifies pinned source archive digest, then uses locked npm dependencies with install scripts disabled. Set `APPLESAUCE_ARCHIVE` to absolute cached archive path; populated npm cache supports `npm_config_offline=true`. Native focus needs Cargo only. `--list` and `--gaps` discover cases without execution. Requirements in `dev/behavior/requirements.json` use `native`, `pending` or `out-of-scope`; only native entries name executable suite/test. Selecting pending/out-of-scope must fail without execution, never count as passing acceptance. Integration must confirm runner enforces this behavior.
 
+Optional `dev/behavior/reference/run --upstream-core` runs pinned upstream core self-tests only. It supplies no Rust parity evidence. It excludes six files requiring `@hirez_io/observer-spy`, absent from locked dependencies: `casts/__tests__/user.test.ts`, `event-store/__tests__/event-store.test.ts`, `event-store/__tests__/expiration-manager.test.ts`, `observable/__tests__/keyed-router.test.ts`, `observable/__tests__/map-events-to-store.test.ts`, `observable/__tests__/watch-event-updates.test.ts`. Control verifies exact source/selection and passing results; changed exclusions need review.
+
+`dev/behavior/reference/inventory.json` pins package name/main/exports metadata. Metadata checks establish no runtime coverage and cannot detect new named exports inside existing modules. Named cases exercise selected core, common, content, relay and signers behavior. Other packages and unlisted exports remain untested. Gap rows describe missing Rust adapters, not absence of all Rust watches or reactive behavior. The pinned wallet-connect manifest has `dist/types.js` and `dist/types.d.ts` exports without `src/types.ts`; checker preserves this known anomaly and rejects new missing entrypoints.
+
+Use these field-guide owners when extending inventory:
+
+| Case family | Behavioral questions |
+|---|---|
+| Filter matching and timeline order | [Matching versus paging](NOSTR-FIELD-GUIDE.md#7-matching-differs-from-page-selection), [same-second ties](NOSTR-FIELD-GUIDE.md#3-same-second-edits-need-tie-break) |
+| Signed store input and duplicate source evidence | [Verify duplicates](NOSTR-FIELD-GUIDE.md#2-verify-before-accepting-duplicates), [admission versus verification](NOSTR-FIELD-GUIDE.md#33-admission-differs-from-verification) |
+| Profile models, subscriptions and cleanup | [Watch startup](NOSTR-FIELD-GUIDE.md#6-watch-startup-needs-revision-boundary), [whole-answer replay](NOSTR-FIELD-GUIDE.md#30-replay-whole-answer), [callback replacement](NOSTR-FIELD-GUIDE.md#28-terminal-callback-can-install-replacement) |
+| Factories, readonly signers and content helpers | [Signer result](NOSTR-FIELD-GUIDE.md#34-signer-must-return-intended-draft), [media metadata](NOSTR-FIELD-GUIDE.md#38-join-media-metadata-by-url) |
+| Relay counts and abort observables | [Recovery boundaries](NOSTR-FIELD-GUIDE.md#12-reconciliation-differs-from-bodycount-recovery), [demand lifetime](NOSTR-FIELD-GUIDE.md#41-old-idle-timer-must-not-close-new-demand) |
+
 Catalogue edits require independent review before updating `reference.sha256` or `requirements.sha256`. Seals detect edits, not correctness. Never refresh them automatically after failure.
 
 To extend coverage, choose a missing application behavior from inventory, assign stable ID, pin its source, then observe TS independently. For example, add a cancellation case: two consumers share demand, one stops, sibling still receives its event, final stop releases demand, late callback stays silent. Record the TS observation under `ts`; write independently reviewed Rust/application acceptance under `rust`. Mark parity only when both contracts agree. Mark a deliberate different cleanup contract as deviation with named reason. If Rust cannot exercise it yet, register gap without `rust`. Add deterministic input, nearest negative control and actual public-interface execution before changing gap status.
