@@ -127,11 +127,11 @@ Recommendations below apply to the inspected versions. The production [manifest]
 
 #### Reproducing the comparisons
 
-Native Rust consumers in temporary projects used Rust 1.100.1 and [signed fixtures](../src/fixtures.rs) at Rustic `bb443fb`. The following observations cover only these cases. Other recommendations above come from source review.
+Native Rust consumers in temporary projects used Rust 1.100.1 and [signed fixtures](../src/fixtures.rs) at `bb443fb`, before the Applecider rename. The following observations cover only these cases. Other recommendations above come from source review.
 
 - Decode `LOW_42` in both libraries. Round-trip its author and ID through Bech32. Compare local `Filter::matches` with `nostr::filter::Filter::match_event` under default options after JSON decoding. Both accept a kind-0 filter and reject a kind-1 filter and a missing `#t` value. Only rust-nostr matches `{"authors":[]}`, `{"#topic":["x"]}` and `{"&t":["x"]}`. Its last two filters serialize back to `{}`.
-- Insert verified `LOW_42` then `BROKEN_43` into a fresh Rustic store at time 1000 and an unbounded `MemoryDatabase`. Both retain the newer event. Only Rustic still returns the older one by ID, needed for [explicit stale display](DECISIONS.md#profiles-and-store).
-- Enable `local-relay`, `aws_lc_rs` and `rustls-tls-webpki-roots` on `nostr-sdk` 0.45.7 with defaults off. Bind an explicit loopback port, seed `LOW_42` via `add_event`, then use Rustic's native pool and `fetch_into` for that author and kind. Verified one accepted event, winner ID, relay sighting, EOSE and pool shutdown. This exercised plaintext loopback only.
+- Insert verified `LOW_42` then `BROKEN_43` into a fresh `EventStore` at time 1000 and an unbounded `MemoryDatabase`. Both retain the newer event. Only `EventStore` still returns the older one by ID, needed for [explicit stale display](DECISIONS.md#profiles-and-store).
+- Enable `local-relay`, `aws_lc_rs` and `rustls-tls-webpki-roots` on `nostr-sdk` 0.45.7 with defaults off. Bind an explicit loopback port, seed `LOW_42` via `add_event`, then use the fork's native pool and `fetch_into` for that author and kind. Verified one accepted event, winner ID, relay sighting, EOSE and pool shutdown. This exercised plaintext loopback only.
 - Reconcile two sealed negentropy vectors at timestamp 42 with one shared ID and one distinct ID per side. Both differences matched. This leaves relay interoperability and full NIP-77 recovery untested.
 
 ### Runtime boundary
