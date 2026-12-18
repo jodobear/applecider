@@ -55,6 +55,14 @@ Use Applesauce's [default verifier](https://github.com/hzrd149/applesauce/blob/6
 
 The index gave a 14.80× median improvement over Rust scan and sort on the same reads. Applesauce maintains more general indexes and checks. The Rust prototype implements a narrower query. Comparing these end results does not isolate language cost. All three medians fall short of the [100× target](TESTING.md#performance-target). No sustained speed, peak memory, tail latency, live fan-out or mobile claim. Keep both verification baselines.
 
+## First public SDK trial
+
+The [history tests](../tests/profile_trace/sdk/history.rs) now exercise both relay caps through public handles. Both retain six notes, reach second 99 and flag second 100. A separate request to a second relay recovers the seventh note without crediting the first relay. The [cursor model](../src/sdk/history.rs) repeats the 46,656 ordered-prefix cases above. It can flag a fully received second. The gap tells callers where the relay might have omitted rows.
+
+One fresh agent built a [headless consumer](TESTING.md#fresh-consumer-trial) from rustdoc. Default Rust 1.94.1 failed the version check. The first Rust 1.100.1 build passed without source edits. The generated project now pins the toolchain. Hidden checks covered a forged cache entry, live updates during a refresh, timeout, EOSE, changing caps and a refused page. The app compared only the first 20 visible notes. This exercise says nothing about off-screen updates or general agent success rates.
+
+The [paired runner](TESTING.md#paired-import-and-read-check) measures the current scan algorithm separately from the indexed prototype above. A preliminary 8,192-note run on a busy i7-1355U showed faster imports and slower queries than Applesauce in every pair. Prioritize an ordered time index experiment. Keep the scan as the reference and account for update time, eviction, refusal and extra memory before adopting an index.
+
 ## Implementation order
 
 1. Move the scripted owner cases into [profile traces](../tests/profile_trace.rs) against public handles. Keep the direct helpers and their existing rejection counts. Combine two live readers with Bob's independent finite refresh. Test quiet cancellation, flooded input, shutdown, reconnect and a dropped open reply.

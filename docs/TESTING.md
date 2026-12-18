@@ -4,7 +4,22 @@
 
 ## Concurrent reads
 
-Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs) and [bounded history](../tests/timeline.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
+Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
+
+For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. It uses the local `origin/master` reference by default. Supply another local revision to pin a run. It prints both commits, merges inside a disposable clone with its own Cargo target, then runs both checks. It does not update remote references, publish work or resolve conflicts. Use trusted inputs. The check executes code from both revisions.
+
+### Fresh consumer trial
+
+1. Run [`dev/consumer new`](../dev/consumer) after building the library. It prints a temporary project directory. The offline resolver needs cached Rust dependencies.
+2. Give a fresh agent only the generated project and its task. Keep the library checkout and [relay checks](../tests/consumer.rs) out of its instructions. This measures discoverability. The path dependency gives filesystem access, so this is an honor system.
+3. Review the code before running it. Check for public APIs, one store, checked imports, SDK paging and cleanup on errors. Run `dev/consumer check PROJECT`. It builds offline and runs the binary against loopback WebSockets. Expected rejection cases can write diagnostics to stderr.
+4. Record compile attempts, source repairs and confusion. Check inference cost when available. Repeat after relevant API or docs changes. The trial checks one live update within a bounded feed. It cannot establish arbitrary late-event handling or prove cleanup on every failure.
+
+### Paired import and read check
+
+Run [`dev/bench/run 512 5 1000`](../dev/bench/run) for 512 signed notes, five measured pairs per verifier and 1,000 queries per selector. On Linux, use `taskset -c 5 dev/bench/run 8192 3 100` to repeat the larger workload on an available CPU. Inputs support up to 65,536 notes. Use Node 26, npm, Rust release builds, curl, tar, sha256sum and lscpu. The runner checks the pinned source archive digest and installs locked JS dependencies in a temporary directory. Set `APPLESAUCE_ARCHIVE` to an absolute path for a cached tarball. With a populated npm cache, use `npm_config_offline=true`.
+
+Each pair parses and verifies identical JSON in fresh stores. Eight published test keys, shuffled unique seconds, no eviction. After one warmup per verifier, TS runs first, followed by Rust. The runner compares all ordered IDs and the newest 50 overall and for one author against an independent sort. A mismatch fails the run. Read batches exclude import. The printed directory contains `environment`, `events.json`, raw milliseconds in `samples.jsonl` and paired TS/Rust ratios in `summary.jsonl`. Keep the full directory with any performance report. Run on an idle host for decisions. This microbenchmark excludes relay traffic, duplicate sources, tie policies, UI latency and peak memory.
 
 ## Which tool for which question
 

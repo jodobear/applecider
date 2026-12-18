@@ -25,6 +25,8 @@ Return result, evidence, material uncertainty. For local-only tasks, report acti
 - Check `git worktree list`, branch and diff before editing. Use separate checkouts for concurrent writers. Give each checkout and mutation-test copy its own Cargo target directory. Sharing one can silently reuse another checkout's test binary.
 - For concurrent reads, start with [current behavior](docs/CONCURRENT-READS.md#available-now) and `dev/check reads`. Run the [SDK traces](tests/profile_trace/sdk.rs) and [timeline tests](tests/timeline.rs) against the integrated tree after store or relay changes. Reconcile overlapping work before merging. Keep the full [native and change-specific checks](CONTRIBUTING.md#checks).
 - Keep admission, eviction and profile rank history in the store. Reuse the client's verified ingestion path. When changing either, check a refused insert followed by EOSE and verify the reported drop, unchanged revision and empty local result.
+- After a change to the public read API or docs, use the [consumer trial](docs/TESTING.md#fresh-consumer-trial). Keep the evaluator and hidden inputs out of the builder's context. Use [paired measurements](docs/TESTING.md#paired-import-and-read-check) for performance claims.
+- Run `dev/integrate <local-revision>` on committed work before combining concurrent branches. Record both printed hashes. Resolve conflicts on an integration branch. Rerun after either input moves.
 
 ## Autonomous assignments
 

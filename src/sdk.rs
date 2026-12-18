@@ -19,6 +19,46 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! For network reads, run both drivers. This example makes one history
+//! request. A timeout is one possible interruption. Inspect the report
+//! even after EOSE because the store can refuse events.
+//!
+//! ```no_run
+//! use applecider::{Filter, client::FetchEnd, relay::{PooledRelayError, RelayOperationError,
+//!     WebSocketPool, WebSocketRelayFactory}, sdk::WebSocketClient, store::EventStore,
+//!     streams::Capacity};
+//! use std::time::{Duration, SystemTime, UNIX_EPOCH};
+//!
+//! async fn read(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+//!     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
+//!     let relay = pool.relay(url)?;
+//!     let size = Capacity::new(50)?;
+//!     let (client, driver) = WebSocketClient::open(EventStore::new(), Capacity::new(2)?, || {
+//!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+//!     });
+//!     let network = tokio::spawn(network);
+//!     let owner = tokio::spawn(driver);
+//!     let notes = Filter { kinds: Some(vec![1]), ..Default::default() };
+//!     let mut pages = client.history(&relay, notes, size);
+//!     let result = pages.next_page(Duration::from_secs(5)).await;
+//!     client.shutdown();
+//!     let stopped = owner.await;
+//!     pool.shutdown();
+//!     let drained = network.await;
+//!     let store = stopped?;
+//!     drained??;
+//!     if let Some(page) = result? {
+//!         if matches!(&page.report.end, Some(FetchEnd::Failed(
+//!             PooledRelayError::Relay(RelayOperationError::Timeout { .. })
+//!         ))) {
+//!             eprintln!("timeout, retained {} events", store.len());
+//!         }
+//!         println!("{:?} {:?}", page.progress, page.report);
+//!     }
+//!     Ok(())
+//! }
+//! ```
 
 mod history;
 pub use history::{History, HistoryPage, PageProgress};

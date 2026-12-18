@@ -12,6 +12,7 @@ Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver 
 | `client.watch_profile(pubkey)` | Opens a local profile watch. Its lifetime follows the store. No network. |
 | `client.follow(&relay, filter)` | Admit one live request. Clone the returned lease to share demand. Separate calls create separate subscriptions. Inspect `report()` and await `changed()` for coalesced updates. |
 | `client.refresh(&relay, filter, timeout)` | Request one finite history page. Poll independent futures concurrently for separate sources. Inspect the end reason and counts, including drops. |
+| `client.history(&relay, filter, size)` | Create a [per-source history cursor](../src/sdk/history.rs). Each `next_page(timeout)` makes at most one request. |
 | `client.shutdown()` | Signal stop outside the command queue. Await the driver to reclaim the store. Keep a client alive while using a live lease. |
 
 A maximum of 32 pending commands and the caller's active relay limit bound admission. Both can return `ReadError::Busy`. Dropping a refresh or the last live lease wakes cancellation. Already committed events remain. EOSE ends a finite request. Live demand continues through EOSE. Dropping a lease provides no acknowledgment from the relay. The SDK disables retries for these operations.
@@ -19,6 +20,21 @@ A maximum of 32 pending commands and the caller's active relay limit bound admis
 [`EventStore::timeline`](../src/store/timeline.rs) scans retained rows with bounded candidate storage. The smaller of size and filter limit wins. A zero limit selects no rows. The result includes eligible superseded versions. Use `profile` for a current profile. Observation can yield identical rows at a newer revision. Use the library's `changes()` for ordered changes and explicit lag.
 
 Use one client only within one data-sharing policy. The current SDK provides no per-reader access control, automatic history repair, reconnect policy or coverage guarantee. Use [`follow_into`](../src/client.rs) for the existing single-owner reconnect policy.
+
+### Loading older notes
+
+Start live demand with its own filter. Use a finite interval for history. Set a page count and total deadline in the host. The wire limit applies per request. A relay can ignore it. Keep one cursor per source and watch the local timeline for rows.
+
+| Progress | Caller action |
+|---|---|
+| `Overlap(t)` | Continue if budget permits. The next request includes second `t`. |
+| `Gap(t)` | Record a possible omission at `t`. The next request goes below it, if allowed. Try a separate cursor over just that second on another authorized source. |
+| `Interrupted` | Inspect the report. The cursor kept the same interval. Retry only under explicit policy. |
+| `Empty` | Stop this traversal. This relay returned no rows for this request. |
+
+A canceled call leaves the cursor unchanged. A zero limit or inverted interval makes no requests. `pending()` shows the exact remaining request. Keep that interval unresolved on budget exhaustion. Even the final second may produce a conservative gap. An overlap that returns only that second cannot prove every tie arrived. Later inserts and evictions can change local results. The SDK makes no coverage claim.
+
+See the [two-source repair test](../tests/profile_trace/sdk/history.rs). The model checks newest-first prefix replies on a fixed dataset. It cannot detect arbitrary omissions.
 
 ## Further design
 
