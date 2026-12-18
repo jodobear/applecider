@@ -50,19 +50,21 @@ pub(crate) fn signed(
   tags: &[&[&str]],
   content: &str,
 ) -> VerifiedEvent {
-  use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
+  use nostr::event::{Kind, Tag, UnsignedEvent};
   use nostr::key::Keys;
   use nostr::types::Timestamp;
 
   let keys = Keys::parse(&format!("{key:064x}")).unwrap();
-  let unsigned = EventBuilder::new(Kind::from_u16(kind), content)
-    .tags(
-      tags
-        .iter()
-        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
-    )
-    .custom_created_at(Timestamp::from_secs(second))
-    .finalize_unsigned(keys.public_key());
+  // EventBuilder links a clock fallback even with a fixed timestamp on WASM.
+  let unsigned = UnsignedEvent::new(
+    keys.public_key(),
+    Timestamp::from_secs(second),
+    Kind::from_u16(kind),
+    tags
+      .iter()
+      .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+    content,
+  );
   let signature = keys.sign_schnorr_with_aux_rand(
     &Default::default(),
     unsigned.compute_id().as_bytes(),
