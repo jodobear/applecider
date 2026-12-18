@@ -20,7 +20,13 @@ it('compares verified imports and matching ordered feed IDs', async () => {
     return key
   })
   const rows = Array.from({length: count}, (_, i) => {
-    const event = { kind: 1, created_at: 1700000000 + i, tags: [], content: 'note ' + i }
+    const tags = []
+    if (many) {
+      if (i % 2 === 0) tags.push(['r', 'https://example.org/' + i])
+      if (i % 4 === 0) tags.push(['t', 'common'])
+      if (i % 128 === 0) tags.push(['t', 'rare'])
+    }
+    const event = { kind: 1, created_at: 1700000000 + i, tags, content: 'note ' + i }
     wasm.finalizeEvent(event, keys[i % keys.length])
     return event
   })
@@ -53,10 +59,12 @@ it('compares verified imports and matching ordered feed IDs', async () => {
     const authors = rows.slice(0, 1024).map(e => e.pubkey)
     assert.equal(new Set(authors).size, authors.length)
     queries.group = {kinds:[1], authors, limit:50}
-    queries.absent = {kinds:[1], authors, '#t':['rare'], limit:50}
-    // Each author wrote exactly one event, all without tags.
+    // Each author wrote exactly one event.
     expected.group = expected.exact
-    expected.absent = []
+    for (const topic of ['common', 'rare', 'absent']) {
+      queries[topic] = {kinds:[1], authors, '#t':[topic], limit:50}
+      expected[topic] = ids(subset.filter(e => e.tags.some(t => t[0] === 't' && t[1] === topic)).slice(0, 50))
+    }
   }
   writeFileSync('queries.json', JSON.stringify(Object.entries(queries)))
   const verifyEvent = event => {
