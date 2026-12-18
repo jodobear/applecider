@@ -207,4 +207,6 @@ Evaluate compression separately. [Tungstenite 0.30 handshake](https://github.com
 
 ### Porting references
 
+Check the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for omissions and the [semantic checklist](TESTING.md#behavior-across-implementations) for caller-visible differences.
+
 Pinned [Applesauce source](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517) supplies behavioral reference, not Rust API spec. Carry protocol rules, model/routing lessons, signer/account boundaries into applicable modules. Keep framework hooks in hosts. Defer database/binding choices, wallet/payment products, full media services until concrete use case. [Field guide](NOSTR-FIELD-GUIDE.md) owns detailed source-linked examples and intentional policy differences.

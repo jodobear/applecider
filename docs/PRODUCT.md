@@ -6,6 +6,12 @@ We start with applications. A relay, indexer or constrained device should be abl
 
 Use maintained libraries for all cryptography. Use established signer implementations for signing. We own input validation, verification policy, signer permissions and how failures reach applications. Never implement cryptographic primitives here.
 
+## Incremental delivery
+
+Choose the next missing behavior in a real application. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
+
+When replacing working code, establish the current behavior first. Switch callers and retire the old path together. Review redesign and optimization separately against that baseline. For a deliberate behavior change, show the old result, the intended difference and the migration in the same PR.
+
 ## Relationship to Applesauce
 
 [TypeScript Applesauce](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/README.md#packages) supplies behavior, examples and hard cases. Its scope already includes databases, wallets, multi-account applications and [browser napplet hosting](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/extra/src/kehto/host/index.ts#L19-L32). Applesauce also provides [an agent skill and searchable documentation](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/README.md#for-ai-agents). We select work from real applications. A Rust port of every package would delay the first usable feed.
