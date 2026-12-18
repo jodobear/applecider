@@ -170,8 +170,6 @@ pub enum GroupOperationError<E = ()> {
   Timeout { duration: Duration },
   /// The dynamic membership source ended with an observable error.
   Membership(E),
-  /// The bounded completion view fell behind the group request source.
-  Lagged { missed: u64 },
 }
 
 impl<E: fmt::Display> fmt::Display for GroupOperationError<E> {
@@ -183,7 +181,6 @@ impl<E: fmt::Display> fmt::Display for GroupOperationError<E> {
       ),
       Self::Timeout { duration } => write!(f, "group request timed out after {duration:?}"),
       Self::Membership(error) => write!(f, "group membership failed: {error}"),
-      Self::Lagged { missed } => write!(f, "group request lagged and missed {missed} values"),
     }
   }
 }
@@ -210,9 +207,12 @@ pub enum GroupRequestCondition {
   /// Complete when a caller-supplied relay event predicate matches. The
   /// predicate also sees [`RequestEvent::UndecodableEvent`] items.
   Predicate(Arc<dyn Fn(&RelayIdentity, &RequestEvent) -> bool + Send + Sync + 'static>),
-  /// Complete when any nested condition matches.
+  /// Complete when any nested condition is ready, including its own grace.
+  /// An empty list never completes by condition.
   Any(Vec<GroupRequestCondition>),
-  /// Complete when all nested conditions have matched at least once.
+  /// Complete when every nested condition is ready, including elapsed grace.
+  /// Predicate matches latch; FirstEose retains its absolute deadline. An empty
+  /// list is ready immediately. Normal source exhaustion remains separate.
   All(Vec<GroupRequestCondition>),
 }
 
@@ -245,13 +245,6 @@ impl GroupRequestCondition {
       ),
     }
   }
-  fn uses_eose_grace(&self) -> bool {
-    match self {
-      Self::FirstEose => true,
-      Self::Any(conditions) | Self::All(conditions) => conditions.iter().any(Self::uses_eose_grace),
-      _ => false,
-    }
-  }
 }
 
 enum ActiveGroupRequestCondition {
@@ -275,45 +268,31 @@ impl ActiveGroupRequestCondition {
     &mut self,
     current: &BTreeSet<RelayIdentity>,
     disqualified: &BTreeSet<RelayIdentity>,
-  ) -> bool {
+  ) {
     match self {
       Self::AllCurrentRelaysSettled { pending } => {
-        pending.retain(|relay| current.contains(relay) || disqualified.contains(relay));
-        pending.is_empty()
+        pending.retain(|relay| current.contains(relay) || disqualified.contains(relay))
       }
-      Self::FirstEose { matched } => !matched.is_empty(),
-      Self::Predicate { matched, .. } => *matched,
-      Self::Any(conditions) => conditions
-        .iter_mut()
-        .any(|condition| condition.members_changed(current, disqualified)),
-      Self::All(conditions) => {
-        let mut matched = true;
+      Self::Any(conditions) | Self::All(conditions) => {
         for condition in conditions {
-          matched &= condition.members_changed(current, disqualified);
+          condition.members_changed(current, disqualified);
         }
-        matched
       }
+      _ => {}
     }
   }
 
-  fn settle(&mut self, relay: &RelayIdentity) -> bool {
+  fn settle(&mut self, relay: &RelayIdentity) {
     match self {
       Self::AllCurrentRelaysSettled { pending } => {
         pending.remove(relay);
-        pending.is_empty()
       }
-      Self::FirstEose { matched } => !matched.is_empty(),
-      Self::Predicate { matched, .. } => *matched,
-      Self::Any(conditions) => conditions
-        .iter_mut()
-        .any(|condition| condition.settle(relay)),
-      Self::All(conditions) => {
-        let mut matched = true;
+      Self::Any(conditions) | Self::All(conditions) => {
         for condition in conditions {
-          matched &= condition.settle(relay);
+          condition.settle(relay);
         }
-        matched
       }
+      _ => {}
     }
   }
 
@@ -334,64 +313,49 @@ impl ActiveGroupRequestCondition {
     }
   }
 
-  fn first_eose_at(&self) -> Option<tokio::time::Instant> {
+  fn ready_at(&self, now: tokio::time::Instant, grace: Duration) -> Option<tokio::time::Instant> {
     match self {
-      Self::FirstEose { matched } => matched.values().copied().min(),
-      Self::Any(conditions) | Self::All(conditions) => {
-        conditions.iter().filter_map(Self::first_eose_at).min()
+      // No representable deadline means this branch cannot become ready;
+      // the independent outer request timeout still bounds the operation.
+      Self::FirstEose { matched } => matched.values().min().and_then(|at| at.checked_add(grace)),
+      Self::AllCurrentRelaysSettled { pending } => pending.is_empty().then_some(now),
+      Self::Predicate { matched, .. } => matched.then_some(now),
+      Self::Any(conditions) => conditions
+        .iter()
+        .filter_map(|condition| condition.ready_at(now, grace))
+        .min(),
+      Self::All(conditions) => {
+        let mut deadline = now;
+        for condition in conditions {
+          deadline = deadline.max(condition.ready_at(now, grace)?);
+        }
+        Some(deadline)
       }
-      _ => None,
     }
   }
 
-  fn matched(&self) -> bool {
-    match self {
-      Self::FirstEose { matched } => !matched.is_empty(),
-      Self::AllCurrentRelaysSettled { pending } => pending.is_empty(),
-      Self::Predicate { matched, .. } => *matched,
-      Self::Any(conditions) => conditions.iter().any(Self::matched),
-      Self::All(conditions) => conditions.iter().all(Self::matched),
-    }
-  }
-
-  fn observe(&mut self, relay: &RelayIdentity, event: &RequestEvent) -> bool {
-    self.observe_event(relay, event, true)
-  }
-
-  fn observe_event(
+  fn observe(
     &mut self,
     relay: &RelayIdentity,
     event: &RequestEvent,
-    evaluate_predicate: bool,
-  ) -> bool {
+    observed_at: tokio::time::Instant,
+  ) {
     match self {
       Self::FirstEose { matched } => {
         if matches!(event, RequestEvent::Eose) {
-          matched
-            .entry(relay.clone())
-            .or_insert_with(tokio::time::Instant::now);
+          matched.entry(relay.clone()).or_insert(observed_at);
         }
-        !matched.is_empty()
       }
       Self::AllCurrentRelaysSettled { pending } => {
         if matches!(event, RequestEvent::Eose | RequestEvent::Closed { .. }) {
           pending.remove(relay);
         }
-        pending.is_empty()
       }
-      Self::Predicate { predicate, matched } => {
-        *matched |= evaluate_predicate && predicate(relay, event);
-        *matched
-      }
-      Self::Any(conditions) => conditions
-        .iter_mut()
-        .any(|condition| condition.observe_event(relay, event, evaluate_predicate)),
-      Self::All(conditions) => {
-        let mut all_matched = true;
+      Self::Predicate { predicate, matched } => *matched |= predicate(relay, event),
+      Self::Any(conditions) | Self::All(conditions) => {
         for condition in conditions {
-          all_matched &= condition.observe_event(relay, event, evaluate_predicate);
+          condition.observe(relay, event, observed_at);
         }
-        all_matched
       }
     }
   }
@@ -406,6 +370,7 @@ struct RequestCompletionState {
   active: ActiveGroupRequestCondition,
 }
 
+#[derive(Clone, Copy)]
 enum FailureSettlement {
   EoseOrClosed,
   Terminal,
@@ -423,9 +388,9 @@ impl RequestCompletionState {
   fn observe<F, P: ParentSignal>(
     &mut self,
     item: &RelayTagged<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
-    during_grace: bool,
+    observed_at: tokio::time::Instant,
     settle_failures: FailureSettlement,
-  ) -> bool {
+  ) {
     if item
       .outcome
       .as_ref()
@@ -438,11 +403,8 @@ impl RequestCompletionState {
         .disqualify(&item.relay, self.originals.contains(&item.relay));
     } else if !self.disqualified.contains(&item.relay) {
       match &item.outcome {
-        Ok(event) if !during_grace => {
-          self.active.observe(&item.relay, event);
-        }
         Ok(event) => {
-          self.active.observe_event(&item.relay, event, false);
+          self.active.observe(&item.relay, event, observed_at);
         }
         Err(_) if matches!(settle_failures, FailureSettlement::Terminal) => {
           self.active.settle(&item.relay);
@@ -450,130 +412,68 @@ impl RequestCompletionState {
         Err(_) => {}
       }
     }
-    self.active.matched()
   }
 
-  fn grace_timer(&self, duration: Duration) -> std::pin::Pin<Box<tokio::time::Sleep>> {
-    let deadline = self
-      .active
-      .first_eose_at()
-      .and_then(|at| at.checked_add(duration))
-      .unwrap_or_else(|| crate::streams::deadline_after(duration));
-    Box::pin(tokio::time::sleep_until(deadline))
+  fn members_changed(&mut self, members: &BTreeSet<RelayIdentity>) {
+    self.active.members_changed(members, &self.disqualified);
   }
-
-  fn members_changed(&mut self, members: &BTreeSet<RelayIdentity>) -> bool {
-    self.active.members_changed(members, &self.disqualified)
-  }
-}
-
-fn request_completion<F, P, G>(
-  view: crate::streams::SharedView<
-    RelayTagged<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
-    G,
-  >,
-  condition: GroupRequestCondition,
-  members: BTreeSet<RelayIdentity>,
-  eose_grace: Duration,
-) -> crate::streams::BoxStream<Result<(), ShareError<G>>>
-where
-  F: Send + Sync + 'static,
-  P: ParentSignal + Clone + Send + 'static,
-  G: Clone + Send + 'static,
-{
-  Box::pin(stream! {
-    let mut view = Box::pin(view);
-    let mut active = RequestCompletionState::new(&condition, members);
-    let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-    loop {
-      let item = tokio::select! {
-        biased;
-        _ = async { if let Some(timer) = &mut grace { timer.as_mut().await } else { std::future::pending().await } } => { yield Ok(()); return; },
-        item = view.next() => match item { Some(item) => item, None => return },
-      };
-      let item = match item { Ok(item) => item, Err(error) => { yield Err(error); return; } };
-      if active.observe(&item, grace.is_some(), FailureSettlement::EoseOrClosed) {
-        if !condition.uses_eose_grace() { yield Ok(()); return; }
-        if grace.is_none() || (item.outcome.as_ref().err().is_some_and(request_error_is_lag) && active.active.first_eose_at().is_some()) {
-          grace = Some(active.grace_timer(eose_grace));
-        }
-      } else { grace = None; }
-      tokio::task::yield_now().await;
-    }
-  })
 }
 
 /// Membership transitions and child values share one ordered source. Controls
 /// remain private so removals can settle a request without fabricated replies.
-enum DynamicGroupItem<T, E> {
+enum GroupItem<T, E> {
   Members(BTreeSet<RelayIdentity>),
   Relay(RelayTagged<T, E>),
 }
 
-type DynamicRequestStream<F, P, M> = crate::streams::BoxStream<
+type GroupRequestStream<F, P, E> = crate::streams::BoxStream<
   Result<
-    DynamicGroupItem<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
-    GroupOperationError<ShareError<M>>,
+    GroupItem<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
+    GroupOperationError<E>,
   >,
 >;
-
-type DynamicRequestValues<F, P, M> = crate::streams::BoxStream<
+type GroupRequestValues<F, P, E> = crate::streams::BoxStream<
   Result<
     RelayTagged<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
-    GroupOperationError<ShareError<M>>,
+    GroupOperationError<E>,
   >,
 >;
 
-fn dynamic_request_completion<F, P, M>(
-  mut source: DynamicRequestStream<F, P, M>,
+fn request_completion<F, P, E>(
+  mut source: GroupRequestStream<F, P, E>,
   condition: GroupRequestCondition,
-  eose_grace: Duration,
-) -> DynamicRequestValues<F, P, M>
+  originals: Option<BTreeSet<RelayIdentity>>,
+  failure_settlement: FailureSettlement,
+  grace: Duration,
+) -> GroupRequestValues<F, P, E>
 where
   F: Send + Sync + 'static,
   P: ParentSignal + Clone + Send + 'static,
-  M: Clone + Send + 'static,
+  E: Send + 'static,
 {
   Box::pin(stream! {
-    let mut active: Option<RequestCompletionState> = None;
-    let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut active = originals.map(|members| RequestCompletionState::new(&condition, members));
     loop {
+      let now = tokio::time::Instant::now();
+      let deadline = active.as_ref().and_then(|state| state.active.ready_at(now, grace));
+      if deadline.is_some_and(|deadline| deadline <= now) { return; }
       let item = tokio::select! {
         biased;
-        _ = async { if let Some(timer) = &mut grace { timer.as_mut().await } else { std::future::pending().await } } => return,
+        _ = async { if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => return,
         item = source.next() => match item { Some(item) => item, None => return },
       };
-      let item = match item { Ok(item) => item, Err(error) => { yield Err(error); return; } };
-      let mut complete = false;
-      let mut invalidated = false;
-      let public = match item {
-        DynamicGroupItem::Members(members) => {
-          if let Some(condition) = &mut active {
-            complete = condition.members_changed(&members);
-          } else if !members.is_empty() {
-            active = Some(RequestCompletionState::new(&condition, members));
-          }
-          None
+      match item {
+        Err(error) => { yield Err(error); return; }
+        Ok(GroupItem::Members(members)) => {
+          if let Some(state) = &mut active { state.members_changed(&members); }
+          else if !members.is_empty() { active = Some(RequestCompletionState::new(&condition, members)); }
         }
-        DynamicGroupItem::Relay(item) => {
-          invalidated = item.outcome.as_ref().err().is_some_and(request_error_is_lag);
-          if let Some(condition) = &mut active {
-            complete = condition.observe(&item, grace.is_some(), FailureSettlement::Terminal);
-          }
-          Some(item)
+        Ok(GroupItem::Relay(item)) => {
+          if let Some(state) = &mut active { state.observe(&item, tokio::time::Instant::now(), failure_settlement); }
+          // The item that satisfies a condition reaches the caller before EOF.
+          yield Ok(item);
         }
-      };
-      // Start the existing coarse grace before yielding the triggering item.
-      if !complete { grace = None; }
-      else if condition.uses_eose_grace() {
-        if let Some(active) = &active
-          && (grace.is_none() || (invalidated && active.active.first_eose_at().is_some())) {
-          grace = Some(active.grace_timer(eose_grace));
-        }
-        complete = false;
       }
-      if let Some(item) = public { yield Ok(item); }
-      if complete { return; }
     }
   })
 }
@@ -627,36 +527,6 @@ fn request_child<S: TypedRelaySocket>(
     };
     Ok(((), Box::pin(output)))
   })
-}
-
-fn map_completion_error<T, E, L>(
-  source: OperationSpec<T, ShareError<E>, L>,
-) -> OperationSpec<T, E, ()>
-where
-  T: Send + 'static,
-  E: From<GroupCompletionLag> + Send + 'static,
-  L: Send + 'static,
-{
-  OperationSpec::new(move || {
-    let values = source.clone().activate().map(|item| match item {
-      Ok(value) => Ok(value),
-      Err(ShareError::Source(error)) => Err(error),
-      Err(ShareError::Lagged { missed }) => Err(E::from(GroupCompletionLag { missed })),
-    });
-    Ok(((), Box::pin(values) as crate::streams::BoxStream<_>))
-  })
-}
-
-struct GroupCompletionLag {
-  missed: u64,
-}
-
-impl<E> From<GroupCompletionLag> for GroupOperationError<E> {
-  fn from(value: GroupCompletionLag) -> Self {
-    Self::Lagged {
-      missed: value.missed,
-    }
-  }
 }
 
 /// Returns the default condition: first EOSE followed by the configured grace.
@@ -896,15 +766,24 @@ where
           _ => None,
         }
       })
-      .map(|item| Ok(item.value));
+      .map(|item| Ok(GroupItem::Relay(item.value)));
       Ok(((), Box::pin(values) as crate::streams::BoxStream<_>))
     });
     let condition = options.condition.clone();
     let grace = options.eose_grace;
-    let completed = source.complete_when(move |view| {
-      request_completion(view, condition.clone(), completion_members.clone(), grace)
+    let completed = OperationSpec::new(move || {
+      Ok((
+        (),
+        request_completion(
+          Box::pin(source.clone().activate()),
+          condition.clone(),
+          Some(completion_members.clone()),
+          FailureSettlement::EoseOrClosed,
+          grace,
+        ),
+      ))
     });
-    map_completion_error(completed).timeout(
+    completed.timeout(
       options.timeout,
       GroupOperationError::Timeout {
         duration: options.timeout,
@@ -1087,7 +966,7 @@ where
         source.clone().activate(),
         dedup_capacity,
         |item| match item {
-          Ok(DynamicGroupItem::Relay(RelayTagged {
+          Ok(GroupItem::Relay(RelayTagged {
             outcome: Ok(RequestEvent::Event(event)),
             ..
           })) => Some(event.id.clone()),
@@ -1096,7 +975,13 @@ where
       );
       Ok((
         (),
-        dynamic_request_completion(Box::pin(values), condition.clone(), grace),
+        request_completion(
+          Box::pin(values),
+          condition.clone(),
+          None,
+          FailureSettlement::Terminal,
+          grace,
+        ),
       ))
     });
     completed.timeout(
@@ -1143,8 +1028,8 @@ where
     OperationSpec::new(move || {
       let values = source.clone().activate().filter_map(|item| async move {
         match item {
-          Ok(DynamicGroupItem::Members(_)) => None,
-          Ok(DynamicGroupItem::Relay(item)) => Some(Ok(item)),
+          Ok(GroupItem::Members(_)) => None,
+          Ok(GroupItem::Relay(item)) => Some(Ok(item)),
           Err(error) => Some(Err(error)),
         }
       });
@@ -1156,7 +1041,7 @@ where
     &self,
     build: Build,
   ) -> OperationSpec<
-    DynamicGroupItem<T, GroupRelayError<F::Error, E>>,
+    GroupItem<T, GroupRelayError<F::Error, E>>,
     GroupOperationError<ShareError<M>>,
     (),
   >
@@ -1183,7 +1068,7 @@ where
         let mut membership_open = true;
         loop {
           if !membership_open {
-            while let Some(item) = merged.next().await { yield Ok(DynamicGroupItem::Relay(item.value)); }
+            while let Some(item) = merged.next().await { yield Ok(GroupItem::Relay(item.value)); }
             return;
           }
           let update = if merged.is_empty() { membership.next().await } else {
@@ -1191,7 +1076,7 @@ where
               biased;
               member = membership.next() => member,
               item = merged.next() => {
-                if let Some(item) = item { yield Ok(DynamicGroupItem::Relay(item.value)); }
+                if let Some(item) = item { yield Ok(GroupItem::Relay(item.value)); }
                 continue;
               }
             }
@@ -1212,7 +1097,7 @@ where
                 merged.insert(relay, child);
               }
               current = next;
-              yield Ok(DynamicGroupItem::Members(current.clone()));
+              yield Ok(GroupItem::Members(current.clone()));
             }
             Some(Err(error)) => { yield Err(GroupOperationError::Membership(error)); return; }
             None => membership_open = false,
@@ -1314,6 +1199,57 @@ mod tests {
   }
 
   #[test]
+  fn readiness_uses_explicit_time_and_empty_combinator_identities() {
+    use super::ActiveGroupRequestCondition as Active;
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+      Active::Any(vec![]).ready_at(now, Duration::from_secs(1)),
+      None
+    );
+    assert_eq!(
+      Active::All(vec![]).ready_at(now, Duration::from_secs(1)),
+      Some(now)
+    );
+    let relay = RelayIdentity::try_new("wss://a.example").unwrap();
+    let mut branches = Active::All(vec![
+      Active::FirstEose {
+        matched: Default::default(),
+      },
+      Active::FirstEose {
+        matched: Default::default(),
+      },
+    ]);
+    branches.observe(&relay, &super::RequestEvent::Eose, now);
+    assert_eq!(
+      branches.ready_at(now, Duration::from_secs(1)),
+      now.checked_add(Duration::from_secs(1))
+    );
+    let first = || Active::FirstEose {
+      matched: [(relay.clone(), now)].into(),
+    };
+    assert_eq!(
+      first().ready_at(now, Duration::from_secs(1)),
+      now.checked_add(Duration::from_secs(1))
+    );
+    assert_eq!(first().ready_at(now, Duration::MAX), None);
+    assert_eq!(
+      Active::Any(vec![first(), Active::All(vec![])]).ready_at(now, Duration::from_secs(1)),
+      Some(now)
+    );
+    assert_eq!(
+      Active::All(vec![
+        first(),
+        Active::Predicate {
+          predicate: Arc::new(|_, _| false),
+          matched: false
+        }
+      ])
+      .ready_at(now, Duration::from_secs(1)),
+      None
+    );
+  }
+
+  #[test]
   fn lag_retraction_preserves_explicit_predicate_latch() {
     use super::{
       FailureSettlement, GroupRelayError, PooledRelayError, RelayOperationError, RelayTagged,
@@ -1334,7 +1270,17 @@ mod tests {
       relay,
       outcome: Ok(RequestEvent::Eose),
     };
-    assert!(state.observe(&eose(a.clone()), false, FailureSettlement::EoseOrClosed));
+    state.observe(
+      &eose(a.clone()),
+      tokio::time::Instant::now(),
+      FailureSettlement::EoseOrClosed,
+    );
+    assert!(
+      state
+        .active
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_some()
+    );
     let lag: RelayTagged<_, GroupRelayError<Infallible, RelayOperationError<Parent>>> =
       RelayTagged {
         relay: a,
@@ -1342,8 +1288,28 @@ mod tests {
           RelayOperationError::Lagged { missed: 1 },
         ))),
       };
-    assert!(!state.observe(&lag, true, FailureSettlement::EoseOrClosed));
-    assert!(state.observe(&eose(b), false, FailureSettlement::EoseOrClosed));
+    state.observe(
+      &lag,
+      tokio::time::Instant::now(),
+      FailureSettlement::EoseOrClosed,
+    );
+    assert!(
+      state
+        .active
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_none()
+    );
+    state.observe(
+      &eose(b),
+      tokio::time::Instant::now(),
+      FailureSettlement::EoseOrClosed,
+    );
+    assert!(
+      state
+        .active
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_some()
+    );
   }
 
   #[test]
@@ -1387,11 +1353,38 @@ mod tests {
     ]);
     let mut state = condition.activate(&[first.clone(), second.clone()].into_iter().collect());
 
-    assert!(!state.observe(&first, &super::RequestEvent::Eose));
-    assert!(state.observe(&second, &super::RequestEvent::Eose));
+    state.observe(
+      &first,
+      &super::RequestEvent::Eose,
+      tokio::time::Instant::now(),
+    );
+    assert!(
+      state
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_none()
+    );
+    state.observe(
+      &second,
+      &super::RequestEvent::Eose,
+      tokio::time::Instant::now(),
+    );
+    assert!(
+      state
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_some()
+    );
 
     let mut fresh = condition.activate(&[first.clone(), second.clone()].into_iter().collect());
-    assert!(!fresh.observe(&second, &super::RequestEvent::Eose));
+    fresh.observe(
+      &second,
+      &super::RequestEvent::Eose,
+      tokio::time::Instant::now(),
+    );
+    assert!(
+      fresh
+        .ready_at(tokio::time::Instant::now(), Duration::ZERO)
+        .is_none()
+    );
   }
   #[test]
   fn default_dedup_capacity_is_4096() {
