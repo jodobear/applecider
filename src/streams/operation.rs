@@ -30,6 +30,23 @@ type Activator<T, E, L> =
 /// let operation = spec.activate();
 /// drop(operation); // The activator was never called.
 /// ```
+///
+/// Ignoring this specification skips its executions.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// let _ = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// ```
+#[must_use = "operation specifications do nothing until activated and polled"]
 pub struct OperationSpec<T, E, L> {
   activator: Arc<Activator<T, E, L>>,
 }
@@ -68,6 +85,8 @@ impl<T, E, L> OperationSpec<T, E, L> {
   ///
   /// The deadline starts when the wrapper is first polled, not when it is
   /// constructed, and values emitted by the child do not reset it.
+  /// A zero duration is allowed; a ready child may yield before the runtime's
+  /// timer first reports readiness.
   pub fn timeout(self, duration: Duration, timeout_error: E) -> OperationSpec<T, E, ()>
   where
     T: Send + 'static,
@@ -130,6 +149,10 @@ impl<T, E, L> OperationSpec<T, E, L> {
 
   /// Completes an execution when a condition observing the same shared source
   /// emits its first successful item.
+  ///
+  /// The condition may consume ahead of downstream. Completion does not drain
+  /// that buffered prefix. See [`crate::streams::factory_complete_when`] for
+  /// the source-task cancellation contract.
   pub fn complete_when<C, S, Signal>(
     self,
     condition: C,
@@ -150,6 +173,28 @@ impl<T, E, L> OperationSpec<T, E, L> {
 ///
 /// Operations deliberately do not implement `Clone`. Repeating work requires
 /// activating an [`OperationSpec`] again, which creates independent demand.
+/// Dropping an unpolled operation never calls its activator. Dropping an active
+/// operation drops its owned stream and lease. Any cleanup scheduled by those
+/// resources follows their own contracts; dropping does not await it.
+///
+/// Poll the operation to execute it, or explicitly discard it.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// spec.activate();
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// let _ = spec.activate();
+/// ```
+#[must_use = "operations do nothing until polled"]
 pub struct Operation<T, E, L> {
   state: OperationState<T, E, L>,
 }

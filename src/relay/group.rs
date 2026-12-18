@@ -590,6 +590,7 @@ impl GroupRequestOptions {
     }
   }
   /// Replaces the normal completion policy for one activation.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_condition(mut self, condition: GroupRequestCondition) -> Self {
     self.condition = condition;
     self

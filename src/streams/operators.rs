@@ -30,9 +30,12 @@ use tokio_stream::StreamMap;
 /// Shares one operation activation with a completion observer.
 ///
 /// `condition` receives a bounded view of the same cold source forwarded to
-/// downstream. Its first successful item completes the returned operation and
-/// drops both views and the source lease. A condition that completes without
-/// an item leaves the source running.
+/// downstream. Its first successful item completes the returned operation,
+/// drops both views and requests cancellation of the shared source task.
+/// That task releases its lease when the runtime processes cancellation.
+/// A condition that completes without an item leaves the source running.
+/// The condition can consume ahead of downstream; completion does not promise
+/// to forward that observer-consumed prefix.
 pub fn factory_complete_when<T, E, L, C, S, Signal>(
   factory: OperationSpec<T, E, L>,
   condition: C,
@@ -212,6 +215,10 @@ where
 }
 
 /// Applies an activation-scoped deadline to an operation factory.
+///
+/// The timer starts on first poll and does not reset after child values.
+/// Zero duration is allowed; a ready child can yield before the runtime timer
+/// reports readiness. Timeout drops the child before emitting `timeout_error`.
 pub fn factory_timeout<T, E, L>(
   factory: OperationSpec<T, E, L>,
   duration: Duration,
@@ -360,7 +367,29 @@ where
 }
 
 /// Inert bounded sharing for an [`OperationSpec`].
+///
+/// Dropping the final active view requests immediate source-task cancellation.
+/// The runtime may finish releasing that task's resources later.
+///
+/// Poll an activated view to execute the shared specification.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// spec.share(1);
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::OperationSpec;
+/// let spec = OperationSpec::<u8, (), ()>::new(|| Ok(((), Box::pin(futures_util::stream::empty()))));
+/// let _ = spec.share(1);
+/// ```
 #[derive(Clone)]
+#[must_use = "shared operation specifications do nothing until an activated view is polled"]
 pub struct SharedOperationSpec<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   inner: Shared<T, E>,
 }
@@ -407,6 +436,23 @@ where
 }
 
 /// Stream returned by [`tap`].
+///
+/// Poll the stream to yield values. Dropping it before completion calls the cancellation callback, even when unpolled.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::tap;
+/// tap(futures_util::stream::iter([7]), |_| {}, || {}, || {});
+/// ```
+///
+/// Intentional discard remains explicit:
+///
+/// ```
+/// #![deny(unused_must_use)]
+/// use rustic_applesauce::streams::tap;
+/// let _ = tap(futures_util::stream::iter([7]), |_| {}, || {}, || {});
+/// ```
+#[must_use = "tapped streams yield no values unless polled"]
 pub struct Tap<S: Stream, N, C, X: FnMut()> {
   source: Pin<Box<S>>,
   on_next: N,
