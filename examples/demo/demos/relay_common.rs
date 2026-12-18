@@ -1,5 +1,5 @@
 use futures_util::StreamExt;
-use rustic_applesauce::relay::{RelayIdentity, RelayTagged, RequestEvent};
+use rustic_applesauce::relay::{GroupOperationError, RelayIdentity, RelayTagged, RequestEvent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
@@ -9,24 +9,31 @@ use std::time::{Duration, Instant};
 pub struct GroupRequestSummary {
   /// Elapsed time at the first EOSE from any member, if one arrived.
   pub first_eose: Option<Duration>,
-  /// Elapsed time at which the group operation completed on its own.
+  /// Elapsed time when the group request stream ended, including errors.
   pub completed: Duration,
   /// Deduplicated events credited to the relay that delivered each one first.
   pub per_relay: BTreeMap<RelayIdentity, usize>,
   /// Members that reported EOSE before the group request completed.
   pub eosed: BTreeSet<RelayIdentity>,
+  /// Members whose CLOSED reply was observed, independently of EOSE/errors.
+  pub closed: BTreeSet<RelayIdentity>,
+  /// Members with an observed inner error, including child request timeouts.
+  pub errored: BTreeSet<RelayIdentity>,
+  /// Outer group errors observed, including a whole-group timeout.
+  pub group_errors: usize,
+  /// Configured duration carried by an observed whole-group timeout error.
+  pub timeout: Option<Duration>,
   /// Total events observed after cross-relay deduplication.
   pub events: usize,
 }
 
 /// Prints every provenance-tagged value of a group request until it completes.
 ///
-/// This never breaks on EOSE. A group request keeps yielding for its EOSE
-/// grace interval after the first member settles, and terminating early would
-/// hide exactly the behavior worth demonstrating.
+/// Drains through EOF after EOSE, retaining later CLOSED replies and errors.
+/// Observations do not establish which completion condition ended the stream.
 pub async fn print_group_request<S, T, E>(events: S, started: Instant) -> GroupRequestSummary
 where
-  S: futures_util::Stream<Item = Result<RelayTagged<RequestEvent, T>, E>>,
+  S: futures_util::Stream<Item = Result<RelayTagged<RequestEvent, T>, GroupOperationError<E>>>,
   T: Debug,
   E: Debug,
 {
@@ -54,6 +61,7 @@ where
             println!("[req {at}] {host} EOSE");
           }
           Ok(RequestEvent::Closed { message }) => {
+            summary.closed.insert(relay);
             println!("[req {at}] {host} CLOSED: {}", printable(message))
           }
           Ok(RequestEvent::UndecodableEvent(error)) => {
@@ -63,14 +71,59 @@ where
             )
           }
           Ok(other) => println!("[req {at}] {host} unhandled: {other:?}"),
-          Err(error) => println!("[req {at}] {host} error: {error:?}"),
+          Err(error) => {
+            summary.errored.insert(relay);
+            println!("[req {at}] {host} error: {error:?}");
+          }
         }
       }
-      Err(error) => println!("[req {at}] group error: {error:?}"),
+      Err(error) => {
+        summary.group_errors += 1;
+        if let GroupOperationError::Timeout { duration } = &error {
+          summary.timeout = Some(*duration);
+        }
+        println!("[req {at}] group error: {error:?}");
+      }
     }
   }
   summary.completed = started.elapsed();
   summary
+}
+
+/// Formats observations collected while draining a group request.
+pub fn format_group_summary(summary: &GroupRequestSummary, members: &[RelayIdentity]) -> String {
+  let mut text = format!(
+    "[summary] request stream ended at {}\n",
+    stamp(summary.completed)
+  );
+  text.push_str(&match summary.first_eose {
+    Some(first) => format!("[summary] first EOSE observed at {}\n", stamp(first)),
+    None => "[summary] no EOSE observed\n".into(),
+  });
+  text.push_str(&format!(
+    "[summary] {} deduplicated events; EOSE {}/{}, CLOSED {}/{}, member errors {}/{}\n[summary] {} group errors observed\n",
+    summary.events,
+    summary.eosed.len(), members.len(),
+    summary.closed.len(), members.len(),
+    summary.errored.len(), members.len(),
+    summary.group_errors,
+  ));
+  if let Some(duration) = summary.timeout {
+    text.push_str(&format!(
+      "[summary] group timeout observed, configured deadline {duration:?}\n"
+    ));
+  }
+  for relay in members {
+    let events = summary.per_relay.get(relay).copied().unwrap_or(0);
+    text.push_str(&format!(
+      "[summary]   {} {events} first-seen, EOSE={}, CLOSED={}, error={}\n",
+      relay_host(relay),
+      summary.eosed.contains(relay),
+      summary.closed.contains(relay),
+      summary.errored.contains(relay),
+    ));
+  }
+  text
 }
 
 /// Formats an elapsed duration as a stable relative timestamp.
@@ -175,5 +228,50 @@ mod tests {
     assert_eq!(relay_host(&relay), "relay.example:4443");
     let relay = RelayIdentity::try_new("ws://[::1]:7777/SECRET?token=SECRET").unwrap();
     assert_eq!(relay_host(&relay), "[::1]:7777");
+  }
+
+  #[tokio::test]
+  async fn summary_keeps_overlapping_observations_and_other_group_errors() {
+    use super::{format_group_summary, print_group_request};
+    use rustic_applesauce::relay::{GroupOperationError, RelayTagged, RequestEvent};
+    let relay = RelayIdentity::try_new("wss://relay.example/SECRET?token=SECRET").unwrap();
+    // Controlled projection input exercises overlap and non-timeout outer errors.
+    // A finite single-relay request does not emit CLOSED after its own EOSE.
+    let items = futures_util::stream::iter([
+      Ok(RelayTagged {
+        relay: relay.clone(),
+        outcome: Ok(RequestEvent::Eose),
+      }),
+      Ok(RelayTagged {
+        relay: relay.clone(),
+        outcome: Ok(RequestEvent::Closed {
+          message: "blocked".into(),
+        }),
+      }),
+      Ok(RelayTagged {
+        relay: relay.clone(),
+        outcome: Err("member failed"),
+      }),
+      Err(GroupOperationError::Membership("membership failed")),
+    ]);
+    let summary = print_group_request(items, std::time::Instant::now()).await;
+    assert!(summary.first_eose.is_some());
+    for observed in [&summary.eosed, &summary.closed, &summary.errored] {
+      assert_eq!(observed, &std::collections::BTreeSet::from([relay.clone()]));
+    }
+    assert_eq!(summary.group_errors, 1);
+    assert_eq!(summary.timeout, None);
+    let text = format_group_summary(&summary, &[relay]);
+    assert!(
+      text.contains("EOSE 1/1, CLOSED 1/1, member errors 1/1"),
+      "{text}"
+    );
+    assert!(text.contains("1 group errors observed"), "{text}");
+    assert!(
+      text.contains("EOSE=true, CLOSED=true, error=true"),
+      "{text}"
+    );
+    assert!(!text.contains("timeout"), "{text}");
+    assert!(!text.contains("SECRET"), "{text}");
   }
 }

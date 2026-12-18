@@ -1,4 +1,6 @@
-use super::relay_common::{print_group_request, printable, relay_host, stamp, url_host};
+use super::relay_common::{
+  format_group_summary, print_group_request, printable, relay_host, url_host,
+};
 use futures_util::StreamExt;
 use rustic_applesauce::event::VerifiedEvent;
 use rustic_applesauce::relay::{
@@ -67,7 +69,9 @@ impl Options {
 pub async fn run(options: Options) {
   let count = options.count;
   println!("=== one request across {count} random NIP-66 relays ===");
-  println!("[demo] group requests complete on the first EOSE plus a 5 second grace");
+  println!(
+    "[demo] default policy waits for first eligible EOSE plus grace; source end or deadline can stop earlier"
+  );
 
   // One pool serves both stages; its single driver must be spawned before any
   // relay can connect, and adopts child drivers as identities are admitted.
@@ -126,40 +130,7 @@ async fn run_with_pool<F: RelayFactory>(
   let started = Instant::now();
   let summary = print_group_request(request, started).await;
 
-  println!("[summary] completed at {}", stamp(summary.completed));
-  match summary.first_eose {
-    // Every member settling exhausts the merged source, which ends the request
-    // before the grace interval it started can elapse.
-    Some(first) if summary.eosed.len() == chosen.len() => println!(
-      "[summary] first EOSE at {}, then every relay settled {} later, ending the source early",
-      stamp(first),
-      stamp(summary.completed.saturating_sub(first))
-    ),
-    Some(first) => println!(
-      "[summary] first EOSE at {}, grace held the request open a further {} for the slower relays",
-      stamp(first),
-      stamp(summary.completed.saturating_sub(first))
-    ),
-    None => println!("[summary] no relay reached EOSE; the hard timeout ended the request"),
-  }
-  println!(
-    "[summary] {} deduplicated events, {}/{} relays settled",
-    summary.events,
-    summary.eosed.len(),
-    chosen.len()
-  );
-  for relay in &chosen {
-    let events = summary.per_relay.get(relay).copied().unwrap_or(0);
-    let settled = if summary.eosed.contains(relay) {
-      "eose"
-    } else {
-      "unsettled"
-    };
-    println!(
-      "[summary]   {} {events} first-seen, {settled}",
-      relay_host(relay)
-    );
-  }
+  print!("{}", format_group_summary(&summary, &chosen));
 }
 
 /// Drains one finite request for NIP-66 discovery events from a single monitor.
@@ -338,9 +309,19 @@ mod tests {
     requested: Mutex<Vec<RelayIdentity>>,
   }
 
+  #[derive(Clone, Default)]
+  enum Reply {
+    #[default]
+    Eose,
+    Closed(Duration),
+    Error,
+    Silent,
+  }
+
   #[derive(Clone)]
   struct ScriptedSocket {
     identity: RelayIdentity,
+    reply: Reply,
     script: Vec<Event>,
     attempts: Arc<Attempts>,
     replies: broadcast::Sender<RelayEvent<Parent>>,
@@ -366,6 +347,9 @@ mod tests {
       Box::pin(async move {
         // Requests cannot complete unless the real pool driver polls this child.
         socket.started.wait_for(|started| *started).await.unwrap();
+        if matches!(socket.reply, Reply::Error) {
+          return Err(ReqAdmissionError::Transport(SendError::NotOpen));
+        }
         cleanup.arm();
         socket
           .attempts
@@ -388,10 +372,21 @@ mod tests {
         } else {
           assert_eq!(filters[0].kinds, Some(vec![1]));
         }
-        socket
-          .replies
-          .send(RelayEvent::Message(RelayMessage::Eose { id }))
-          .unwrap();
+        let reply = match socket.reply {
+          Reply::Eose => Some(RelayMessage::Eose { id }),
+          Reply::Closed(delay) => {
+            tokio::time::sleep(delay).await;
+            Some(RelayMessage::Closed {
+              id,
+              message: "blocked: policy".into(),
+            })
+          }
+          Reply::Silent => None,
+          Reply::Error => unreachable!("error returned before admission"),
+        };
+        if let Some(reply) = reply {
+          socket.replies.send(RelayEvent::Message(reply)).unwrap();
+        }
         Ok(cleanup)
       })
     }
@@ -414,6 +409,7 @@ mod tests {
   }
 
   struct ScriptedFactory {
+    replies: std::collections::BTreeMap<RelayIdentity, Reply>,
     script: Vec<Event>,
     attempts: Arc<Attempts>,
   }
@@ -425,13 +421,14 @@ mod tests {
     fn create(
       &self,
       identity: &RelayIdentity,
-      _: &PoolConfig,
+      config: &PoolConfig,
     ) -> Result<(Relay<Self::Socket>, Driver), Infallible> {
       self.attempts.created.lock().unwrap().push(identity.clone());
       let (started, observed) = watch::channel(false);
       let stopped = Arc::new(Notify::new());
       let socket = ScriptedSocket {
         identity: identity.clone(),
+        reply: self.replies.get(identity).cloned().unwrap_or_default(),
         script: self.script.clone(),
         attempts: self.attempts.clone(),
         replies: broadcast::channel(64).0,
@@ -446,7 +443,7 @@ mod tests {
         stopped.notified().await;
         Ok(())
       });
-      Ok((Relay::new(socket), driver))
+      Ok((Relay::with_config(socket, config.relay_config()), driver))
     }
   }
 
@@ -458,6 +455,7 @@ mod tests {
     let attempts = Arc::new(Attempts::default());
     let (pool, driver) = RelayPool::new(
       ScriptedFactory {
+        replies: Default::default(),
         script,
         attempts: attempts.clone(),
       },
@@ -473,6 +471,179 @@ mod tests {
     .await
     .expect("discovery, group request and joined shutdown must finish");
     attempts
+  }
+
+  async fn group_summary(
+    replies: [Reply; 2],
+    child_timeout: Duration,
+  ) -> (super::super::relay_common::GroupRequestSummary, String) {
+    use rustic_applesauce::relay::RelayConfig;
+    let members =
+      ["wss://a.example/", "wss://b.example/"].map(|url| RelayIdentity::try_new(url).unwrap());
+    let attempts = Arc::new(Attempts::default());
+    let (pool, driver) = RelayPool::new(
+      ScriptedFactory {
+        replies: members.clone().into_iter().zip(replies).collect(),
+        script: vec![],
+        attempts: attempts.clone(),
+      },
+      PoolConfig::default()
+        .with_relay_config(RelayConfig::default().with_request_timeout(child_timeout)),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let group = RelayGroup::try_new(
+      pool.clone(),
+      members.clone(),
+      GroupConfig::try_new(64, 4096, Duration::from_secs(5), Duration::from_secs(2)).unwrap(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+      let summary = print_group_request(
+        group
+          .request(vec![Filter {
+            kinds: Some(vec![1]),
+            ..Filter::default()
+          }])
+          .activate(),
+        Instant::now(),
+      )
+      .await;
+      let text = format_group_summary(&summary, &members);
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+      assert_eq!(attempts.created.lock().unwrap().len(), 2);
+      assert_eq!(attempts.driven.lock().unwrap().len(), 2);
+      (summary, text)
+    })
+    .await
+    .expect("group request and joined shutdown must finish")
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn closed_group_without_eose_does_not_claim_timeout() {
+    let (summary, text) = group_summary(
+      [Reply::Closed(Duration::ZERO), Reply::Closed(Duration::ZERO)],
+      Duration::from_secs(10),
+    )
+    .await;
+    assert!(summary.first_eose.is_none());
+    assert!(summary.eosed.is_empty());
+    assert_eq!(summary.closed.len(), 2);
+    assert!(summary.errored.is_empty());
+    assert_eq!(summary.group_errors, 0);
+    assert_eq!(summary.timeout, None);
+    assert!(text.contains("no EOSE observed"), "{text}");
+    assert!(
+      text.contains("EOSE 0/2, CLOSED 2/2, member errors 0/2"),
+      "{text}"
+    );
+    assert!(!text.contains("timeout"), "{text}");
+    assert!(!text.contains("settled"), "{text}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn failed_group_without_eose_does_not_claim_timeout() {
+    let (summary, text) =
+      group_summary([Reply::Error, Reply::Error], Duration::from_secs(10)).await;
+    assert!(summary.first_eose.is_none());
+    assert!(summary.eosed.is_empty());
+    assert!(summary.closed.is_empty());
+    assert_eq!(summary.errored.len(), 2);
+    assert_eq!(summary.group_errors, 0);
+    assert_eq!(summary.timeout, None);
+    assert!(text.contains("no EOSE observed"), "{text}");
+    assert!(
+      text.contains("EOSE 0/2, CLOSED 0/2, member errors 2/2"),
+      "{text}"
+    );
+    assert!(!text.contains("timeout"), "{text}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn silent_group_reports_observed_deadline() {
+    let (summary, text) =
+      group_summary([Reply::Silent, Reply::Silent], Duration::from_secs(10)).await;
+    assert!(summary.first_eose.is_none());
+    assert!(summary.eosed.is_empty());
+    assert!(summary.closed.is_empty());
+    assert!(summary.errored.is_empty());
+    assert_eq!(summary.group_errors, 1);
+    assert_eq!(summary.timeout, Some(Duration::from_secs(2)));
+    assert!(text.contains("no EOSE observed"), "{text}");
+    assert!(text.contains("1 group errors observed"), "{text}");
+    assert!(
+      text.contains("group timeout observed, configured deadline 2s"),
+      "{text}"
+    );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn closed_sibling_after_eose_is_retained() {
+    let (summary, text) = group_summary(
+      [Reply::Eose, Reply::Closed(Duration::from_secs(1))],
+      Duration::from_secs(10),
+    )
+    .await;
+    assert!(summary.first_eose.is_some());
+    assert_eq!(
+      summary.eosed,
+      BTreeSet::from([RelayIdentity::try_new("wss://a.example/").unwrap()])
+    );
+    assert_eq!(
+      summary.closed,
+      BTreeSet::from([RelayIdentity::try_new("wss://b.example/").unwrap()])
+    );
+    assert!(summary.errored.is_empty());
+    assert_eq!(summary.group_errors, 0);
+    assert_eq!(summary.timeout, None);
+    assert!(text.contains("first EOSE observed at"), "{text}");
+    assert!(
+      text.contains("EOSE 1/2, CLOSED 1/2, member errors 0/2"),
+      "{text}"
+    );
+    assert!(
+      text.contains("b.example 0 first-seen, EOSE=false, CLOSED=true, error=false"),
+      "{text}"
+    );
+    assert!(!text.contains("grace"), "{text}");
+    assert!(!text.contains("ending the source early"), "{text}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn group_deadline_after_eose_is_retained() {
+    let (summary, text) =
+      group_summary([Reply::Eose, Reply::Silent], Duration::from_secs(10)).await;
+    assert!(summary.first_eose.is_some());
+    assert_eq!(summary.eosed.len(), 1);
+    assert!(summary.closed.is_empty());
+    assert!(summary.errored.is_empty());
+    assert_eq!(summary.group_errors, 1);
+    assert_eq!(summary.timeout, Some(Duration::from_secs(2)));
+    assert!(text.contains("first EOSE observed at"), "{text}");
+    assert!(
+      text.contains("group timeout observed, configured deadline 2s"),
+      "{text}"
+    );
+    assert!(!text.contains("grace"), "{text}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn child_timeouts_do_not_claim_group_timeout() {
+    // Actual child deadlines fire before the group's two-second deadline.
+    let (summary, text) =
+      group_summary([Reply::Silent, Reply::Silent], Duration::from_secs(1)).await;
+    assert!(summary.first_eose.is_none());
+    assert!(summary.eosed.is_empty());
+    assert!(summary.closed.is_empty());
+    assert_eq!(summary.errored.len(), 2);
+    assert_eq!(summary.group_errors, 0);
+    assert_eq!(summary.timeout, None);
+    assert!(
+      text.contains("EOSE 0/2, CLOSED 0/2, member errors 2/2"),
+      "{text}"
+    );
+    assert!(!text.contains("group timeout"), "{text}");
   }
 
   #[tokio::test(start_paused = true)]
