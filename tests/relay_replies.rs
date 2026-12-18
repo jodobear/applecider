@@ -40,6 +40,7 @@ struct Script {
 #[derive(Clone, Copy, Debug)]
 enum Reply {
   Eose,
+  EventToSiblingOnClose,
   InvalidEvents,
   EoseHints,
   Event,
@@ -137,7 +138,9 @@ impl Sink<SocketFrame> for Peer {
           }
           json!(["EOSE", id])
         }
-        Reply::Eose | Reply::EoseThenEof => json!(["EOSE", message[1]]),
+        Reply::Eose | Reply::EoseThenEof | Reply::EventToSiblingOnClose => {
+          json!(["EOSE", message[1]])
+        }
         Reply::EoseHints => json!(["EOSE", message[1], ["finish", "future-hint"]]),
         Reply::Event => json!(["EVENT", message[1], event()]),
         Reply::Closed => json!(["CLOSED", message[1], "scripted closure"]),
@@ -168,7 +171,18 @@ impl Sink<SocketFrame> for Peer {
         self.ended = true;
         return Ok(());
       }
-      "CLOSE" => return Ok(()),
+      "CLOSE" => {
+        if matches!(self.kind, Reply::EventToSiblingOnClose) {
+          let commands = self.commands.as_ref().unwrap().lock().unwrap();
+          let requests: Vec<_> = commands.iter().filter(|f| f[0] == "REQ").collect();
+          if requests.len() == 2 && message[1] == requests[1][1] {
+            let reply = json!(["EVENT", requests[0][1], event()]);
+            drop(commands);
+            self.replies.push_back(SocketFrame::Text(reply.to_string()));
+          }
+        }
+        return Ok(());
+      }
       other => panic!("unexpected command {other}"),
     };
     self.replies.push_back(SocketFrame::Text(reply.to_string()));
@@ -991,7 +1005,7 @@ async fn pooled_cancellation_closes_only_cancelled_subscription() {
   let commands = Arc::new(Mutex::new(Vec::new()));
   let (pool, driver) = RelayPool::new(
     CountingFactory {
-      reply: Reply::Eose,
+      reply: Reply::EventToSiblingOnClose,
       commands: commands.clone(),
     },
     PoolConfig::default(),
@@ -1001,22 +1015,30 @@ async fn pooled_cancellation_closes_only_cancelled_subscription() {
   let relay = pool.relay("wss://example.test/").unwrap();
   let mut sibling = relay.subscribe(vec![Filter::default()]).activate();
   assert!(matches!(
-    sibling.next().await,
+    timeout(LIMIT, sibling.next()).await.unwrap(),
     Some(Ok(SubscriptionEvent::Eose))
   ));
   let mut own = relay.subscribe(vec![Filter::default()]).activate();
   assert!(matches!(
-    own.next().await,
+    timeout(LIMIT, own.next()).await.unwrap(),
     Some(Ok(SubscriptionEvent::Eose))
   ));
   let own_id = commands.lock().unwrap()[1][1].clone();
   drop(own);
-  // Pool sharing cancels its worker when the last view drops. Let cancellation
-  // run before awaiting a third REQ/EOSE as a driver barrier.
-  tokio::task::yield_now().await;
-  let mut barrier = relay.request(vec![Filter::default()]).activate();
-  assert!(matches!(barrier.next().await, Some(Ok(RequestEvent::Eose))));
+  // The peer sends this EVENT only after receiving the cancelled operation's
+  // CLOSE. Its delivery proves the sibling still receives through the real
+  // manager/codec/pool, and acts as the cancellation barrier.
+  let continued = timeout(LIMIT, sibling.next())
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  let SubscriptionEvent::Event(continued) = continued else {
+    panic!("expected sibling EVENT")
+  };
+  assert_eq!(continued.id, event().id);
   let frames = commands.lock().unwrap().clone();
+  assert_eq!(frames.iter().filter(|f| f[0] == "REQ").count(), 2);
   assert_eq!(
     frames
       .iter()
@@ -1031,9 +1053,38 @@ async fn pooled_cancellation_closes_only_cancelled_subscription() {
       .any(|f| f[0] == "CLOSE" && f[1] == frames[0][1])
   );
   assert!(sibling.next().now_or_never().is_none());
+  let sibling_id = frames[0][1].clone();
   drop(sibling);
+  // Shutdown may cancel queued best-effort cleanup. Observe the sibling's
+  // CLOSE first, with a timer that can advance under paused Tokio time.
+  timeout(LIMIT, async {
+    loop {
+      if commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|f| f[0] == "CLOSE" && f[1] == sibling_id)
+      {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+  })
+  .await
+  .expect("sibling CLOSE never reached peer");
   pool.shutdown();
-  driver.await.unwrap().unwrap();
+  timeout(LIMIT, driver).await.unwrap().unwrap().unwrap();
+  let frames = commands.lock().unwrap();
+  for id in [own_id, frames[0][1].clone()] {
+    assert_eq!(
+      frames
+        .iter()
+        .filter(|f| f[0] == "CLOSE" && f[1] == id)
+        .count(),
+      1,
+      "{frames:?}"
+    );
+  }
 }
 
 #[tokio::test(start_paused = true)]

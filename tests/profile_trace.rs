@@ -379,6 +379,117 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dropping_one_view_preserves_live_sibling() {
+  let (pooled, mut remotes) = relays(&[R1]);
+  let mut store = EventStore::new();
+  let bob = event(BOB_50).pubkey;
+  let mut bob_view = store.watch_profile(&bob).unwrap();
+  let mut alice_view = store.watch_profile(ALICE).unwrap();
+  assert!(bob_view.next().await.unwrap().current.is_none());
+  assert!(alice_view.next().await.unwrap().current.is_none());
+  let (_, mut changes) = store.changes();
+  let filters = [
+    alice_profiles(),
+    serde_json::from_value(serde_json::json!({
+      "authors": [bob], "kinds": [0]
+    }))
+    .unwrap(),
+  ];
+  let (stop_tx, stop) = oneshot::channel::<()>();
+  let follow = follow_into(
+    &mut store,
+    &pooled,
+    &filters,
+    Reconnect::NEVER,
+    || NOW,
+    async {
+      stop.await.unwrap();
+    },
+  );
+  let script = async {
+    let remote = &mut remotes[0];
+    remote.accept().await;
+    remote.send(event(BOB_50));
+    assert_eq!(current_id(&bob_view.next().await.unwrap()), id(BOB_50));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(BOB_50), Some(R1.into()), true)
+    );
+    remote.send(event(OLD_41));
+    assert_eq!(current_id(&alice_view.next().await.unwrap()), id(OLD_41));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(OLD_41), Some(R1.into()), true)
+    );
+    remote.eose();
+    // FIFO ingestion of this event proves EOSE was processed before the drop.
+    remote.send(event(HIGH_42));
+    assert_eq!(current_id(&alice_view.next().await.unwrap()), id(HIGH_42));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(HIGH_42), Some(R1.into()), true)
+    );
+    drop(bob_view);
+    remote.send(event(LOW_42));
+    assert_eq!(current_id(&alice_view.next().await.unwrap()), id(LOW_42));
+    assert_eq!(
+      next_change(&mut changes).await,
+      (id(LOW_42), Some(R1.into()), true)
+    );
+    // Local views own no network demand; the single follow remains active.
+    assert!(remote.closed.lock().unwrap().is_empty());
+    assert!(remote.reqs.try_recv().is_err());
+    stop_tx.send(()).unwrap();
+  };
+  let (reports, ()) = bounded_trace(async { tokio::join!(follow, script) }).await;
+  assert_eq!(ends(&reports), [(R1, true, 0, 0)]);
+  assert_eq!(
+    (
+      reports[0].accepted,
+      reports[0].dropped,
+      reports[0].future_dated,
+      reports[0].reconnects
+    ),
+    (4, 0, 0, 0)
+  );
+  for json in [BOB_50, OLD_41, HIGH_42, LOW_42] {
+    assert_eq!(seen_on(&store, json), [R1]);
+  }
+  assert_eq!((store.len(), store.revision()), (4, 4));
+  assert_eq!(
+    store
+      .profile(ALICE)
+      .unwrap()
+      .current()
+      .unwrap()
+      .as_event()
+      .id,
+    id(LOW_42)
+  );
+  assert_eq!(
+    store
+      .profile(&bob)
+      .unwrap()
+      .current()
+      .unwrap()
+      .as_event()
+      .id,
+    id(BOB_50)
+  );
+  // Sleeping yields to the pool cancellation worker while paused time still
+  // advances the timeout if CLOSE never arrives.
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while remotes[0].closed.lock().unwrap().is_empty() {
+      tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(*remotes[0].closed.lock().unwrap(), [remotes[0].sub.clone()]);
+  assert!(remotes[0].reqs.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn follow_returns_once_every_relay_closed_or_failed() {
   let (pooled, mut remotes) = relays(&[R1, R2]);
   let mut store = EventStore::new();
