@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Give a fresh agent only the generated directory and public docs.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+case "${1:-}" in
+  new)
+    cd "$root"
+    project=$(mktemp -d "${TMPDIR:-/tmp}/applecider-consumer.XXXXXXXX")
+    echo "$project"
+    cargo init --quiet --bin --name feed-probe --vcs none "$project"
+    cp rust-toolchain.toml "$project/"
+    python3 - "$root" >> "$project/Cargo.toml" <<'PY'
+import json,sys
+print("applecider = { path = " + json.dumps(sys.argv[1]) + " }")
+PY
+    cat >> "$project/Cargo.toml" <<'TOML'
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+serde_json = "1"
+futures-util = "0.3"
+TOML
+    cargo generate-lockfile --offline --manifest-path "$project/Cargo.toml"
+    cargo doc --locked --no-deps --quiet
+    cp -R "${CARGO_TARGET_DIR:-target}/doc" "$project/public"
+    cat > "$project/task.txt" <<'TASK'
+Build feed-probe using public Applecider APIs and the supplied dependencies.
+Run offline. Only inspect this project and public docs under public/applecider.
+Input argv[1] is one loopback WebSocket relay URL. Read one signed note JSON
+line on stdin. Verify and store it. Print "cached ID" from the local kind-1
+feed before contacting the relay. Reject invalid cache input with nonzero exit.
+
+Follow kind 1 live. After EOSE start a finite kind-0 refresh for the cached
+author with a 2 second deadline. While it runs print "live ID" for the
+newest new verified note. Print "timeout" only for an actual relay timeout.
+Then page kind 1 history over seconds 98 through 105 inclusive with page size
+7, 2 second deadline per request, at most 10 requests. Print "gap SECOND"
+for each possible gap. Stop on an interrupted page with an error.
+Finally print "feed ID ID ..." for up to 20 retained kind-1 notes newest
+first. Use one SDK store, no hand-written verification, sorting or paging.
+Keep live demand until done. Shut down and await both drivers. Flush each
+output line. Send diagnostics only to stderr. Do not use external services.
+TASK
+    ;;
+  check)
+    project=$(realpath "${2:?consumer directory required}")
+    (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline)
+    cd "$root"
+    export FEED_PROBE="$project/target/debug/feed-probe"
+    cargo test --locked --test consumer -- --ignored --nocapture
+    ;;
+  *) echo "usage: dev/consumer new | check PROJECT" >&2; exit 2 ;;
+esac
