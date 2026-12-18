@@ -30,7 +30,7 @@ it('compares verified imports and matching ordered feed IDs', async () => {
     wasm.finalizeEvent(event, keys[i % keys.length])
     return event
   })
-  let seed = 13
+  let seed = Number(process.env.SHUFFLE_SEED)
   for (let i = rows.length - 1; i > 0; i--) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
     const j = seed % (i + 1)
@@ -67,6 +67,9 @@ it('compares verified imports and matching ordered feed IDs', async () => {
     }
   }
   writeFileSync('queries.json', JSON.stringify(Object.entries(queries)))
+  const measureRust = () => JSON.parse(execFileSync('./measure', ['--paired'], {
+    encoding: 'utf8', maxBuffer: 8 << 20
+  }))
   const verifyEvent = event => {
     try { wasm.verifyEvent(event); return true } catch { return false }
   }
@@ -77,6 +80,7 @@ it('compares verified imports and matching ordered feed IDs', async () => {
     assert.ok(!new EventStore(options).add(bad))
     const samples = []
     for (let i = -1; i < pairs; i++) {
+      const first = process.env.RUST_FIRST === '1' ? measureRust() : undefined
       const store = new EventStore(options)
       const start = performance.now()
       for (const row of JSON.parse(input)) {
@@ -94,9 +98,7 @@ it('compares verified imports and matching ordered feed IDs', async () => {
       }
       const ts: Record<string, number> = {import: elapsed}
       for (const [key, filter] of Object.entries(queries)) ts[key] = read(filter, expected[key])
-      const result = JSON.parse(execFileSync('./measure', ['--paired'], {
-        encoding: 'utf8', maxBuffer: 8 << 20
-      }))
+      const result = first ?? measureRust()
       assert.deepEqual(result.all, expected.all)
       const rust: Record<string, number> = {import: result.import}
       for (const key of Object.keys(queries)) {
