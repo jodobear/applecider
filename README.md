@@ -2,14 +2,14 @@
 
 Applecider is a [modular Rust library and integrated SDK](docs/PRODUCT.md) for Nostr software, starting with applications. The current crate provides local event handling and lazy async relay operations on Tokio. Use `applecider` for both the Cargo dependency and Rust import. For existing checkouts, change the dependency key from `rustic-applesauce` and replace `rustic_applesauce::` with `applecider::`.
 
-Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` keeps verified events in memory with their relay sightings and current profiles, and offers local profile watches and an ordered change feed. `client::fetch_into` fetches from explicit relays into the store, and `client::follow_into` keeps live subscriptions feeding it. Both credit only verified events that match the request. Persistent stores, routing, accounts, browser adapters remain design direction. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
+Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` keeps verified events in memory with their relay sightings and current profiles, and offers local profile watches and an ordered change feed. `client::fetch_into` fetches from explicit relays into the store, and `client::follow_into` keeps live subscriptions feeding it. Both credit only verified events that match the request. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests. Persistent stores, routing and accounts remain design goals. See [project docs](docs/README.md) for implemented behavior, limitations, agreed direction, Nostr reference cases.
 
 ## Current API
 
 For [concurrent reads](docs/CONCURRENT-READS.md#available-now), start with `sdk::WebSocketClient`. Observe a bounded local timeline while a live lease and independent refreshes feed one store. The host runs the client and relay pool drivers.
 
 - `OperationSpec`: inert, cloneable factory. `.activate()` creates independent single-use `Operation`; first poll acquires demand. Drop cancels that consumer.
-- `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat.
+- `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat. Use `Shared::with_host` to supply task scheduling and reset timers.
 - `transport`: WebSocket sessions, demand leases, idle keep-alive, construction cooldown. Passive state observation creates no demand. Lower-level `ManagedSocket::subscribe()` acquires demand immediately.
 - `Relay`: typed NIP-01 live subscriptions, finite requests, publication attempts. Single-relay EOSE ends finite request; live subscription continues.
 - `RelayPool`: reuse relay handles and adopt their drivers. `RelayGroup` and `DynamicRelayGroup`: fan-out, tagged outcomes, bounded claimed-ID deduplication.

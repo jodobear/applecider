@@ -1,6 +1,7 @@
 //! Demand-driven sharing for cold, finite streams.
 
 use super::{BoxStream, Capacity, CapacityError, Source};
+use futures_util::future::{AbortHandle, Abortable, BoxFuture};
 use futures_util::{Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
@@ -8,9 +9,53 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+
+/// Host execution and timers for shared sources. Native callers can keep
+/// [`Shared::new`], which uses Tokio. Browser hosts supply local scheduling and
+/// a timer future whose drop releases its timer.
+#[derive(Clone)]
+pub struct ShareHost {
+  spawn: Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>,
+  sleep: Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
+impl ShareHost {
+  /// Supplies task scheduling and relative timers. `spawn` must schedule without
+  /// blocking; it must keep polling until completion or cancellation. `sleep`
+  /// starts its deadline when called and must not complete before `delay`.
+  /// Cancellation requests cleanup on the host's next task poll, not inline.
+  pub fn new(
+    spawn: impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static,
+    sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+  ) -> Self {
+    Self {
+      spawn: Arc::new(spawn),
+      sleep: Arc::new(sleep),
+    }
+  }
+
+  fn tokio() -> Self {
+    Self::new(
+      |future| {
+        tokio::spawn(future);
+      },
+      |delay| {
+        let deadline = super::deadline_after(delay);
+        Box::pin(tokio::time::sleep_until(deadline))
+      },
+    )
+  }
+
+  fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> AbortHandle {
+    let (handle, registration) = AbortHandle::new_pair();
+    (self.spawn)(Box::pin(async move {
+      let _ = Abortable::new(future, registration).await;
+    }));
+    handle
+  }
+}
 
 /// Selects when a terminated or unobserved shared generation is discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +182,8 @@ struct Generation<T, E> {
   sender: Option<broadcast::Sender<T>>,
   latest: Option<T>,
   terminal: TerminalCell<E>,
-  source_task: Option<JoinHandle<()>>,
-  reset_task: Option<JoinHandle<()>>,
+  source_task: Option<AbortHandle>,
+  reset_task: Option<AbortHandle>,
 }
 
 struct State<T, E> {
@@ -149,6 +194,7 @@ struct State<T, E> {
 struct Inner<T, E> {
   factory: Arc<Factory<T, E>>,
   config: ShareConfig,
+  host: ShareHost,
   state: Mutex<State<T, E>>,
 }
 
@@ -200,10 +246,24 @@ where
   where
     F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
   {
+    Self::with_host(factory, config, ShareHost::tokio())
+  }
+
+  /// Creates a shared source using host-owned tasks and timers.
+  /// Demand, replay, reset and cancellation match [`Self::new`].
+  pub fn with_host<F>(
+    factory: F,
+    config: ShareConfig,
+    host: ShareHost,
+  ) -> Result<Self, CapacityError>
+  where
+    F: Fn() -> BoxStream<Result<T, E>> + Send + Sync + 'static,
+  {
     Ok(Self {
       inner: Arc::new(Inner {
         factory: Arc::new(factory),
         config,
+        host,
         state: Mutex::new(State {
           next_id: 0,
           generation: None,
@@ -395,7 +455,7 @@ where
     let unwinding = Unstarted { inner, id };
     let mut source = (inner.factory)();
     let owned = Arc::clone(inner);
-    let task = tokio::spawn(async move {
+    let task = inner.host.spawn(async move {
       while let Some(item) = source.next().await {
         match item {
           Ok(value) => Inner::fanout_item(&owned, id, value),
@@ -477,9 +537,9 @@ where
           task.abort();
         }
         let owned = Arc::clone(inner);
-        let deadline = super::deadline_after(delay);
-        let task = tokio::spawn(async move {
-          tokio::time::sleep_until(deadline).await;
+        let sleep = (inner.host.sleep)(delay);
+        let task = inner.host.spawn(async move {
+          sleep.await;
           Self::reset(&owned, id, Some(token));
         });
         let mut state = inner.state.lock().expect("share state poisoned");

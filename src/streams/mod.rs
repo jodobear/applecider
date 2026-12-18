@@ -70,6 +70,6 @@ pub use operators::{
 pub use read::{
   AdmissionError, BoxStream, Capacity, CapacityError, Source, StreamError, strict_on_lag,
 };
-pub use share::{ResetPolicy, ShareConfig, ShareError, Shared, SharedView};
+pub use share::{ResetPolicy, ShareConfig, ShareError, ShareHost, Shared, SharedView};
 pub use transform::{Multiplex, MultiplexEvent, MultiplexParent};
 pub use write::{Duplex, SendCleanup, SendError, Sender};

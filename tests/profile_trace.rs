@@ -378,6 +378,41 @@ async fn follow_advances_after_eose_and_closes_on_stop() {
   assert_eq!(seen_on(&store, BROKEN_43), [R1]);
 }
 
+#[tokio::test]
+async fn profile_navigation_reuses_cached_projection_without_stopping_sibling() {
+  let mut store = EventStore::new();
+  store.insert(verified(OLD_41), None, NOW);
+  store.insert(verified(BOB_50), None, NOW);
+  let bob = event(BOB_50).pubkey;
+  let mut cli = store.watch_profile(ALICE).unwrap();
+  let mut tui = store.watch_profile(&bob).unwrap();
+  assert_eq!(current_id(&cli.next().await.unwrap()), id(OLD_41));
+  assert_eq!(current_id(&tui.next().await.unwrap()), id(BOB_50));
+  drop(tui);
+  let mut tui = store.watch_profile(ALICE).unwrap();
+  assert_eq!(current_id(&tui.next().await.unwrap()), id(OLD_41));
+  store.insert(verified(HIGH_42), None, NOW);
+  assert_eq!(current_id(&cli.next().await.unwrap()), id(HIGH_42));
+  assert_eq!(current_id(&tui.next().await.unwrap()), id(HIGH_42));
+  drop(tui);
+  store.insert(verified(LOW_42), None, NOW);
+  assert_eq!(current_id(&cli.next().await.unwrap()), id(LOW_42));
+  let mut tui = store.watch_profile(&bob).unwrap();
+  assert_eq!(current_id(&tui.next().await.unwrap()), id(BOB_50));
+  drop(tui);
+  drop(cli);
+  assert_eq!(
+    store
+      .profile(ALICE)
+      .unwrap()
+      .current()
+      .unwrap()
+      .as_event()
+      .id,
+    id(LOW_42)
+  );
+}
+
 #[tokio::test(start_paused = true)]
 async fn dropping_one_view_preserves_live_sibling() {
   let (pooled, mut remotes) = relays(&[R1]);

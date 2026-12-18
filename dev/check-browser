@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Run production portable modules against a loopback peer in headless Chrome.
+
+Requires wasm32-unknown-unknown, its C compiler/archiver, wasm-bindgen-test-runner
+matching the probe lock, Chrome and ChromeDriver. WASM_CARGO_TARGET_DIR can
+separate WASM artifacts from the native target. Honors CC/AR target variables,
+CHROMEDRIVER and WASM_BINDGEN_TEST_WEBDRIVER_JSON. Never uses public relays.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+root = Path(__file__).resolve().parent.parent
+os.chdir(root)
+env = dict(os.environ)
+env.setdefault("CARGO_BUILD_JOBS", "2")
+env.setdefault("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "wasm-bindgen-test-runner")
+wasm_env = dict(env)
+if "WASM_CARGO_TARGET_DIR" in env:
+    wasm_env["CARGO_TARGET_DIR"] = env["WASM_CARGO_TARGET_DIR"]
+probe = ["--manifest-path", ".github/wasm-probe/Cargo.toml", "--target", "wasm32-unknown-unknown", "--lib"]
+# Link first: cargo check cannot establish that the browser artifact links.
+subprocess.run(["cargo", "test", "--locked", *probe, "--no-run"], env=wasm_env, check=True)
+build = subprocess.run(["cargo", "build", "--locked", "--example", "browser_relay", "--message-format=json-render-diagnostics"],
+                       env=env, check=True, stdout=subprocess.PIPE, text=True)
+artifacts = [json.loads(line) for line in build.stdout.splitlines()]
+[executable] = [item["executable"] for item in artifacts if item.get("executable")]
+peer = subprocess.Popen([executable], stdout=subprocess.PIPE, text=True)
+try:
+    if peer.stdout.readline().strip() != "ws://127.0.0.1:18765":
+        raise RuntimeError("loopback relay failed to start; port 18765 must be free")
+    tests = subprocess.run(["cargo", "test", "--locked", *probe], env=wasm_env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(tests.stdout, end="")
+    tests.check_returncode()
+    for suite in ("browser::", "event::verified::tests::"):
+        if not any(line.startswith(f"test {suite}") and line.endswith(" ... ok")
+                   for line in tests.stdout.splitlines()):
+            raise RuntimeError(f"No browser tests passed for {suite}")
+finally:
+    peer.terminate()
+    peer.wait(timeout=5)
