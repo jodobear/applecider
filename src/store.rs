@@ -37,11 +37,14 @@ const FUTURE_SLACK: u64 = 15 * 60;
 /// the earliest-stored events, with their sightings, until it fits. The current
 /// profile of an author with an open [`watch_profile`](Self::watch_profile)
 /// view is never evicted. Evicting any other current profile clears that
-/// author's slot but remembers its place in replacement order, so an older
-/// profile cannot become current again. The store remembers as many such
-/// authors as its event capacity, forgetting the oldest first. When every
-/// stored event is a watched current profile, the new event is dropped and the
-/// store is unchanged.
+/// author's slot but remembers its replacement rank. While that rank remains,
+/// an equal or better rank can reopen the slot; an older rank cannot. The store
+/// remembers as many authors as its event capacity, forgetting the oldest
+/// recorded first. After forgetting, an older profile can become current.
+/// When every stored event is a watched current profile, the new event is
+/// dropped. A dropped profile can update this bounded rank memory, displacing
+/// another author's cutoff. Retained events, sightings, current profiles and
+/// revision stay unchanged; no change or profile notification is published.
 pub struct EventStore {
   events: HashMap<String, Stored>,
   /// Stored IDs by the revision that stored them, oldest first, for eviction.
@@ -144,9 +147,9 @@ impl EvictedProfiles {
 
 /// What one [`EventStore::insert`] changed.
 ///
-/// Nothing changed and the revision stayed when `stored`, `sighted` and
-/// `profile_changed` are all `false`, including when `dropped` or
-/// `future_dated` is `true`.
+/// Retained events, sightings, current profiles and revision stay unchanged
+/// when `stored`, `sighted` and `profile_changed` are all `false`. A dropped
+/// profile can still change bounded rank memory; see [`EventStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InsertOutcome {
@@ -157,10 +160,10 @@ pub struct InsertOutcome {
   /// The event became its author's current profile.
   pub profile_changed: bool,
   /// The store was full of watched current profiles, so the new event was not
-  /// kept and nothing changed.
+  /// kept. Bounded rank memory may change, but no revision is published.
   pub dropped: bool,
-  /// The event is a profile dated more than 15 minutes after `now`, so it was
-  /// refused and nothing changed.
+  /// The new ID is a profile dated more than 15 minutes after `now`, so it was
+  /// refused and nothing changed. Already stored IDs are exempt.
   pub future_dated: bool,
 }
 
@@ -242,12 +245,14 @@ impl EventStore {
   /// filter: the store credits whatever relay it is given. A repeated ID
   /// keeps the stored event and can only add a relay. A new event past the
   /// capacity evicts as described on [`EventStore`]. The revision advances
-  /// once when anything changed, and watchers then see the change.
+  /// once when a retained event, sighting or current profile changes. A dropped
+  /// profile may change rank memory without advancing the revision.
   ///
   /// `now` is the caller's current Unix time in seconds. A profile dated more
   /// than 15 minutes after it is refused, sighting included, so a far-future
   /// profile cannot stay current over later real updates (decision 29). A
-  /// profile already stored can still record a sighting.
+  /// verified ID already stored can still record an exact-ID sighting after
+  /// clock rollback. Sightings never transfer between an author's events.
   pub fn insert(
     &mut self,
     event: VerifiedEvent,
@@ -425,8 +430,10 @@ impl EventStore {
   /// Returns the profile slot for lowercase hex `pubkey` while that author's
   /// current profile is stored.
   ///
-  /// After that profile is evicted this returns `None` until a newer one
-  /// arrives, even while older profiles from the author remain stored.
+  /// Eviction clears the slot, even while older profiles remain stored. A
+  /// newly stored event ID can reopen it at an equal or better remembered
+  /// rank, or any rank after the bounded cutoff is forgotten. Repeating a
+  /// retained ID never promotes stored history.
   pub fn profile(&self, pubkey: &str) -> Option<&ProfileSlot> {
     self.profiles.get(pubkey)
   }
@@ -463,7 +470,9 @@ impl EventStore {
     self.events.is_empty()
   }
 
-  /// Returns a counter that advances with every insert that changed the store.
+  /// Returns a counter that advances with each insert changing retained
+  /// events, sightings or current profiles. Hidden rank-memory changes from
+  /// dropped profiles do not advance it.
   pub fn revision(&self) -> u64 {
     self.revision
   }
@@ -497,9 +506,9 @@ fn profile_view(
   }
 }
 
-/// Offers a newly stored kind-0 event to its author's slot and reports whether
-/// it became current. A new slot opens only for a profile that outranks the
-/// author's evicted one.
+/// Provisionally offers a new kind-0 ID to its author's slot, before retention
+/// is decided, and reports whether it became current. A new slot opens at an
+/// equal or better remembered rank, or any rank when no cutoff remains.
 fn offer_profile(
   profiles: &mut HashMap<String, ProfileSlot>,
   evicted: &mut EvictedProfiles,
@@ -910,7 +919,7 @@ mod tests {
     assert_eq!(current_profile(&store), id(STRAY_D_44));
     assert_eq!(store.len(), 2);
 
-    // Only watched profiles remain: a new event changes nothing.
+    // Only watched profiles remain: a dropped event publishes no change.
     let revision = store.revision();
     assert!(store.insert(verified(BROKEN_43), None, NOW).dropped);
     assert!(ready(&mut changes).is_none());
@@ -952,6 +961,84 @@ mod tests {
       outcome(true, false, false)
     );
     assert!(store.profile(ALICE).is_none());
+  }
+
+  #[test]
+  fn dropped_rank_can_displace_an_evicted_rank() {
+    let mut projections = Vec::new();
+    let mut published = Vec::new();
+    for drop_carol in [false, true] {
+      let mut store = bounded(1);
+      let (_, mut changes) = store.changes();
+      for json in [HIGH_42, BOB_50] {
+        store.insert(verified(json), Some(relay("r1")), NOW);
+      }
+      let bob = event(BOB_50).pubkey;
+      let carol = event(CAROL_50).pubkey;
+      let mut watches = [ALICE, &bob, &carol].map(|key| store.watch_profile(key).unwrap());
+      for watch in &mut watches {
+        assert!(ready(watch).is_some());
+      }
+
+      if drop_carol {
+        assert_eq!(
+          store.insert(verified(CAROL_50), Some(relay("r2")), NOW),
+          InsertOutcome {
+            dropped: true,
+            ..InsertOutcome::default()
+          }
+        );
+      }
+      // The dropped candidate changes only the bounded cutoff memory.
+      assert_eq!(
+        store.evicted_profiles.by_author.contains_key(ALICE),
+        !drop_carol
+      );
+      assert_eq!(
+        store.evicted_profiles.by_author.contains_key(&carol),
+        drop_carol
+      );
+      assert_eq!(store.evicted_profiles.by_author.len(), 1);
+      assert_eq!((store.len(), store.revision()), (1, 2));
+      let projection = [HIGH_42, BOB_50, CAROL_50, OLD_41].map(|json| {
+        let raw = event(json);
+        (
+          store.get(&raw.id).map(|e| e.as_event().id.clone()),
+          store.seen_on(&raw.id).cloned(),
+          current_of(&store, json),
+          profile_ids(&store, json),
+        )
+      });
+      assert!(store.get(&id(CAROL_50)).is_none());
+      assert!(store.seen_on(&id(CAROL_50)).is_none());
+      assert!(store.profile(&carol).is_none());
+      for watch in &mut watches {
+        assert!(ready(watch).is_none());
+      }
+      projections.push(projection);
+      let history: Vec<_> =
+        std::iter::from_fn(|| ready(&mut changes).map(Result::unwrap)).collect();
+      assert_eq!(history.len(), 2);
+      assert_eq!(
+        history
+          .iter()
+          .map(|change| change.revision)
+          .collect::<Vec<_>>(),
+        [1, 2]
+      );
+      published.push(history);
+
+      drop(watches);
+      assert_eq!(
+        store.insert(verified(OLD_41), None, NOW),
+        outcome(true, false, drop_carol)
+      );
+      assert_eq!(current_of(&store, OLD_41), drop_carol.then(|| id(OLD_41)));
+      assert_eq!(profile_ids(&store, OLD_41), [id(OLD_41)]);
+      assert_eq!((store.len(), store.revision()), (1, 3));
+    }
+    assert_eq!(projections[0], projections[1]);
+    assert_eq!(published[0], published[1]);
   }
 
   #[test]
@@ -1003,21 +1090,58 @@ mod tests {
   fn profiles_may_be_dated_up_to_fifteen_minutes_ahead() {
     let limit = event(CAROL_2100).created_at - 15 * 60;
     let mut store = EventStore::new();
+    let (_, mut changes) = store.changes();
 
-    assert!(
-      store
-        .insert(verified(CAROL_2100), None, limit - 1)
-        .future_dated
+    assert_eq!(
+      store.insert(verified(CAROL_2100), Some(relay("r1")), limit - 1),
+      InsertOutcome {
+        future_dated: true,
+        ..InsertOutcome::default()
+      }
     );
+    assert_eq!((store.len(), store.revision()), (0, 0));
+    assert!(store.get(&id(CAROL_2100)).is_none());
+    assert!(store.seen_on(&id(CAROL_2100)).is_none());
+    assert!(ready(&mut changes).is_none());
     assert_eq!(
       store.insert(verified(CAROL_2100), None, limit),
       outcome(true, false, true)
     );
+    assert_eq!((store.len(), store.revision()), (1, 1));
+    assert_eq!(current_of(&store, CAROL_2100), Some(id(CAROL_2100)));
+    assert!(seen_on(&store, CAROL_2100).is_empty());
     // Once stored, a copy from a relay still counts even if `now` went back.
     assert_eq!(
       store.insert(verified(CAROL_2100), Some(relay("r1")), limit - 1),
       outcome(false, true, false)
     );
+    assert_eq!((store.len(), store.revision()), (1, 2));
+    assert_eq!(seen_on(&store, CAROL_2100), [relay("r1").as_str()]);
+    assert_eq!(
+      store.insert(verified(CAROL_2100), Some(relay("r1")), limit - 1),
+      outcome(false, false, false)
+    );
+    assert_eq!((store.len(), store.revision()), (1, 2));
+    assert_eq!(
+      store.insert(verified(CAROL_50), Some(relay("r2")), limit - 1),
+      outcome(true, true, false)
+    );
+    assert_eq!(seen_on(&store, CAROL_2100), [relay("r1").as_str()]);
+    assert_eq!(seen_on(&store, CAROL_50), [relay("r2").as_str()]);
+    assert_eq!(current_of(&store, CAROL_2100), Some(id(CAROL_2100)));
+    assert_eq!((store.len(), store.revision()), (2, 3));
+    let history: Vec<_> = std::iter::from_fn(|| ready(&mut changes).map(Result::unwrap)).collect();
+    assert_eq!(history.len(), 3);
+    assert_eq!(
+      history
+        .iter()
+        .map(|change| change.revision)
+        .collect::<Vec<_>>(),
+      [1, 2, 3]
+    );
+    assert_eq!(history[1].id, id(CAROL_2100));
+    assert_eq!(history[1].relay, Some(relay("r1")));
+    assert_eq!(history[1].outcome, outcome(false, true, false));
   }
 
   #[test]
