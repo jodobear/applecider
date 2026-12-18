@@ -273,6 +273,36 @@ fn store_debug_summarizes_the_index_without_exposing_retained_data() {
 }
 
 #[test]
+fn tag_selectors_match_explicit_rows_across_the_index_cutoff() {
+  let mut tags = vec![&["t", "x"][..]; 8];
+  tags.push(&["t", "y"]);
+  let both = tagged(1, 40, &tags);
+  let x = tagged(2, 41, &[&["t", "x"]]);
+  let y = tagged(3, 42, &[&["t", "y"]]);
+  let mut store = EventStore::new();
+  for row in [&both, &x, &y] {
+    store.insert(row.clone(), None, NOW);
+  }
+
+  // Keep expected IDs independent of Filter::matches, including the ninth tag.
+  for (json, expected) in [
+    (r##"{"#t":["y"]}"##, vec![&y, &both]),
+    (r##"{"#t":["x","y"]}"##, vec![&y, &x, &both]),
+    (r#"{"&t":["x","y"]}"#, vec![&both]),
+    (r##"{"#t":["y"],"&t":["x"]}"##, vec![&both]),
+    (r##"{"#t":[]}"##, vec![]),
+    (r#"{"&t":[]}"#, vec![&y, &x, &both]),
+  ] {
+    let filter = serde_json::from_str(json).unwrap();
+    let expected: Vec<_> = expected
+      .iter()
+      .map(|row| row.as_event().id.clone())
+      .collect();
+    assert_eq!(ids(&store, &filter, 3), expected, "{json}");
+  }
+}
+
+#[test]
 fn tag_pages_match_retained_history_before_and_after_eviction() {
   // A match beyond the tag indexing budget must still displace an
   // indexed match. Also exercise a tie and a newer long row with no hit.
