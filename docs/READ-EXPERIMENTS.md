@@ -67,7 +67,7 @@ The first [paired runner](TESTING.md#paired-import-and-read-check) run measured 
 
 The [index](../src/store/timeline.rs) holds global and author ranges in one ordered set. A trial with 8,192 distinct authors used about 0.4 MiB more peak process memory than the time-only index. Separate trees for those authors added about 3 MiB. The store adds both positions after admission and removes both on eviction. Repeated sightings leave them alone. Multiple-author reads keep one head per nonempty selected range. Exact IDs keep at most the requested number of distinct matches after each lookup.
 
-Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use the [measurement commands](TESTING.md#index-and-live-feed-costs). These measurements compare the first combined time and author index with the Rust scan. The later multiple-author merge and exact ID paths need separate measurements. Three alternating pairs per batch, using 1,000 page reads at 512 and 8,192 notes, 100 reads at 65,536. The largest input groups four notes per second and mixes recurring and rare authors.
+Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use the [measurement commands](TESTING.md#index-and-live-feed-costs). These measurements compare the first combined time and author index with the Rust scan. The multiple-author merge needs separate measurements. Three alternating pairs per batch, using 1,000 page reads at 512 and 8,192 notes, 100 reads at 65,536. The largest input groups four notes per second and mixes recurring and rare authors.
 
 | Notes | Newest 50, median scan/index time ratio | Observed range | Median peak KiB, scan to index |
 |---:|---:|---:|---:|
@@ -77,12 +77,12 @@ Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use 
 
 Maintaining the index cost more per insert. At 8,192 notes, median time to insert the first 4,096 already verified rows rose from 7.2 to 21.1 ms. Median p95 for a 64-insert eviction burst plus one read rose from 0.39 to 0.63 ms. At 65,536 notes the same burst measurement fell from 22.6 to 1.74 ms. The [SDK replay](TESTING.md#index-and-live-feed-costs) at 8,192 notes gave median p95 of 5.37 ms with the scan and 2.57 ms with the index over five pairs.
 
-The separate Applesauce comparison used 8,192 signed notes with unique seconds, eight authors and three pairs per verifier. Ratios below divide TypeScript time by indexed Rust time, including 1,000 queries per read batch.
+The [Applesauce comparison](TESTING.md#paired-import-and-read-check) at `20d6d9e` used 8,192 signed notes, unique seconds and eight authors. Each cell shows median paired TypeScript time divided by Rust time and the observed range across five pairs. Each read batch queried 1,000 times. The exact-ID case selects the newest 50 from 1,024 shuffled IDs. The store checks the exact key once, then checks the remaining conditions on the matching row.
 
-| Verifier | Import | Newest 50 | One author |
-|---|---:|---:|---:|
-| Default JS | 14.5× | 23.4× | 34.7× |
-| Full WASM | 3.8× | 30.9× | 41.4× |
+| Verifier | Import | Newest 50 | One author | Exact IDs |
+|---|---:|---:|---:|---:|
+| Default JS | 15.4× (13.8–16.1) | 24.7× (19.2–27.4) | 31.6× (26.4–36.2) | 3.1× (2.3–3.2) |
+| Full WASM | 3.2× (2.5–4.2) | 26.5× (21.6–30.5) | 33.9× (24.1–54.3) | 2.1× (1.1–3.4) |
 
 The verifier runs only during import. Differences between read runs reflect timing variation. All medians fall short of the 100× Applesauce target. Repeat on an idle host before making performance guarantees.
 
