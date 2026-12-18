@@ -118,3 +118,49 @@ impl Index {
     (found.len() == limit || rows.next().is_none()).then_some(found)
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::fixtures::{ALICE, STRAY_D_44, verified};
+
+  #[test]
+  fn a_single_value_seeks_before_ties_and_eviction_empties_the_range() {
+    let row = verified(STRAY_D_44);
+    let key = Tag::Row(row.clone(), 0);
+    let start = Tag::Before(b'd', "stray", 44);
+    assert!(start < key && start != key);
+    assert!(key == Tag::Row(row.clone(), 0));
+    let mut index = Index::default();
+    index.add(&row);
+    let mut f = Filter {
+      since: Some(44),
+      until: Some(44),
+      ..Default::default()
+    };
+    f.tags.insert("#d".into(), vec!["stray".into()]);
+    let found = index.page(&f, 1).expect("single value must use tag index");
+    assert_eq!(found[0].as_event().id, row.as_event().id);
+    f.authors = Some(vec![ALICE.into(), ALICE.into()]);
+    assert_eq!(index.page(&f, 2).unwrap().len(), 1);
+    f.authors = Some(vec![ALICE.into()]);
+    assert!(index.page(&f, 1).is_none());
+    index.remove(&row);
+    assert!(index.page(&f, 1).unwrap().is_empty());
+  }
+
+  #[test]
+  fn nonindexed_names_and_overlapping_constraints_require_the_general_matcher() {
+    let index = Index::default();
+    let mut f = Filter::default();
+    for name in ["#0", "#topic", "&é"] {
+      f.tags.clear();
+      f.tags.insert(name.into(), vec!["x".into()]);
+      assert!(index.page(&f, 1).is_none());
+    }
+    f.tags.clear();
+    f.tags.insert("#t".into(), vec!["x".into()]);
+    f.tags.insert("&t".into(), vec!["x".into()]);
+    assert!(index.page(&f, 1).is_none());
+  }
+}
