@@ -67,7 +67,7 @@ The first [paired runner](TESTING.md#paired-import-and-read-check) run measured 
 
 The [index](../src/store/timeline.rs) holds global and author ranges in one ordered set. A trial with 8,192 distinct authors used about 0.4 MiB more peak process memory than the time-only index. Separate trees for those authors added about 3 MiB. The store adds both positions after admission and removes both on eviction. Repeated sightings leave them alone. Multiple-author reads keep one head per nonempty selected range. Exact IDs keep at most the requested number of distinct matches after each lookup.
 
-Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use the [measurement commands](TESTING.md#index-and-live-feed-costs). These measurements compare the first combined time and author index with the Rust scan. The multiple-author merge needs separate measurements. Three alternating pairs per batch, using 1,000 page reads at 512 and 8,192 notes, 100 reads at 65,536. The largest input groups four notes per second and mixes recurring and rare authors.
+Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use the [measurement commands](TESTING.md#index-and-live-feed-costs). These measurements compare the first combined time and author index with the Rust scan. The many-author runs below measure the later selection paths. Three alternating pairs per batch, using 1,000 page reads at 512 and 8,192 notes, 100 reads at 65,536. The largest input groups four notes per second and mixes recurring and rare authors.
 
 | Notes | Newest 50, median scan/index time ratio | Observed range | Median peak KiB, scan to index |
 |---:|---:|---:|---:|
@@ -77,16 +77,31 @@ Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use 
 
 Maintaining the index cost more per insert. At 8,192 notes, median time to insert the first 4,096 already verified rows rose from 7.2 to 21.1 ms. Median p95 for a 64-insert eviction burst plus one read rose from 0.39 to 0.63 ms. At 65,536 notes the same burst measurement fell from 22.6 to 1.74 ms. The [SDK replay](TESTING.md#index-and-live-feed-costs) at 8,192 notes gave median p95 of 5.37 ms with the scan and 2.57 ms with the index over five pairs.
 
-The [Applesauce comparison](TESTING.md#paired-import-and-read-check) at `528bdba` used 8,192 signed notes, unique seconds and eight authors. Each cell shows median paired TypeScript time divided by Rust time and the observed range across five pairs. Each read batch queried 1,000 times. The exact-ID case selects the newest 50 from 1,024 shuffled IDs. The store checks the exact key once, then checks the remaining conditions on the matching row.
+### Applesauce comparison
 
-| Verifier | Import | Newest 50 | One author | Exact IDs |
+At `120c0ed`, two local queries beat the 100× target across both [paired runs](TESTING.md#paired-import-and-read-check). The common-topic page returned 50 notes. The missing topic returned none. Both selected 1,024 authors. Most other workloads remained below target. These are warm store reads on one busy host. They exclude relay traffic, UI delivery and cold index construction.
+
+Each cell gives the median paired TS/Rust time ratio and observed range. All inputs used 8,192 signed kind-1 events, shuffled unique timestamps and a page limit of 50. The default input used eight authors, 1,000 queries per batch and five pairs per TS verifier. Verification runs during import. Read differences between verifier runs reflect variation.
+
+| Verifier | Import | Newest 50 | One author | 1,024 exact IDs |
 |---|---:|---:|---:|---:|
-| Default JS | 14.4× (14.2–14.8) | 22.8× (18.2–29.9) | 29.4× (23.7–39.1) | 3.1× (2.6–3.8) |
-| Full WASM | 3.5× (3.0–3.8) | 24.0× (17.3–26.3) | 32.3× (23.5–43.0) | 3.1× (2.5–4.7) |
+| Default JS | 14.9× (14.9–15.2) | 25.2× (23.4–31.0) | 37.1× (31.7–39.3) | 3.4× (2.5–3.9) |
+| Full WASM | 3.0× (3.0–3.6) | 21.4× (20.0–24.8) | 34.1× (29.2–43.4) | 3.1× (2.1–3.4) |
 
-Once the page fills, a candidate at or below its last rank cannot improve it. Skipping that insertion improved the shuffled-ID query by a median 1.56× over the prior Rust path in seven alternating pairs (1.31–2.27×). The order of selected IDs matters. With oldest first, each newer match still forces a replacement. That trial ranged from 0.79× to 1.40×.
+For the mixed feed, each note had a distinct author. Each column combines ten pairs, five per verifier, 300 queries per read batch. Both seeds selected 1,024 authors. Seed 13 selected 264 common and nine rare notes. Seed 42 selected 235 common and eleven rare notes. An earlier shuffle used low generator bits that correlated with tag assignment. These figures use the corrected shuffle.
 
-The verifier runs only during import. Differences between read runs reflect timing variation. All medians fall short of the 100× Applesauce target. Repeat on an idle host before making performance guarantees.
+| Selected authors | TS first, seed 13, CPU 5 | Rust first, seed 42, CPU 7 |
+|---|---:|---:|
+| No topic constraint | 8.0× (7.8–15.9) | 8.4× (6.8–9.2) |
+| Common topic | 269.0× (247.6–350.8) | 262.4× (213.1–297.5) |
+| Rare topic | 18.0× (14.7–24.5) | 18.2× (14.6–19.7) |
+| Missing topic | 292.8× (228.1–385.9) | 417.7× (389.1–518.8) |
+
+The common-topic median per query was about 106–107 µs in Rust and 28–29 ms in TS. A missing topic can end at the first index lookup. These results depend on tag frequency, authors per page and overlap. Test different event distributions before extrapolating.
+
+Five separate Rust pairs measured the cost of adding [tag ranges](../src/store/timeline/tags.rs) to the author and time indexes. On the original mixed batch, median peak process memory rose from 17,472 to 17,908 KiB. Filling the first 4,096 verified rows rose from 8.8 to 11.2 ms. Median burst p95 rose from 0.27 to 0.42 ms. Entries share verified events and retain one offset per distinct indexed tag pair per event. Tag-heavy workloads need their own memory measurements.
+
+Once an exact-ID page fills, a candidate at or below its last rank cannot improve it. Skipping that insertion improved the shuffled-ID query by a median 1.56× over the prior Rust path in seven alternating pairs (1.31–2.27×). With oldest first, each newer match still forces a replacement. That trial ranged from 0.79× to 1.40×.
 
 ## Implementation order
 

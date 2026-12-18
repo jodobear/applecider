@@ -19,7 +19,16 @@ For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. 
 
 Run [`dev/bench/run 512 5 1000`](../dev/bench/run) for 512 signed notes, five measured pairs per verifier and 1,000 queries per selector. On Linux, use `taskset -c 5 dev/bench/run 8192 5 1000` to repeat the larger workload on an available CPU. Inputs support up to 65,536 notes. Use Node 26, npm, Rust release builds, curl, tar, sha256sum and lscpu. The runner checks the pinned source archive digest and installs locked JS dependencies in a temporary directory. Set `APPLESAUCE_ARCHIVE` to an absolute path for a cached tarball. With a populated npm cache, use `npm_config_offline=true`.
 
-Each pair parses and verifies identical JSON in fresh stores. Eight published test keys, shuffled unique seconds, no eviction. After one warmup per verifier, TS runs first, followed by Rust. An independent sort checks all ordered IDs and three pages of up to 50 notes each. The pages cover all authors, one author and the first 1,024 exact IDs in shuffled input order (all IDs for smaller inputs). A mismatch fails the run. Read batches exclude import. The printed directory contains `environment`, `events.json`, raw milliseconds in `samples.jsonl` and paired TS/Rust ratios in `summary.jsonl`. Keep the full directory with any performance report. Run on an idle host for decisions. This microbenchmark excludes relay traffic, duplicate sources, tie policies, UI latency and peak memory.
+Each pair parses and verifies identical JSON in fresh stores. Defaults use eight public test keys, shuffled unique seconds and no eviction. After one warmup per verifier, TS runs first by default. The TS worker writes its filters to `queries.json` for the Rust worker. An independent sort checks all ordered IDs and three pages of up to 50 notes each. The pages cover all authors, one author and the first 1,024 exact IDs in shuffled input order (all IDs for smaller inputs). A mismatch fails the run. Read batches exclude import. The printed directory contains `environment`, `events.json`, raw milliseconds in `samples.jsonl` and paired TS/Rust ratios in `summary.jsonl`. Keep the full directory with any performance report. Run on an idle host for decisions. This microbenchmark excludes relay traffic, duplicate sources, tie policies, UI latency and peak memory.
+
+For a feed with many authors, repeat with the Rust worker first and a different shuffle. Choose available CPU numbers.
+
+```sh
+MANY_AUTHORS=1 taskset -c 5 dev/bench/run 8192 5 300
+MANY_AUTHORS=1 RUST_FIRST=1 SHUFFLE_SEED=42 taskset -c 7 dev/bench/run 8192 5 300
+```
+
+This uses a distinct author for each note. Every second note has a URL tag, every fourth a common topic and every 128th a rare topic. Select the authors of the first 1,024 shuffled rows and check four pages, one with no tag constraint and one each for the common, rare and missing topics. The oracle sorts this subset by time and inspects its raw tags. Each author wrote just one note. Keep the seed, CPU and worker order with the result. Seed 13 is the default.
 
 ### Index and live feed costs
 
