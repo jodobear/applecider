@@ -1,0 +1,61 @@
+{
+  "OLD_41": {
+    "id": "f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 41,
+    "kind": 0,
+    "tags": [],
+    "content": "{\"name\":\"alice-old\"}",
+    "sig": "efd8e92d523c86751044f3355733f81ac908f27db4ad7df9f466a67c090e9631049943116bcd536c853df3e59c429ac4288b5e470ecfaffe3b7fb756218cee46"
+  },
+  "LOW_42": {
+    "id": "40d1c9dfc06b5bbf51c4f2f1fd0f016b3fe17a5c5db22b8a375e8c89f70c980e",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 42,
+    "kind": 0,
+    "tags": [],
+    "content": "{\"name\":\"alice-x\"}",
+    "sig": "15e19d4a0b6e9f1f5858bb815f52a351de7b746d1e6ccfd1faf48db245c2327b85796c50997f0109db01a72ae5928dc6b05cec48ecf034de4714c7b467193b45"
+  },
+  "HIGH_42": {
+    "id": "d75ab1571cec5a82e1374d5778409569425827c7b4185a7e46535d8e98255c80",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 42,
+    "kind": 0,
+    "tags": [],
+    "content": "{\"name\":\"alice-y\"}",
+    "sig": "ba74673158670c1c80f124ace2da4a6979f9c16e2b95d9d2384625ec354ee79de5689dabfbf1c568869d29e45bebfe89e61d11274bdd9df3708c1fcff8b8af00"
+  },
+  "BROKEN_43": {
+    "id": "5a95a8ef9becef7b4b834bf93f1513492a3089a143bbb3f7dd8bb1e9fabe39d2",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 43,
+    "kind": 0,
+    "tags": [],
+    "content": "{\"name\":\"alice-broken\"",
+    "sig": "068553737e600b1aae4c91eb4a7bffd50dd5b7fc61d16a439414aadfbff19ad2ae6a5eefe0ce9927137d0507702bafd99b0f4bacda510fee11dc90e3184372e2"
+  },
+  "NOTE_60": {
+    "id": "e70d4db4b3711c26dbed7b7c10dd2710c490b02a8cd4c82f88d4508f117fbd08",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 60,
+    "kind": 1,
+    "tags": [],
+    "content": "not a profile",
+    "sig": "ce7ce8f2eeec8e95a682144bffef3389627977548e73f8eebe603b21e0b3d2224ac86f6b5c73c9d3ab8fa00deb26d7c100f27287307033460659dc1188e4fecc"
+  },
+  "STRAY_D_44": {
+    "id": "9b1c59c1bc0b7dfc94ddb524819d4e01f62ff824ee7c323a99899bff453c1673",
+    "pubkey": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+    "created_at": 44,
+    "kind": 0,
+    "tags": [
+      [
+        "d",
+        "stray"
+      ]
+    ],
+    "content": "{\"name\":\"alice-d\"}",
+    "sig": "4fccc05ebba91c78e0dc46133b6d73885837e0f6e43e52ac0e5f48e85cc1fb68412289dba4261cfdcec67af1abe9176ab2ae931e8728e7dc3243a7975492cac1"
+  }
+}
