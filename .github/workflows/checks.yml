@@ -101,7 +101,7 @@ jobs:
           cargo install wasm-bindgen-cli --version "$version" --locked
       # The runner image provides Chrome and a matching chromedriver. Doctests
       # name the main crate, which the probe is not, so run only unit tests.
-      - name: Run verification tests in headless Chrome
-        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test --locked --manifest-path .github/wasm-probe/Cargo.toml --target wasm32-unknown-unknown --lib
+      - name: Run verification and WebSocket lifecycle tests in headless Chrome
+        run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" dev/check-browser
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
