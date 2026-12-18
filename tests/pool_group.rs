@@ -17,6 +17,27 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+#[test]
+fn fixed_group_default_error_implements_error() {
+  fn assert_error<E: std::error::Error>() {}
+  fn fixed_error<T, L>(_: OperationSpec<T, GroupOperationError<Infallible>, L>) {}
+
+  assert_error::<GroupOperationError>();
+  let (pool, _, _) = pool(None);
+  let group = RelayGroup::new(pool, []).unwrap();
+  fixed_error(group.subscribe(vec![Filter::default()]));
+  fixed_error(group.request(vec![Filter::default()]));
+  fixed_error(group.publish(Event {
+    id: "id".into(),
+    pubkey: "author".into(),
+    created_at: 1,
+    kind: 1,
+    tags: vec![],
+    content: String::new(),
+    sig: "sig".into(),
+  }));
+}
+
 #[derive(Clone, Debug)]
 struct Parent;
 impl applecider::relay::ParentSignal for Parent {}
@@ -1223,13 +1244,22 @@ async fn actual_membership_source_loss_keeps_its_nonzero_lag_count() {
       GroupConfig::try_new(2, 16, Duration::from_secs(5), Duration::from_secs(30)).unwrap(),
     );
     let mut op = capacity_operation(&group, mode);
+    let error = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap_err();
     assert!(matches!(
-      tokio::time::timeout(Duration::from_secs(1), op.next())
-        .await
-        .unwrap(),
-      Some(Err(GroupOperationError::Membership(
-        applecider::streams::ShareError::Lagged { missed: 2 }
-      )))
+      error,
+      GroupOperationError::Membership(applecider::streams::ShareError::Lagged { missed: 2 })
+    ));
+    let source = std::error::Error::source(&error)
+      .unwrap()
+      .downcast_ref::<applecider::streams::ShareError<MembershipError>>()
+      .unwrap();
+    assert!(matches!(
+      source,
+      applecider::streams::ShareError::Lagged { missed: 2 }
     ));
     assert_eq!(creates.load(Ordering::SeqCst), 0);
     assert!(op.next().await.is_none());

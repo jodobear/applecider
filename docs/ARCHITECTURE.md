@@ -35,6 +35,8 @@ Inactive profile-watch senders are reclaimed during valid watch registrations, p
 5. Group adds source identity, merges member work, suppresses repeated claimed event IDs within bounded activation cache. Finite default is first EOSE plus grace. Drain until stream ends; other members can still reply during grace. Source exhaustion can finish sooner.
 6. App drops views, requests shutdown, awaits returned driver. Retry requires explicit caller policy. [Live demo](../examples/demo/demos/relay_websocket.rs) reactivates subscription after terminal sessions.
 
+Lazy specs and views warn when discarded, as do consuming builders whose returned settings would be lost. Poll retained operations/views to run them; use `let _ = ...` for intentional discard. Direct operation drop releases its owned stream and lease. Shared views follow their configured reset policy: `Shared` defaults to 60 seconds after final active-view drop, while `OperationSpec::share` requests immediate source-task cancellation. Task cleanup may finish later. Relay cancellation attempts bounded, best-effort CLOSE on the original session; it does not await a flush or acknowledgement. Await the owned driver after shutdown to confirm cleanup.
+
 `ManagedSocket::events()` registers a bounded receiver immediately and acquires connection demand on first poll. `ManagedSocket::subscribe()` acquires a lease immediately and yields `Result<ConnectionEvent, StreamError>`. Both views report one terminal event and end with their selected session. `ConnectionLease::wait_open()` returns that session's retained setup, EOF, I/O or shutdown error; fresh demand is required for a replacement. `state()`, `current_state()`, `backoff_state()` remain passive.
 
 ### Relay capabilities
@@ -81,6 +83,10 @@ Dynamic groups reject initial or later snapshots whose normalized distinct relay
 Finite requests retain failed-identity and eligible EOSE contributor histories until they end. Under dynamic membership churn, memory grows with distinct identities encountered over the request lifetime, beyond the simultaneous membership limit. Histories are not evicted, so a failed identity cannot regain completion authority by rejoining. The outer deadline still bounds request duration. Group requests expose the first pooled or socket lag without retry, even with a configured retry budget. Explicit retries for other relay failures retain the caller's budget.
 
 Group requests no longer use a separate bounded completion observer. The unowned `GroupOperationError::Lagged` variant was removed; callers should remove that match arm and handle membership-source loss under `Membership`, or child loss through tagged pooled/protocol errors. The generic stream `complete_when` operator keeps its existing signal-cutoff contract; it does not promise to forward the observer-consumed prefix.
+
+Fixed groups now return `GroupOperationError<std::convert::Infallible>`, also the default for `GroupOperationError`. This replaces the former `()` default and lets fixed-group errors implement `Display` and `std::error::Error`. Change explicit fixed-operation error annotations from `GroupOperationError<()>` to `GroupOperationError` or `GroupOperationError<Infallible>`. Dynamic groups still return `GroupOperationError<ShareError<M>>` with their concrete membership payload.
+
+Group, pool and protocol error wrappers expose contained errors through `source()` under existing bounds. Display text and typed payloads remain intact. Backend parent values require only `Debug`, so protocol transport/cancellation causes remain inspectable through enum fields, without a `source()` link. Dynamic membership chains expose `ShareError<M>` and stop there. `ShareError` accepts source payloads implementing `Debug` and `Display`, including `String`, without requiring `Error`. Match `ShareError::Source` to inspect original membership payload.
 
 ## Target design
 

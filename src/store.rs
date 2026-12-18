@@ -230,6 +230,7 @@ impl EventStore {
   ///
   /// A lower capacity on a filled store applies as later inserts evict; until
   /// then the store does not grow.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_event_capacity(mut self, capacity: Capacity) -> Self {
     self.capacity = capacity.get();
     self.evicted_profiles.trim(self.capacity);

@@ -648,7 +648,14 @@ impl<P: fmt::Debug> fmt::Display for PublishError<P> {
   }
 }
 
-impl<P: fmt::Debug> std::error::Error for PublishError<P> {}
+impl<P: fmt::Debug> std::error::Error for PublishError<P> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Admission(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Concrete failure terminating one relay operation.
 #[derive(Clone, Debug)]
@@ -798,7 +805,15 @@ impl<P: fmt::Debug> fmt::Display for RelayOperationError<P> {
   }
 }
 
-impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {}
+impl<P: fmt::Debug> std::error::Error for RelayOperationError<P> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidInput(error) => Some(error),
+      Self::Admission(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Failure to admit a typed NIP-01 `REQ`.
 #[derive(Clone, Debug)]
@@ -818,7 +833,14 @@ impl fmt::Display for ReqAdmissionError {
   }
 }
 
-impl std::error::Error for ReqAdmissionError {}
+impl std::error::Error for ReqAdmissionError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::InvalidInput(error) => Some(error),
+      Self::Transport(error) => Some(error),
+    }
+  }
+}
 
 #[derive(Clone)]
 /// Client-side NIP-01 codec layered over a raw frame socket.
@@ -1113,6 +1135,11 @@ impl Default for RelayConfig {
 
 impl RelayConfig {
   /// Replaces the finite request deadline.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
     assert!(!timeout.is_zero(), "request timeout must be non-zero");
     self.request_timeout = timeout;
@@ -1120,6 +1147,11 @@ impl RelayConfig {
   }
 
   /// Replaces the publish acknowledgement deadline.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_publish_timeout(mut self, timeout: Duration) -> Self {
     assert!(!timeout.is_zero(), "publish timeout must be non-zero");
     self.publish_timeout = timeout;
@@ -1137,6 +1169,10 @@ impl<S> Relay<S> {
   }
 
   /// Creates a relay with explicit operation defaults.
+  ///
+  /// # Panics
+  ///
+  /// Panics when either configured timeout is zero.
   pub fn with_config(socket: S, config: RelayConfig) -> Self {
     assert!(
       !config.request_timeout.is_zero(),
@@ -1180,6 +1216,9 @@ impl<S: TypedRelaySocket> Relay<S> {
   /// Each activation opens its own bounded routing view and allocates a fresh
   /// subscription identifier on first poll. It sends one `REQ` and remains
   /// atomic to the transport session that admitted that request.
+  /// Dropping an admitted operation releases its demand and attempts a
+  /// best-effort `CLOSE` on that session. A full queue or ended session can
+  /// prevent sending it; dropping does not wait for a flush or acknowledgement.
   pub fn subscribe(
     &self,
     filters: Vec<Filter>,
@@ -1275,6 +1314,13 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 
   /// Creates an inert finite request with a per-operation deadline override.
+  ///
+  /// Dropping an admitted request attempts best-effort `CLOSE` on its original
+  /// session, as for [`subscribe`](Self::subscribe).
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, before constructing the specification.
   pub fn request_with_timeout(
     &self,
     filters: Vec<Filter>,
@@ -1471,6 +1517,13 @@ impl<S: TypedRelaySocket> Relay<S> {
   }
 
   /// Creates a one-attempt publication factory with a deadline override.
+  ///
+  /// Timeout or dropping after admission does not establish whether the relay
+  /// received the event, and does not authorize replay.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, before constructing the specification.
   pub fn publish_with_timeout(
     &self,
     event: Event,

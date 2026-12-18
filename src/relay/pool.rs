@@ -61,7 +61,14 @@ impl fmt::Display for PoolConfigError {
   }
 }
 
-impl std::error::Error for PoolConfigError {}
+impl std::error::Error for PoolConfigError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Connection(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 impl Default for PoolConfig {
   fn default() -> Self {
@@ -112,24 +119,44 @@ impl PoolConfig {
   }
 
   /// Returns a derived config with different physical connection defaults.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_connection_config(mut self, connection: ConnectionConfig) -> Self {
     self.connection = connection;
     self
   }
 
   /// Returns a derived config with different typed-relay defaults.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_relay_config(mut self, relay: RelayConfig) -> Self {
     self.relay = relay;
     self
   }
 
   /// Returns a derived config with a different bounded delivery default.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_operation_capacity(mut self, operation_capacity: usize) -> Self {
     self.operation_capacity = operation_capacity;
     self
   }
 
   /// Returns a derived config with a different opt-in retry count.
+  ///
+  /// Ignoring the returned configuration loses the override.
+  ///
+  /// ```compile_fail
+  /// #![deny(unused_must_use)]
+  /// use applecider::relay::PoolConfig;
+  /// PoolConfig::default().with_retry_attempts(1);
+  /// ```
+  ///
+  /// Intentional discard remains explicit:
+  ///
+  /// ```
+  /// #![deny(unused_must_use)]
+  /// use applecider::relay::PoolConfig;
+  /// let _ = PoolConfig::default().with_retry_attempts(1);
+  /// ```
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_retry_attempts(mut self, retry_attempts: usize) -> Self {
     self.retry_attempts = retry_attempts;
     self
@@ -229,7 +256,16 @@ impl<E: fmt::Display> fmt::Display for RelayPoolError<E> {
   }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for RelayPoolError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for RelayPoolError<E> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Identity(error) => Some(error),
+      Self::Factory(error) => Some(error),
+      Self::Config(error) => Some(error),
+      Self::ConfigurationConflict { .. } | Self::Shutdown => None,
+    }
+  }
+}
 
 /// A terminal reason selected by a pooled operation at activation or while live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,7 +583,14 @@ impl<E: fmt::Display> fmt::Display for PooledRelayError<E> {
   }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for PooledRelayError<E> {}
+impl<E: std::error::Error + 'static> std::error::Error for PooledRelayError<E> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Relay(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 impl<S: TypedRelaySocket> PooledRelay<S> {
   /// Returns the immutable canonical identity of this pool entry.
@@ -580,6 +623,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Derives a handle with an operation-local retry override.
+  #[must_use = "use the returned value to retain this setting"]
   pub fn with_retry_attempts(mut self, retry_attempts: usize) -> Self {
     self.retry_attempts = retry_attempts;
     self
@@ -605,6 +649,10 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Creates a finite request with an activation-local deadline override.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, as for [`Relay::request_with_timeout`].
   pub fn request_with_timeout(
     &self,
     filters: Vec<Filter>,
@@ -627,6 +675,10 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   }
 
   /// Creates a publish operation with an activation-local deadline override.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `timeout` is zero, as for [`Relay::publish_with_timeout`].
   pub fn publish_with_timeout(
     &self,
     event: crate::event::Event,
@@ -751,7 +803,13 @@ impl fmt::Display for PoolDriverError {
   }
 }
 
-impl std::error::Error for PoolDriverError {}
+impl std::error::Error for PoolDriverError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::ChildDriver { error, .. } => Some(error),
+    }
+  }
+}
 
 /// Explicit aggregate owner for every driver admitted to a [`RelayPool`].
 #[must_use = "the pool does not run child drivers until PoolDriver is spawned or awaited"]
@@ -862,7 +920,13 @@ impl fmt::Display for WebSocketRelayFactoryError {
   }
 }
 
-impl std::error::Error for WebSocketRelayFactoryError {}
+impl std::error::Error for WebSocketRelayFactoryError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Setup(error) => Some(error),
+    }
+  }
+}
 
 /// The built-in factory for demand-driven NIP-01 WebSocket relays.
 #[derive(Clone, Copy, Debug, Default)]
