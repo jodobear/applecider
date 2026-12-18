@@ -128,3 +128,13 @@ rustup component add llvm-tools
 - Snapshot tests for CLI and TUI output, for example with insta. These come with the terminal client.
 - Android in an emulator, and CI runners for macOS, Windows and Linux on ARM.
 - Recording frames from public relays and replaying them in tests.
+
+## Performance target
+
+Aim for **100×** on named application workloads against pinned TypeScript Applesauce. Treat this as a research goal. Keep correctness and resource limits mandatory even when a workload falls short.
+
+Start with signed event import, a populated timeline query, and live feed updates during an independent profile refresh. Compare imports against both the default JS verifier and full WASM verification. Optimize repeated work first. Measure duplicate verification, index scans, redundant subscriptions and snapshot copies separately. Never skip verification or narrow the delivered result to improve a score.
+
+- Before optimizing, freeze dataset, policies, hardware, toolchains, concurrency, cache state, start and end points. Verify identical required IDs, ordering, source evidence, errors and final retention. Record deliberate behavioral differences separately.
+- Run paired release trials. For time, divide TS time by Rust time. For throughput, divide Rust rate by TS rate. Publish median paired ratios, observed spread and raw samples per workload. Repeat independently before claiming a win. Include end-to-end p95 update latency, peak memory, verification counts and relay work.
+- A 100× result applies only to that workload, metric and baseline. Keep misses visible. The [initial pilot](READ-EXPERIMENTS.md#performance-pilot) measured two local workloads. Network waits and signer prompts need separate accounting.

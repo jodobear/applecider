@@ -16,7 +16,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | 06 | Retain Tokio as default native runtime. Keep functional core synchronous, deterministic, runtime-independent. Adopt Sans-I/O protocol logic incrementally. | Portable rules; runtime layers own execution. See [runtime boundary](ARCHITECTURE.md#runtime-boundary). |
 | 07 | Trusted ingress requires checked `VerifiedEvent`. Verify before deduplicating accepted events. | Invalid copy cannot suppress later valid copy. |
 | 08 | One owner per mutable state. Actors only for concurrent coordination. | Parsing/matching/projection remain ordinary functions. |
-| 09 | Keep `rustic-applesauce`. One Cargo workspace when actual dependency boundary justifies split. | Modular use needs no crate-per-TypeScript-package mapping. |
+| 09 | Adopt Applecider for both products. Use `applecider` for the Cargo package and Rust import. Start with one package. | Shared identity for an independent SDK and library. Split only for actual dependency or target requirements. |
 
 ## Data, execution, network
 
@@ -56,7 +56,7 @@ Goal: answer question from file of events, keep same answer current over live re
 
 ## Clarifications and open choices
 
-- Package name remains `rustic-applesauce`, matching [existing manifest](../Cargo.toml). Extracted crate publication names undecided.
+- Decision 09 supersedes the original package name `rustic-applesauce`. The [manifest](../Cargo.toml) determines which name a checkout builds. Repository hosting and registry publication are separate decisions.
 - NIP-65 outbox means author's relay list under decision 16. Durable outbox means queued outgoing publications under decision 18. Independent meanings.
 - Store watch may observe changes from importer/network task; watch itself starts no network work. Client watch may own both local observation and network demand.
 - Proposed optional wire profile: JSON remains default and sole current representation. A versioned per-connection alternative needs measurements and must preserve signed fields, event identity, verification, outcomes and authorization. API changes follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). [Architecture](ARCHITECTURE.md#proposed-wire-representation) owns boundaries/evaluation. No profile selected or implementation scheduled.

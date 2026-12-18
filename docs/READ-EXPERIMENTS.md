@@ -53,7 +53,7 @@ Use Applesauce's [default verifier](https://github.com/hzrd149/applesauce/blob/6
 | Import vs full WASM | 7 | 4.20× | 3.03–4.70× |
 | Newest 50, both sets of reads | 14 | 23.83× | 12.19–42.42× |
 
-The index gave a 14.80× median improvement over Rust scan and sort on the same reads. Applesauce maintains more general indexes and checks. The Rust prototype implements a narrower query. Comparing these end results does not isolate language cost. The combined read median cleared 20×. Both import medians fell short. No sustained speed, peak memory, tail latency, live fan-out or mobile claim. Keep both verification baselines.
+The index gave a 14.80× median improvement over Rust scan and sort on the same reads. Applesauce maintains more general indexes and checks. The Rust prototype implements a narrower query. Comparing these end results does not isolate language cost. All three medians fall short of the [100× target](TESTING.md#performance-target). No sustained speed, peak memory, tail latency, live fan-out or mobile claim. Keep both verification baselines.
 
 ## Implementation order
 

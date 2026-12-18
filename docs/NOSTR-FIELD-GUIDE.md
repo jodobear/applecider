@@ -1,6 +1,6 @@
 # Nostr field guide
 
-Protocol/porting cases for Rustic Applesauce. [Architecture](ARCHITECTURE.md) owns current implementation limits; [decisions](DECISIONS.md) own agreed direction. Cases below supply counterexamples and test ideas, imply no shipped feature or release requirement.
+Protocol/porting cases for Applecider. [Architecture](ARCHITECTURE.md) owns current implementation limits; [decisions](DECISIONS.md) own agreed direction. Cases below supply counterexamples and test ideas, imply no shipped feature or release requirement.
 
 ## Evidence and scope
 

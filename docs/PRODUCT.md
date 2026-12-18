@@ -1,6 +1,6 @@
-# Rustic Applesauce
+# Applecider
 
-Rustic Applesauce has two products for building Nostr software in Rust. The **library** lets callers use individual Nostr capabilities in their own systems. The **SDK** combines those capabilities into application workflows with explicit, configurable defaults. We design both for coding agents and human developers.
+Applecider has two products for building Nostr software in Rust. The **library** lets callers use individual Nostr capabilities in their own systems. The **SDK** combines those capabilities into application workflows with explicit, configurable defaults. We design both for coding agents and human developers.
 
 We start with applications. A relay, indexer or constrained device should be able to reuse the same protocol rules. We add infrastructure and platform support when a concrete consumer needs it. See [current capabilities](../README.md#current-api) and [implementation limits](ARCHITECTURE.md#current-contract-limits) before relying on any design below.
 
@@ -12,7 +12,7 @@ Use maintained libraries for all cryptography. Use established signer implementa
 
 Our first commitments include host-controlled lifetime, observable partial results, stable ordering, source-restricted reads and recovery of scheduled sends after a crash. The CLI, TUI and native runtime remain independent consumers. Reuse upstream behavior when it serves those commitments. Keep counterexamples for [intentional differences](READ-EXPERIMENTS.md).
 
-The current package follows [decision 09](DECISIONS.md#foundation). A public name change would preserve attribution, history and the link to upstream. It would not change the product scope.
+Use **Applecider** for the library and SDK. [Decision 09](DECISIONS.md#foundation) names the Cargo package. Preserve the history of [Rustic Applesauce](https://github.com/hzrd149/rustic-applesauce) and credit its authors.
 
 ## Which product owns a feature?
 
@@ -34,11 +34,11 @@ Each application belongs in its own repository and exercises the public interfac
 
 1. A [nak](https://github.com/fiatjaf/nak)-style CLI for humans, scripts and coding agents. Include scheduled publication and a small development relay for replaying failures. Distinguish signing now from requesting a signature later. Scheduling never grants permission to retry an uncertain write.
 2. A Ghostty-first timeline browser. Keep cached results usable while history loads, profiles change and relays disconnect. Closing a thread must preserve subscriptions still needed by the feed.
-3. Uzel, a portable napplet runtime. Start headless with two independently authorized consumers. Uzel owns napplet permissions and isolation. Rustic supplies scoped Nostr operations. Debian with KDE is the first desktop target. Test smaller subsets on constrained hardware before claiming support for devices such as the ESP32.
+3. Uzel, a portable napplet runtime. Start headless with two independently authorized consumers. Uzel owns napplet permissions and isolation. Applecider supplies scoped Nostr operations. Debian with KDE is the first desktop target. Test smaller subsets on constrained hardware before claiming support for devices such as the ESP32.
 
 ## How we judge both products
 
 - **Correctness.** Replay identical evidence, policy, time and relevant history. Compare answers, missing evidence and side effects. Use [TypeScript Applesauce](NOSTR-FIELD-GUIDE.md#evidence-and-scope) as the primary behavioral reference. Record deliberate differences and protect previously accepted cases.
 - **Usability.** Give a fresh coding agent an empty Rust project, public docs and a task. Test the library and SDK separately. Check whether the agent found and used the intended capability, rebuilt it unnecessarily or needed private source. Run the result against unseen cases. Record repairs and inference cost alongside correctness. Repeat representative tasks with human developers.
-- **Performance.** Pursue 20× over pinned TypeScript Applesauce on comparable workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. The [first pilot](READ-EXPERIMENTS.md#performance-pilot) covers two local workloads. See [testing](TESTING.md).
+- **Performance.** Target **100×** over pinned TypeScript Applesauce on comparable application workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. The [first pilot](READ-EXPERIMENTS.md#performance-pilot) covers two local workloads. See [performance criteria](TESTING.md#performance-target).
 - **Portability.** Keep deterministic rules usable without a network driver. Let small consumers omit unused transports and storage engines. Test each advertised target with the capabilities it actually runs.
