@@ -196,6 +196,25 @@ where
     rx.await.map_err(|_| ReadError::Ended)
   }
 
+  /// Like [`Self::call`], but waits for a queue slot instead of failing with
+  /// [`ReadError::Busy`]. Dropping the future gives up its place in line.
+  async fn call_when_ready<T>(
+    &self,
+    command: impl FnOnce(oneshot::Sender<T>) -> Command<FetchError<S>>,
+  ) -> Result<T, ReadError> {
+    let answered = async {
+      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
+      let (tx, rx) = oneshot::channel();
+      slot.send(command(tx));
+      rx.await.map_err(|_| ReadError::Ended)
+    };
+    tokio::select! {
+      biased;
+      _ = self.stop.cancelled() => Err(ReadError::Ended),
+      result = answered => result,
+    }
+  }
+
   /// Open a local store watch. No relay request. The watch belongs to
   /// the store, so it remains usable after the driver returns the store.
   pub async fn watch_profile(&self, pubkey: &str) -> Result<BoxStream<ProfileView>, ReadError> {
@@ -215,12 +234,16 @@ where
   /// First snapshot on first poll, then a fresh snapshot when the store
   /// revision advances. A slow reader skips intermediate states. Unrelated
   /// changes can yield the same rows at a newer revision. No network demand.
+  /// A full command queue delays a snapshot rather than ending the stream.
+  /// Ends with [`ReadError::Ended`] or `None` once the driver stops.
   pub fn observe(&self, filter: Filter, size: Capacity) -> BoxStream<Result<Timeline, ReadError>> {
     let client = self.clone();
     let mut revisions = self.revision.clone();
     Box::pin(async_stream::try_stream! {
       loop {
-        let page = client.timeline(&filter, size).await?;
+        let page = client
+          .call_when_ready(|reply| Command::Timeline(filter.clone(), size, reply))
+          .await?;
         let position = page.revision;
         yield page;
         // Recheck the current revision even if a write raced snapshot delivery.
