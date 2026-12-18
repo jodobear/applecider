@@ -8,14 +8,18 @@ Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver 
 |---|---|
 | `Client::open(store, max_reads, now)` | Returns a cloneable handle and a driver. Run both concurrently. Supply Unix seconds for profile admission. |
 | `client.timeline(&filter, size)` | Reads one bounded local snapshot and its store revision. No network. |
-| `client.observe(filter, size)` | Poll to get the initial snapshot. Subsequent polls resnapshot on revision changes. Slow readers skip intermediate revisions. |
+| `client.observe(filter, size)` | Poll for the initial snapshot, then for updates on revision changes. Each snapshot waits for queue space. Slow readers skip intermediate revisions. |
 | `client.watch_profile(pubkey)` | Opens a local profile watch. Its lifetime follows the store. No network. |
 | `client.follow(&relay, filter)` | Admit one live request. Clone the returned lease to share demand. Separate calls create separate subscriptions. Inspect `report()` and await `changed()` for coalesced updates. |
 | `client.refresh(&relay, filter, timeout)` | Request one finite history page. Poll independent futures concurrently for separate sources. Inspect the end reason and counts, including drops. |
 | `client.history(&relay, filter, size)` | Create a [per-source history cursor](../src/sdk/history.rs). Each `next_page(timeout)` makes at most one request. |
 | `client.shutdown()` | Signal stop outside the command queue. Await the driver to reclaim the store. Keep a client alive while using a live lease. |
 
-A maximum of 32 pending commands and the caller's active relay limit bound admission. Both can return `ReadError::Busy`. Dropping a refresh or the last live lease wakes cancellation. Already committed events remain. EOSE ends a finite request. Live demand continues through EOSE. Dropping a lease provides no acknowledgment from the relay. The SDK disables retries for these operations.
+The queue holds 32 pending commands. Direct calls such as `timeline` return `ReadError::Busy` when full. Keep polling the same `observe` stream through congestion. Once space opens, it can deliver a snapshot without another write.
+
+`max_reads` limits active relay reads. A new read returns `ReadError::Busy` if all slots are in use. To switch feeds, drop the last clone of the old lease before calling `follow` again. That frees its local slot for the next call. The relay may still be processing the close. Dropping a refresh also cancels local demand. Committed events remain. EOSE ends a finite request. Live demand continues through EOSE. The SDK disables retries for these operations.
+
+If shutdown prevents admission, `refresh` and `next_page` return `ReadError::Ended`. If shutdown interrupts an admitted request, inspect the partial report. It retains counts with `end: None`. History reports `Interrupted` and keeps the same interval.
 
 [`EventStore::timeline`](../src/store/timeline.rs) reads retained rows through a time index. Each admitted event has one global position and one author position. Both share the verified event. An exact ID list uses direct lookups. Multiple authors use a merge of their ordered ranges. A single `#` or `&` selector with one ASCII letter and one value can use the [tag index](../src/store/timeline/tags.rs). Entries point into retained rows. Events with at most eight tags get one position per distinct indexed name and value. Longer lists get one position in a separate time range. The reader merges both ranges before limiting and checks the full tag constraint. A match at tag nine is eligible. A miss can require checking every long list in the window.
 
