@@ -59,7 +59,7 @@ The scripted socket sends four new notes and one duplicate per burst. Latency st
 | At capacities 1–3, do admission, eviction, watch protection, rank memory and clock changes match an independent policy model after every step? | proptest | `PROPTEST_CASES=10000 cargo test --locked --test store_convergence bounded_store_matches_policy_after_every_step` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |
-| Does [event ID and signature verification](../src/event/verified.rs) work in a browser? | wasm-bindgen-test in headless Chrome | CI's WASM probe job |
+| Can browser views share a WebSocket, verify events and release demand? | wasm-bindgen-test in headless Chrome | [Platform checks](#platform-checks) |
 | Which tests are slow or flaky? | cargo-nextest | `cargo nextest run --locked --all-targets` |
 | Which lines do the tests never run? | cargo-llvm-cov | `cargo llvm-cov --locked --all-targets --html` |
 | Would the tests notice a bug in this file? | cargo-mutants | `cargo mutants --file src/store.rs` |
@@ -197,9 +197,17 @@ For eight verified views, setup medians were 321.70 µs per-view and 265.34 µs 
 
 The two older release workloads also ran three times before and after this benchmark-only addition. Frame and membership executables had identical before/after hashes. Their outputs remain aggregate timers or nine-sample summaries, with no separate setup or raw internal samples. Timing variation across those runs establishes no production speed change. These measurements cover this scripted driver and event mix only.
 
+## Platform checks
+
+- **Native.** `dev/check profile_trace profile_navigation_reuses_cached_projection_without_stopping_sibling` switches between two cached profiles while another view stays subscribed. This exercises the store without a terminal renderer.
+- **Browser.** [`dev/check-browser`](../dev/check-browser) links the WASM tests, starts a scripted relay on `127.0.0.1:18765` and runs the tests in headless Chrome. Leave that port free. The tests cover signature checks, stale replies, updates after EOSE, sibling cancellation, reconnect on new demand and cleanup. The host simulates suspend and resume by dropping and reacquiring demand. OS sleep and background throttling remain untested.
+- **Android.** The [ARM64 CI job](../.github/workflows/checks.yml) cross-links the profile example with the Android NDK. Device startup, pause, network recovery and shutdown need separate runtime tests.
+
+For the browser check, install the `wasm32-unknown-unknown` Rust target, a WASM C compiler and archiver, Chrome and its matching ChromeDriver. Install `wasm-bindgen-cli` at the `wasm-bindgen` version in the [probe lockfile](../.github/wasm-probe/Cargo.lock). The [CI workflow](../.github/workflows/checks.yml) shows the commands. Set `CC_wasm32_unknown_unknown`, `AR_wasm32_unknown_unknown` and `CHROMEDRIVER` to select tools. Set `WASM_CARGO_TARGET_DIR` to keep browser artifacts separate. This checks the [probe](../.github/wasm-probe/src/lib.rs) only. Applecider has no packaged browser transport yet.
+
 ## Local relays
 
-`dev/relays/compose.yaml` starts the relays and the proxy. Images are pinned by digest. Every start begins with empty databases, and the local-relay tests can run again without a restart. CI runs them in the "Local relays" job.
+`dev/relays/compose.yaml` starts the relays and the proxy under the Compose project `applecider-relays`. If the old `rustic-relays` project still holds these ports, stop it first with `docker compose -p rustic-relays -f dev/relays/compose.yaml stop`. Images are pinned by digest. Every start begins with empty databases, and the local-relay tests can run again without a restart. CI runs them in the "Local relays" job.
 
 ```sh
 docker compose -f dev/relays/compose.yaml up -d --wait

@@ -1,6 +1,6 @@
 # Language choice
 
-Decision, 2026-12-18. Retain Rust for Rustic Applesauce's cross-platform Nostr library and SDK. Evaluate relay-server language separately if serving becomes project scope. This records rationale for existing [foundation and porting decisions](DECISIONS.md), with no new runtime or implementation commitment.
+Decision, 2026-12-18. Retain Rust for Applecider's cross-platform Nostr library and SDK. Evaluate relay-server language separately if serving becomes project scope. This records rationale for existing [foundation and porting decisions](DECISIONS.md), with no new runtime or implementation commitment.
 
 Goal remains fast, reliable native, mobile and browser clients. Rust combines native performance, explicit resource ownership and compile-time checks for asynchronous lifetimes. Industry popularity alone provides insufficient justification.
 
