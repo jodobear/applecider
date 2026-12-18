@@ -146,9 +146,6 @@ impl Filter {
   /// `limit` does not affect matching. Relays apply it to stored history; this
   /// crate does not apply it locally.
   pub fn matches(&self, event: &Event) -> bool {
-    if self.unsupported_tag_key().is_some() {
-      return false;
-    }
     if self
       .ids
       .as_ref()
@@ -177,6 +174,13 @@ impl Filter {
       return false;
     }
 
+    self.tags.is_empty() || self.matches_tags(event)
+  }
+
+  fn matches_tags(&self, event: &Event) -> bool {
+    if self.unsupported_tag_key().is_some() {
+      return false;
+    }
     for (key, values) in self.tags.iter().filter(|(key, _)| key.starts_with('&')) {
       if values.is_empty() {
         continue;
