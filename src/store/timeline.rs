@@ -6,59 +6,73 @@ use std::collections::BTreeSet;
 
 // Only rows enter the tree. A seek key sorts before every verified ID at
 // its second, so inclusive upper bounds work even at u64::MAX.
-enum Key {
-  Before(u64),
-  Row(VerifiedEvent),
+enum Key<'a> {
+  Before(Option<&'a str>, u64),
+  All(VerifiedEvent),
+  Author(VerifiedEvent),
 }
 
-impl Key {
-  fn rank(&self) -> (Reverse<u64>, &str) {
+// Global rows sort first, followed by one contiguous range per author.
+// Seek keys borrow the caller's filter and are never stored.
+impl Key<'_> {
+  fn rank(&self) -> (Option<&str>, (Reverse<u64>, &str)) {
     match self {
-      Self::Before(t) => (Reverse(*t), ""),
-      Self::Row(row) => replacement_rank(row.as_event()),
+      Self::Before(author, t) => (*author, (Reverse(*t), "")),
+      Self::All(row) => (None, replacement_rank(row.as_event())),
+      Self::Author(row) => (
+        Some(&row.as_event().pubkey),
+        replacement_rank(row.as_event()),
+      ),
     }
   }
 }
 
-impl Ord for Key {
+impl Ord for Key<'_> {
   fn cmp(&self, other: &Self) -> Ordering {
     self.rank().cmp(&other.rank())
   }
 }
-impl PartialOrd for Key {
+impl PartialOrd for Key<'_> {
   fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
     Some(self.cmp(other))
   }
 }
-impl PartialEq for Key {
+impl PartialEq for Key<'_> {
   fn eq(&self, other: &Self) -> bool {
     self.cmp(other).is_eq()
   }
 }
-impl Eq for Key {}
+impl Eq for Key<'_> {}
 
 #[derive(Default)]
-pub(super) struct Index(BTreeSet<Key>);
+pub(super) struct Index(BTreeSet<Key<'static>>);
 
 impl Index {
   pub(super) fn add(&mut self, event: &VerifiedEvent) {
-    self.0.insert(Key::Row(event.clone()));
+    self.0.insert(Key::All(event.clone()));
+    self.0.insert(Key::Author(event.clone()));
   }
 
   pub(super) fn remove(&mut self, event: &VerifiedEvent) {
-    self.0.remove(&Key::Row(event.clone()));
+    self.0.remove(&Key::All(event.clone()));
+    self.0.remove(&Key::Author(event.clone()));
   }
 
-  fn window(&self, filter: &Filter) -> impl Iterator<Item = &VerifiedEvent> {
+  fn window<'a>(&'a self, filter: &'a Filter) -> impl Iterator<Item = &'a VerifiedEvent> {
+    let author = match filter.authors.as_deref() {
+      Some([author]) => Some(author.as_str()),
+      _ => None,
+    };
     let since = filter.since.unwrap_or(0);
-    self
-      .0
-      .range(Key::Before(filter.until.unwrap_or(u64::MAX))..)
-      .map(|key| match key {
-        Key::Row(row) => row,
-        Key::Before(_) => unreachable!("seek keys never enter the index"),
-      })
-      .take_while(move |row| row.as_event().created_at >= since)
+    let start = Key::Before(author, filter.until.unwrap_or(u64::MAX));
+    self.0.range(start..).map_while(move |key| {
+      let row = match key {
+        Key::All(row) => row,
+        Key::Author(row) if author == Some(row.as_event().pubkey.as_str()) => row,
+        _ => return None,
+      };
+      (row.as_event().created_at >= since).then_some(row)
+    })
   }
 }
 
@@ -100,14 +114,14 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::fixtures::{HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, verified};
+  use crate::fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, verified};
 
   #[test]
   fn time_window_seeks_before_all_ties_and_stops_at_the_lower_bound() {
-    let low = Key::Row(verified(LOW_42));
-    let high = Key::Row(verified(HIGH_42));
-    assert!(Key::Before(42) < low && low < high);
-    assert!(low == Key::Row(verified(LOW_42)) && low != high);
+    let low = Key::All(verified(LOW_42));
+    let high = Key::All(verified(HIGH_42));
+    assert!(Key::Before(None, 42) < low && low < high);
+    assert!(low == Key::All(verified(LOW_42)) && low != high);
 
     let mut store = EventStore::new();
     for row in [NOTE_60, HIGH_42, OLD_41, LOW_42] {
@@ -124,5 +138,27 @@ mod tests {
       .map(|row| row.as_event().created_at)
       .collect();
     assert_eq!(rows, [42, 42]);
+  }
+
+  #[test]
+  fn author_window_visits_only_that_author_and_releases_evicted_rows() {
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(3).unwrap());
+    for row in [HIGH_42, LOW_42, BOB_50, NOTE_60] {
+      store.insert(verified(row), None, NOW);
+    }
+    let filter = Filter {
+      authors: Some(vec![ALICE.to_owned()]),
+      until: Some(42),
+      ..Filter::default()
+    };
+    let expected = verified(LOW_42);
+    let mut window = store.by_time.window(&filter);
+    assert_eq!(window.next().unwrap().as_event().id, expected.as_event().id);
+    assert!(window.next().is_none());
+    let missing = Filter {
+      authors: Some(vec!["0".repeat(64)]),
+      ..Filter::default()
+    };
+    assert_eq!(store.by_time.window(&missing).count(), 0);
   }
 }

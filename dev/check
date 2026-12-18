@@ -24,7 +24,7 @@ run_check() {
     return 1
   fi
   case "$label" in
-    tests|doctests|focused|sdk|history|timeline)
+    tests|doctests|focused|sdk|history|timeline|window|convergence)
       awk '/^test result: ok\./ {passed += $4; ignored += $8}
            END {printf "%s passed=%d ignored=%d\n", name, passed, ignored; exit !passed}' name="$label" "$file" ||
         { echo "No tests passed. Check the filter and $file" >&2; return 1; } ;;
@@ -37,6 +37,8 @@ if [[ $# == 1 ]]; then
   run_check sdk cargo test --locked --test profile_trace -- sdk::
   run_check history cargo test --locked --lib -- sdk::history::
   run_check timeline cargo test --locked --test timeline
+  run_check window cargo test --locked --lib -- store::timeline::
+  run_check convergence cargo test --locked --test store_convergence -- bounded_store_matches_policy_after_every_step
   exit
 fi
 

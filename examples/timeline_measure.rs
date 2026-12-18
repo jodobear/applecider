@@ -83,7 +83,7 @@ fn measure_store(input: &str, rounds: usize) {
     ..Filter::default()
   };
   let mut bursts = Vec::new();
-  for chunk in rest.chunks_exact(64) {
+  for chunk in rest.as_chunks::<64>().0 {
     let start = Instant::now();
     for row in chunk {
       assert!(store.insert(row.clone(), None, 1_800_000_000).stored);

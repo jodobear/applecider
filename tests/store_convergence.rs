@@ -175,6 +175,22 @@ impl Model {
         .map(|e| &e.as_event().id)
         .eq(rows.iter().map(|e| &e.id))
     );
+    for author in [
+      fixtures::ALICE,
+      raw(6).pubkey.as_str(),
+      raw(8).pubkey.as_str(),
+    ] {
+      let filter = applecider::Filter {
+        authors: Some(vec![author.to_owned()]),
+        ..Default::default()
+      };
+      let page = store.timeline(&filter, Capacity::new(capacity).unwrap());
+      let expected = rows
+        .iter()
+        .filter(|row| row.pubkey == author)
+        .map(|row| &row.id);
+      assert!(page.events.iter().map(|e| &e.as_event().id).eq(expected));
+    }
     for index in 0..STATE_EVENTS.len() {
       let row = self.rows.iter().find(|(id, _)| *id == index);
       assert_eq!(
