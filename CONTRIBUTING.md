@@ -24,9 +24,19 @@ Soft budget of **200 added handwritten Rust lines per commit**, including tests.
 
 ## PR format
 
-- Use a Conventional Commit-style title: `type(scope): imperative summary`, e.g. `fix(relay): preserve cancellation cleanup`.
-- Write the body in short bullet points, usually 3–5 total. Lead with the concrete problem and resulting behavior. Cover changes, validation and material limits; omit empty sections.
-- Report meaningful checks and observed results, including skipped checks or known failures. Explain breaking changes and caller migration where relevant. Skip work diaries, procedural checklists and repeated implementation detail.
+Use the Conventional Commit title format `type(scope): imperative summary`, for example `fix(relay): preserve cancellation cleanup`.
+
+Use the [PR template](.github/pull_request_template.md) even when a CLI or agent supplies the body. Aim for 3–5 short bullets across these headings.
+
+- **What** describes the change callers or contributors will see. Flag breaking changes and explain how to migrate.
+- **Why** names the problem and who it affects.
+- **How** explains the key decision and any remaining limits.
+- **How to test** gives a runnable command or manual steps. State the expected behavior and what you observed. Mention relevant failures and skipped checks.
+
+For trivial changes, combine sections and drop empty headings. Keep the reason and a way to verify the change.
+
+### Evidence and links
+
 - Include relevant diagrams and performance charts directly in the body using GitHub-compatible Mermaid or hosted images. Do not leave visual evidence only in chat or reference local image paths. Label units, measured revision, sample scope and material uncertainty; keep PR-head results separate from later reruns.
 - Link extended evidence or place it in collapsed details. Add review focus only when it helps assess a risky change.
 - Link relevant issues. Use `Refs #42` for partial work; use `Closes #42` only when merge satisfies all remaining acceptance criteria. Keep issues open while work remains. Record decisions/blockers there, skip repeated commit/status comments.
