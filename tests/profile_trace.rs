@@ -722,3 +722,6 @@ async fn reconnect_retains_immediate_pool_shutdown_error() {
   ));
   assert!(remote.reqs.try_recv().is_err());
 }
+
+#[path = "profile_trace/sdk.rs"]
+mod sdk;
