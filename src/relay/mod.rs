@@ -105,3 +105,5 @@ pub use protocol::{
   ReqEvent, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket, decode_client_message,
   decode_relay_message, decode_relay_message_with_metadata,
 };
+
+mod wire;
