@@ -47,7 +47,7 @@ impl applecider::relay::ParentSignal for Parent {
 #[derive(Clone)]
 struct ManualSocket {
   replies: broadcast::Sender<RelayEvent<Parent>>,
-  reqs: mpsc::UnboundedSender<String>,
+  reqs: mpsc::UnboundedSender<(String, Vec<Filter>)>,
   closed: Arc<Mutex<Vec<String>>>,
   fail_next: Arc<AtomicBool>,
 }
@@ -63,7 +63,7 @@ impl TypedRelaySocket for ManualSocket {
   fn send_req(
     &self,
     id: String,
-    _: Vec<Filter>,
+    filters: Vec<Filter>,
     _: ReqMode,
     mut cleanup: applecider::streams::SendCleanup,
   ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
@@ -71,7 +71,7 @@ impl TypedRelaySocket for ManualSocket {
       return Box::pin(async { Err(ReqAdmissionError::Transport(SendError::NotOpen)) });
     }
     cleanup.arm();
-    let _ = self.reqs.send(id);
+    let _ = self.reqs.send((id, filters));
     Box::pin(async move { Ok(cleanup) })
   }
 
@@ -113,7 +113,7 @@ impl RelayFactory for ManualFactory {
 /// The test's end of one scripted relay.
 struct Remote {
   replies: broadcast::Sender<RelayEvent<Parent>>,
-  reqs: mpsc::UnboundedReceiver<String>,
+  reqs: mpsc::UnboundedReceiver<(String, Vec<Filter>)>,
   closed: Arc<Mutex<Vec<String>>>,
   sub: String,
   fail_next: Arc<AtomicBool>,
@@ -121,11 +121,13 @@ struct Remote {
 
 impl Remote {
   /// Waits for the next REQ and answers it from now on.
-  async fn accept(&mut self) {
-    self.sub = tokio::time::timeout(Duration::from_secs(30), self.reqs.recv())
+  async fn accept(&mut self) -> Vec<Filter> {
+    let (id, filters) = tokio::time::timeout(Duration::from_secs(30), self.reqs.recv())
       .await
       .expect("scripted relay never received REQ")
       .expect("REQ sender closed");
+    self.sub = id;
+    filters
   }
 
   fn send(&self, event: Event) {
@@ -160,10 +162,18 @@ fn relays(urls: &[&str]) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
 }
 
 fn relays_with(urls: &[&str], config: PoolConfig) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+  buffered_relays(urls, config, 16)
+}
+
+fn buffered_relays(
+  urls: &[&str],
+  config: PoolConfig,
+  capacity: usize,
+) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
   let mut sockets = HashMap::new();
   let mut remotes = Vec::new();
   for url in urls {
-    let (replies, _) = broadcast::channel(16);
+    let (replies, _) = broadcast::channel(capacity);
     let (reqs_tx, reqs) = mpsc::unbounded_channel();
     let closed = Arc::new(Mutex::new(Vec::new()));
     let fail_next = Arc::new(AtomicBool::new(false));

@@ -252,3 +252,67 @@ async fn eose_with_a_refused_insert_keeps_the_prior_revision() {
   })
   .await
 }
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1]);
+    let r = &mut remote[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(2).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let mut old = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    r.send(event(OLD_41));
+    r.eose();
+    while !old.report().is_complete() {
+      old.changed().await.unwrap();
+    }
+    r.disconnect();
+    while old.changed().await.is_ok() {}
+    assert!(matches!(old.report().end, Some(FetchEnd::Failed(_))));
+    assert!(r.reqs.try_recv().is_err());
+    let retired = r.sub.clone();
+    let mut fresh = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    assert_ne!(retired, r.sub);
+    let active = std::mem::replace(&mut r.sub, retired);
+    r.send(event(BROKEN_43));
+    r.sub = active;
+    r.send(event(LOW_42));
+    r.eose();
+    while !fresh.report().is_complete() {
+      fresh.changed().await.unwrap();
+    }
+    assert_eq!(fresh.report().accepted, 1);
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert_eq!(store.len(), 2);
+    assert!(store.get(&id(BROKEN_43)).is_none());
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_read_and_shutdown_make_progress_during_a_burst() {
+  bounded_trace(async {
+    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 1024);
+    let r = &mut remote[0];
+    let size = Capacity::new(1).unwrap();
+    let (client, driver) = Client::open(EventStore::new(), size, || NOW);
+    let task = tokio::spawn(driver);
+    let mut live = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    let note = event(OLD_41);
+    for _ in 0..1024 {
+      r.send(note.clone());
+    }
+    live.changed().await.unwrap();
+    let page = client.timeline(&alice_profiles(), size).await.unwrap();
+    assert_eq!(page.events[0].as_event().id, note.id);
+    assert!(live.report().accepted < 1024);
+    client.shutdown();
+    assert_eq!(task.await.unwrap().revision(), 1);
+    assert!(r.closed.lock().unwrap().contains(&r.sub));
+  })
+  .await
+}
