@@ -30,14 +30,6 @@ fn main() {
       .map(|row| row.as_event().id.clone())
       .collect::<Vec<_>>()
   };
-  let dense = Filter {
-    limit: Some(50),
-    ..all.clone()
-  };
-  let sparse = Filter {
-    authors: Some(vec![std::env::var("AUTHOR").unwrap()]),
-    ..dense.clone()
-  };
   let measure = |f: &Filter| {
     let expected = ids(f);
     let size = Capacity::new(50).unwrap();
@@ -50,22 +42,22 @@ fn main() {
     }
     json!({"ms": start.elapsed().as_secs_f64() * 1000., "ids": expected})
   };
-  let ordered = ids(&all);
-  let mut result = json!({
-    "import": import, "all": ordered, "dense": measure(&dense), "sparse": measure(&sparse)
-  });
-  if std::env::var_os("EXACT_IDS").is_some() {
-    // Take the same unsorted IDs as the TS runner, outside timed work.
-    let selected = serde_json::from_str::<Vec<Event>>(&input)
-      .unwrap()
-      .into_iter()
-      .take(1024)
-      .map(|row| row.id)
-      .collect();
-    result["exact"] = measure(&Filter {
-      ids: Some(selected),
-      ..dense
-    });
+  let queries: Vec<(String, Filter)> = if std::env::args().nth(1).as_deref() == Some("--paired") {
+    serde_json::from_slice(&std::fs::read("queries.json").unwrap()).unwrap()
+  } else {
+    let dense = Filter {
+      limit: Some(50),
+      ..all.clone()
+    };
+    let sparse = Filter {
+      authors: Some(vec![std::env::var("AUTHOR").unwrap()]),
+      ..dense.clone()
+    };
+    vec![("dense".into(), dense), ("sparse".into(), sparse)]
+  };
+  let mut result = json!({"import": import, "all": ids(&all)});
+  for (name, filter) in queries {
+    result[name] = measure(&filter);
   }
   println!("{result}");
 }

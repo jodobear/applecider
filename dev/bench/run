@@ -7,6 +7,8 @@ for number in "$COUNT" "$PAIRS" "$ROUNDS"; do
   [[ $number =~ ^[1-9][0-9]*$ ]] || exit 2
 done
 (( COUNT <= 65536 )) || exit 2
+export MANY_AUTHORS=${MANY_AUTHORS:-0}
+[[ $MANY_AUTHORS == 0 || $MANY_AUTHORS == 1 ]] || exit 2
 work=$(mktemp -d "${TMPDIR:-/tmp}/applecider-bench.XXXXXXXX")
 echo "Logs $work"
 revision=6642bf3925e5cfdfd4e17174c094609c3f6d2517
@@ -23,7 +25,7 @@ cp "${CARGO_TARGET_DIR:-target}/release/examples/timeline_measure" "$work/measur
 {
   git rev-parse HEAD
   git status --short
-  echo "$revision $COUNT $PAIRS $ROUNDS"
+  echo "$revision $COUNT $PAIRS $ROUNDS MANY_AUTHORS=$MANY_AUTHORS"
   rustc -V
   node -v
   lscpu

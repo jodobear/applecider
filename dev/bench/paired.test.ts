@@ -4,6 +4,7 @@ import { appendFileSync, writeFileSync } from 'node:fs'
 import { it } from 'vitest'
 import { EventStore } from 'applesauce-core'
 import { initNostrWasm } from 'nostr-wasm'
+import type { Filter } from 'nostr-tools'
 
 const count = Number(process.env.COUNT)
 const rounds = Number(process.env.ROUNDS)
@@ -12,9 +13,10 @@ const pairs = Number(process.env.PAIRS)
 it('compares verified imports and matching ordered feed IDs', async () => {
   const wasm = await initNostrWasm()
   // Published test keys. Unique seconds avoid the known tie-order difference.
-  const keys = Array.from({length: 8}, (_, i) => {
+  const many = process.env.MANY_AUTHORS === '1'
+  const keys = Array.from({length: many ? count : 8}, (_, i) => {
     const key = new Uint8Array(32)
-    key[31] = i + 1
+    new DataView(key.buffer).setUint32(28, i + 1)
     return key
   })
   const rows = Array.from({length: count}, (_, i) => {
@@ -35,12 +37,28 @@ it('compares verified imports and matching ordered feed IDs', async () => {
   const sorted = [...rows].sort((a,b) => b.created_at - a.created_at)
   const subset = rows.slice(0, 1024)
   const selected = ids(subset)
-  const expected = {
+  // Unique timestamps let an independent sort settle every page.
+  const queries: Record<string, Filter> = {
+    dense: {kinds:[1],limit:50},
+    sparse: {kinds:[1],authors:[author],limit:50},
+    exact: {kinds:[1],ids:selected,limit:50}
+  }
+  const expected: Record<string, string[]> = {
     all: ids(sorted),
     exact: ids(subset.sort((a,b) => b.created_at - a.created_at).slice(0, 50)),
     dense: ids(sorted.slice(0, 50)),
     sparse: ids(sorted.filter(e => e.pubkey === author).slice(0, 50))
   }
+  if (many) {
+    const authors = rows.slice(0, 1024).map(e => e.pubkey)
+    assert.equal(new Set(authors).size, authors.length)
+    queries.group = {kinds:[1], authors, limit:50}
+    queries.absent = {kinds:[1], authors, '#t':['rare'], limit:50}
+    // Each author wrote exactly one event, all without tags.
+    expected.group = expected.exact
+    expected.absent = []
+  }
+  writeFileSync('queries.json', JSON.stringify(Object.entries(queries)))
   const verifyEvent = event => {
     try { wasm.verifyEvent(event); return true } catch { return false }
   }
@@ -66,23 +84,22 @@ it('compares verified imports and matching ordered feed IDs', async () => {
         }
         return performance.now() - start
       }
-      const ts = {
-        import: elapsed,
-        dense: read({kinds:[1],limit:50}, expected.dense),
-        sparse: read({kinds:[1],authors:[author],limit:50}, expected.sparse),
-        exact: read({kinds:[1],ids:selected,limit:50}, expected.exact)
-      }
-      const result = JSON.parse(execFileSync('./measure', {
-        encoding: 'utf8', maxBuffer: 8 << 20, env: {...process.env, AUTHOR: author, EXACT_IDS: "1"}
+      const ts: Record<string, number> = {import: elapsed}
+      for (const [key, filter] of Object.entries(queries)) ts[key] = read(filter, expected[key])
+      const result = JSON.parse(execFileSync('./measure', ['--paired'], {
+        encoding: 'utf8', maxBuffer: 8 << 20
       }))
       assert.deepEqual(result.all, expected.all)
-      for (const key of ['dense','sparse','exact']) assert.deepEqual(result[key].ids, expected[key])
+      const rust: Record<string, number> = {import: result.import}
+      for (const key of Object.keys(queries)) {
+        assert.deepEqual(result[key].ids, expected[key])
+        rust[key] = result[key].ms
+      }
       if (i < 0) continue
-      const rust = { import: result.import, dense: result.dense.ms, sparse: result.sparse.ms, exact: result.exact.ms }
       appendFileSync('samples.jsonl', JSON.stringify({mode, i, ts, rust}) + '\n')
       samples.push({ts, rust})
     }
-    for (const key of ['import','dense','sparse','exact']) {
+    for (const key of ['import', ...Object.keys(queries)]) {
       const ratios = samples.map(s => s.ts[key] / s.rust[key]).sort((a,b) => a - b)
       const median = (ratios[(pairs-1)>>1] + ratios[pairs>>1]) / 2
       appendFileSync('summary.jsonl', JSON.stringify({mode, key, median, min:ratios[0], max:ratios.at(-1)}) + '\n')
