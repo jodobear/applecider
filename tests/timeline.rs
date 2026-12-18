@@ -87,3 +87,51 @@ fn timeline_matches_sorted_prefixes_at_every_size() {
     }
   }
 }
+
+#[test]
+fn inclusive_time_windows_keep_ties_and_reject_inverted_ranges() {
+  let mut store = EventStore::new();
+  let rows = [HIGH_42, NOTE_60, LOW_42, OLD_41, BOB_50, CAROL_NOTE_2100].map(verified);
+  for row in &rows {
+    store.insert(row.clone(), None, NOW);
+  }
+  for since in [None, Some(0), Some(42), Some(43), Some(u64::MAX)] {
+    for until in [None, Some(0), Some(41), Some(42), Some(u64::MAX)] {
+      for authors in [None, Some(vec![ALICE.to_owned()]), Some(vec![])] {
+        let f = Filter {
+          since,
+          until,
+          authors,
+          ..Filter::default()
+        };
+        let mut expected: Vec<_> = rows
+          .iter()
+          .map(|r| r.as_event())
+          .filter(|r| f.matches(r))
+          .collect();
+        expected.sort_by_key(|r| (std::cmp::Reverse(r.created_at), &r.id));
+        for size in [1, 2, usize::MAX] {
+          assert!(
+            ids(&store, &f, size)
+              .iter()
+              .eq(expected.iter().take(size).map(|r| &r.id))
+          );
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn shrinking_a_populated_store_removes_every_evicted_row_from_history() {
+  let mut store = EventStore::new();
+  for json in [OLD_41, HIGH_42, LOW_42, BOB_50] {
+    store.insert(verified(json), None, NOW);
+  }
+  let mut store = store.with_event_capacity(Capacity::new(2).unwrap());
+  store.insert(verified(NOTE_60), None, NOW);
+  assert_eq!(
+    ids(&store, &Filter::default(), 10),
+    [id(NOTE_60), id(BOB_50)]
+  );
+}

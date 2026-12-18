@@ -162,6 +162,19 @@ impl Model {
       (self.rows.len(), self.revision)
     );
     assert!(store.len() <= capacity);
+    // Compare every retained version against a full sort after each step,
+    // including dropped inserts, new sightings and evictions.
+    let mut rows: Vec<_> = self.rows.iter().map(|(i, _)| raw(*i)).collect();
+    rows.sort_by_key(|row| (std::cmp::Reverse(row.created_at), &row.id));
+    let page = store.timeline(&Default::default(), Capacity::new(capacity).unwrap());
+    assert_eq!(page.revision, self.revision);
+    assert!(
+      page
+        .events
+        .iter()
+        .map(|e| &e.as_event().id)
+        .eq(rows.iter().map(|e| &e.id))
+    );
     for index in 0..STATE_EVENTS.len() {
       let row = self.rows.iter().find(|(id, _)| *id == index);
       assert_eq!(
