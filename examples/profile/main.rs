@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, BufRead, BufReader, Write};
 use std::pin::pin;
 use std::process::ExitCode;
@@ -47,11 +48,12 @@ options:
                    default 0)
 
 pubkey is lowercase hex. Exits with 1 for bad arguments, a bad relay URL or
-an unreadable file. fetch and follow exit with 2 unless every relay finished:
+an unreadable file, a signal-handler failure or a pool driver failure.
+fetch and follow exit with 2 unless every relay finished:
 for fetch, the relay sent all its stored events; for follow, it did that and
 its subscription was still open at the end. If the reader of stdout goes
 away, for example with | head, the command stops quietly at its next write
-and exits with 0; follow writes only when the profile changes.";
+and exits with 0 after clean shutdown; follow writes only when the profile changes.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -171,13 +173,28 @@ async fn main() -> ExitCode {
   }
   match args.command {
     Command::Read => exit_code(print_profile(&store, &args.pubkey).map(|()| true)),
-    Command::Fetch | Command::Follow => online(&args, store, watch).await,
+    Command::Fetch | Command::Follow => {
+      online(
+        &args,
+        store,
+        watch,
+        tokio::signal::ctrl_c(),
+        tokio::signal::ctrl_c(),
+      )
+      .await
+    }
   }
 }
 
 /// Runs a fetch or follow. The host owns the pool driver: it spawns it, stops
 /// the pool when the work ends and waits for the driver to finish.
-async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView>) -> ExitCode {
+async fn online(
+  args: &Args,
+  mut store: EventStore,
+  watch: BoxStream<ProfileView>,
+  interrupt: impl Future<Output = io::Result<()>>,
+  closing_interrupt: impl Future<Output = io::Result<()>>,
+) -> ExitCode {
   let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default())
     .expect("the default pool config is valid");
   let driver = tokio::spawn(driver);
@@ -187,11 +204,19 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       kinds: Some(vec![0]),
       ..Filter::default()
     }];
+    let mut signal_error = None;
+    // Client stop futures carry no result. Keep a handler failure in the host
+    // while completing stop so accepted data and request cleanup are retained.
+    let stop = async {
+      match interrupt.await {
+        Ok(()) => eprintln!("interrupted"),
+        Err(error) => signal_error = Some(error),
+      }
+    };
     let reports = if args.command == Command::Fetch {
-      let stop = interrupted();
       Ok(fetch_into(&mut store, &relays, &filters, args.timeout, now(), stop).await)
     } else {
-      follow(&mut store, &relays, &filters, args, watch).await
+      follow(&mut store, &relays, &filters, args, watch, stop).await
     };
     let written = reports.and_then(|reports| {
       print_profile(&store, &args.pubkey)?;
@@ -200,21 +225,53 @@ async fn online(args: &Args, mut store: EventStore, watch: BoxStream<ProfileView
       }
       Ok(reports.iter().all(RelayFetch::is_complete))
     });
-    exit_code(written)
+    let code = exit_code(written);
+    if let Some(error) = signal_error {
+      eprintln!("cannot listen for Ctrl-C: {error}");
+      ExitCode::from(1)
+    } else {
+      code
+    }
   } else {
     ExitCode::from(1)
   };
 
+  shutdown(&pool, driver, code, closing_interrupt).await
+}
+
+/// Stops the pool and joins its driver even after another interrupt.
+/// Signal or driver failure overrides a successful or incomplete work result.
+async fn shutdown<F: RelayFactory>(
+  pool: &RelayPool<F>,
+  mut driver: tokio::task::JoinHandle<Result<(), rustic_applesauce::relay::PoolDriverError>>,
+  mut code: ExitCode,
+  interrupt: impl Future<Output = io::Result<()>>,
+) -> ExitCode {
   pool.shutdown();
-  tokio::select! {
-    joined = driver => match joined {
-      Ok(Ok(())) => {}
-      Ok(Err(error)) => eprintln!("pool driver: {error}"),
-      Err(error) => eprintln!("pool driver task: {error}"),
+  let joined = tokio::select! {
+    joined = &mut driver => joined,
+    signal = interrupt => {
+      match signal {
+        Ok(()) => eprintln!("interrupted while closing relays"),
+        Err(error) => {
+          eprintln!("cannot listen for Ctrl-C while closing relays: {error}");
+          code = ExitCode::from(1);
+        }
+      }
+      driver.await
     },
-    Ok(()) = tokio::signal::ctrl_c() => eprintln!("interrupted while closing relays"),
+  };
+  match joined {
+    Ok(Ok(())) => code,
+    Ok(Err(error)) => {
+      eprintln!("pool driver: {error}");
+      ExitCode::from(1)
+    }
+    Err(error) => {
+      eprintln!("pool driver task: {error}");
+      ExitCode::from(1)
+    }
   }
-  code
 }
 
 /// Looks up each `--relay` argument in `pool`, asking a repeated relay once.
@@ -257,6 +314,7 @@ async fn follow<S: TypedRelaySocket>(
   filters: &[Filter],
   args: &Args,
   mut watch: BoxStream<ProfileView>,
+  stop: impl Future<Output = ()>,
 ) -> io::Result<Vec<RelayFetch<FetchError<S>>>> {
   let seconds = args.seconds;
   let stop = async move {
@@ -267,7 +325,7 @@ async fn follow<S: TypedRelaySocket>(
       }
     };
     tokio::select! {
-      () = interrupted() => {}
+      () = stop => {}
       () = deadline => {}
     }
   };
@@ -284,14 +342,6 @@ async fn follow<S: TypedRelaySocket>(
         emit(&profile_json(&args.pubkey, view.current.as_ref(), None))?;
       }
     }
-  }
-}
-
-/// Completes on the first Ctrl-C, or never if the handler cannot be installed.
-async fn interrupted() {
-  match tokio::signal::ctrl_c().await {
-    Ok(()) => eprintln!("interrupted"),
-    Err(_) => std::future::pending().await,
   }
 }
 
@@ -473,6 +523,188 @@ mod tests {
   use rustic_applesauce::streams::Driver;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+
+  use futures_util::FutureExt;
+  use std::sync::{Mutex, atomic::AtomicBool};
+  use tokio::sync::oneshot;
+
+  struct GatedFactory {
+    gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    fail: bool,
+  }
+
+  impl RelayFactory for GatedFactory {
+    type Socket = <WebSocketRelayFactory as RelayFactory>::Socket;
+    type Error = <WebSocketRelayFactory as RelayFactory>::Error;
+
+    fn create(
+      &self,
+      identity: &RelayIdentity,
+      config: &PoolConfig,
+    ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
+      let (relay, driver) = WebSocketRelayFactory.create(identity, config)?;
+      let (reached, release) = self.gate.lock().unwrap().take().expect("one idle relay");
+      let fail = self.fail;
+      Ok((
+        relay,
+        Box::pin(async move {
+          let result = driver.await;
+          reached.send(()).unwrap();
+          release.await.unwrap();
+          if fail {
+            Err(rustic_applesauce::streams::DriverError(
+              "gated driver failed".into(),
+            ))
+          } else {
+            result
+          }
+        }),
+      ))
+    }
+  }
+
+  async fn gated_shutdown(code: ExitCode, fail: bool, signal_result: io::Result<()>) -> ExitCode {
+    let (reached, observed) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let (pool, driver) = RelayPool::new(
+      GatedFactory {
+        gate: Mutex::new(Some((reached, gate))),
+        fail,
+      },
+      PoolConfig::default(),
+    )
+    .unwrap();
+    pool.relay("ws://127.0.0.1:1/").unwrap();
+    let driver = tokio::spawn(driver);
+    let (second, interrupted) = oneshot::channel();
+    let consumed = Arc::new(AtomicBool::new(false));
+    let signal = async {
+      interrupted.await.unwrap();
+      consumed.store(true, Ordering::SeqCst);
+      signal_result
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+      let mut closing = pin!(shutdown(&pool, driver, code, signal));
+      assert!(closing.as_mut().now_or_never().is_none());
+      observed.await.unwrap();
+      second.send(()).unwrap();
+      let after_interrupt = closing.as_mut().now_or_never();
+      assert!(consumed.load(Ordering::SeqCst));
+      assert!(
+        after_interrupt.is_none(),
+        "second interrupt returned before driver joined"
+      );
+      release.send(()).unwrap();
+      closing.await
+    })
+    .await
+    .expect("shutdown test must finish")
+  }
+
+  #[tokio::test]
+  async fn shutdown_waits_through_second_interrupt() {
+    assert_eq!(
+      gated_shutdown(ExitCode::SUCCESS, false, Ok(())).await,
+      ExitCode::SUCCESS
+    );
+  }
+
+  #[tokio::test]
+  async fn clean_shutdown_preserves_work_status_and_driver_failure_overrides_it() {
+    for code in [ExitCode::SUCCESS, ExitCode::from(2)] {
+      assert_eq!(gated_shutdown(code, false, Ok(())).await, code);
+      assert_eq!(gated_shutdown(code, true, Ok(())).await, ExitCode::from(1));
+    }
+    let broken_pipe = exit_code(Err(io::ErrorKind::BrokenPipe.into()));
+    assert_eq!(
+      gated_shutdown(broken_pipe, false, Ok(())).await,
+      ExitCode::SUCCESS
+    );
+    assert_eq!(
+      gated_shutdown(broken_pipe, true, Ok(())).await,
+      ExitCode::from(1)
+    );
+  }
+
+  #[tokio::test]
+  async fn closing_signal_failure_still_joins_and_overrides_work_status() {
+    for code in [ExitCode::SUCCESS, ExitCode::from(2)] {
+      assert_eq!(
+        gated_shutdown(
+          code,
+          false,
+          Err(io::Error::other("injected closing signal failure"))
+        )
+        .await,
+        ExitCode::from(1)
+      );
+    }
+  }
+
+  #[tokio::test]
+  async fn driver_task_panic_overrides_work_status() {
+    for code in [ExitCode::SUCCESS, ExitCode::from(2)] {
+      let (pool, driver) = RelayPool::new(WebSocketRelayFactory, PoolConfig::default()).unwrap();
+      let driver = tokio::spawn(async move {
+        driver.await.unwrap();
+        panic!("injected driver task panic");
+      });
+      let code = tokio::time::timeout(
+        Duration::from_secs(5),
+        shutdown(&pool, driver, code, std::future::pending()),
+      )
+      .await
+      .expect("panicked driver must be joined");
+      assert_eq!(code, ExitCode::from(1));
+    }
+  }
+
+  #[tokio::test]
+  async fn initial_signal_failure_stops_fetch_and_follow_then_joins() {
+    for command in ["fetch", "follow"] {
+      let args = args(&format!("{command} {ALICE} --relay=ws://127.0.0.1:1/")).unwrap();
+      let mut store = EventStore::new();
+      let watch = store.watch_profile(ALICE).unwrap();
+      // Both library paths poll stop first. A ready handler failure ends the
+      // operation before the idle relay can acquire any connection demand.
+      let code = tokio::time::timeout(
+        Duration::from_secs(5),
+        online(
+          &args,
+          store,
+          watch,
+          std::future::ready(Err(io::Error::other("injected initial signal failure"))),
+          std::future::pending(),
+        ),
+      )
+      .await
+      .expect("failed signal installation must stop online work and join");
+      assert_eq!(code, ExitCode::from(1));
+    }
+  }
+
+  #[tokio::test]
+  async fn invalid_relay_online_path_still_shuts_down() {
+    let args = args(&format!(
+      "fetch {ALICE} --relay=wss://user:dummy@relay.example/"
+    ))
+    .unwrap();
+    let mut store = EventStore::new();
+    let watch = store.watch_profile(ALICE).unwrap();
+    let code = tokio::time::timeout(
+      Duration::from_secs(5),
+      online(
+        &args,
+        store,
+        watch,
+        std::future::pending(),
+        std::future::pending(),
+      ),
+    )
+    .await
+    .expect("invalid relay must stop online work and join");
+    assert_eq!(code, ExitCode::from(1));
+  }
 
   fn args(line: &str) -> Result<Args, String> {
     parse_args(line.split_whitespace().map(str::to_owned))
