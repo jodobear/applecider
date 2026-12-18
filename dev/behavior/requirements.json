@@ -1,0 +1,242 @@
+[
+  {
+    "id": "app-read-import",
+    "phase": "F",
+    "behavior": "Offline import yields verified profile JSON.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "read_import"
+  },
+  {
+    "id": "app-fetch-success",
+    "phase": "F",
+    "behavior": "Finite fetch returns profile and completion report.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "fetch_success"
+  },
+  {
+    "id": "app-partial-timeout",
+    "phase": "F",
+    "behavior": "Timeout retains verified partial profile and reports incompleteness.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "partial_timeout"
+  },
+  {
+    "id": "app-follow-update-after-eose",
+    "phase": "F",
+    "behavior": "Live process keeps delivering after EOSE.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "follow_update_after_eose"
+  },
+  {
+    "id": "app-ctrl-c",
+    "phase": "F",
+    "behavior": "Interrupt closes relay demand and reports incomplete result.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "ctrl_c"
+  },
+  {
+    "id": "app-credentials-rejected-without-connection",
+    "phase": "F",
+    "behavior": "Credential-bearing relay input opens no connection or secret diagnostic.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "credentials_rejected_without_connection"
+  },
+  {
+    "id": "app-closed-stdout",
+    "phase": "F",
+    "behavior": "Closed stdout ends process and releases relay demand.",
+    "kind": "native",
+    "suite": "profile_cli",
+    "test": "closed_stdout"
+  },
+  {
+    "id": "sdk-shared-refresh",
+    "phase": "E",
+    "behavior": "Public SDK shares live feed during partial refresh; final reader releases demand.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::shared_follow_survives_partial_refresh_and_releases_last_reader"
+  },
+  {
+    "id": "sdk-shutdown",
+    "phase": "E",
+    "behavior": "Bounded admission cannot block host shutdown.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::admission_is_bounded_and_shutdown_bypasses_the_queue"
+  },
+  {
+    "id": "sdk-cancel-refresh",
+    "phase": "E",
+    "behavior": "Cancelled refresh retains verified data and rejects late frames.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::cancelling_a_refresh_keeps_verified_data_and_rejects_late_frames"
+  },
+  {
+    "id": "sdk-refused-eose",
+    "phase": "E",
+    "behavior": "Refused insert then EOSE reports loss without advancing local revision.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::eose_with_a_refused_insert_keeps_the_prior_revision"
+  },
+  {
+    "id": "sdk-reconnect",
+    "phase": "E",
+    "behavior": "Reconnect remains explicit; retired frames cannot repair current gap.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap"
+  },
+  {
+    "id": "sdk-burst-progress",
+    "phase": "E",
+    "behavior": "Local reads and shutdown progress during relay burst.",
+    "kind": "native",
+    "suite": "profile_trace",
+    "test": "sdk::local_read_and_shutdown_make_progress_during_a_burst"
+  },
+  {
+    "id": "verified-partial-read",
+    "phase": "E",
+    "behavior": "Only verified matching events gain provenance; rejected frames counted; partial results retained.",
+    "kind": "native",
+    "suite": "verified_fetch",
+    "test": "fetch_credits_verified_matching_copies_counts_rejections_and_keeps_partial_results"
+  },
+  {
+    "id": "timeline-order",
+    "phase": "E",
+    "behavior": "Filter precedes limit; equal timestamps use stable event ID order.",
+    "kind": "native",
+    "suite": "timeline",
+    "test": "timeline_filters_before_limiting_and_breaks_ties_by_id"
+  },
+  {
+    "id": "publish-immediate-ok",
+    "phase": "E",
+    "behavior": "Immediate relay OK reaches initiating publisher.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "immediate_ok_reaches_the_publisher"
+  },
+  {
+    "id": "publish-rejection",
+    "phase": "E",
+    "behavior": "Extended relay OK reports rejection to publisher.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "extended_ok_reports_publish_rejection"
+  },
+  {
+    "id": "publish-unknown-disconnect",
+    "phase": "E",
+    "behavior": "Admitted publication remains unknown after peer disconnect.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "admitted_publication_stays_indeterminate_after_clean_peer_end"
+  },
+  {
+    "id": "publish-unknown-flush",
+    "phase": "E",
+    "behavior": "Failed flush after EVENT remains unknown.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "failed_flush_after_event_is_indeterminate"
+  },
+  {
+    "id": "publish-explicit-retry",
+    "phase": "E",
+    "behavior": "Pool replays failed flush only under caller retry policy.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "pooled_flush_failure_replays_only_under_explicit_policy"
+  },
+  {
+    "id": "request-deadline",
+    "phase": "E",
+    "behavior": "Deadline closes admitted request; unpolled request acquires no demand.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "request_timeout_cleans_admitted_request_and_unpolled_requests_stay_silent"
+  },
+  {
+    "id": "request-cancel-sibling",
+    "phase": "E",
+    "behavior": "Cancellation closes own subscription while sibling continues.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "pooled_cancellation_closes_only_cancelled_subscription"
+  },
+  {
+    "id": "live-connect-failure",
+    "phase": "E",
+    "behavior": "Live subscription reports immediate connection failure.",
+    "kind": "native",
+    "suite": "relay_replies",
+    "test": "live_subscription_reports_an_immediate_connect_failure"
+  },
+  {
+    "id": "required-live-feed-scale",
+    "phase": "E",
+    "behavior": "Comparable live feed latency, queue delay, memory and verification cost at all roadmap scales.",
+    "kind": "pending",
+    "next": "Run paired dense/sparse 512, 8192, 65536 workloads; retain both TS verification modes."
+  },
+  {
+    "id": "required-external-cli",
+    "phase": "F",
+    "behavior": "External nak-style client uses public SDK with machine-readable outcomes.",
+    "kind": "pending",
+    "next": "Replay separate public client; internal profile example does not establish external CLI completion."
+  },
+  {
+    "id": "required-durable-publication",
+    "phase": "G",
+    "behavior": "Durable authorized scheduled publication survives crashes without unauthorized retry.",
+    "kind": "pending",
+    "next": "Add host outbox process regressions: claims, permission recheck, pre-send persistence, crash before send/after acceptance, mixed outcomes."
+  },
+  {
+    "id": "required-grant-isolation",
+    "phase": "H",
+    "behavior": "Two grants isolate cache, queued delivery, diagnostics and revocation.",
+    "kind": "pending",
+    "next": "Replay separate host grants under revoke/reopen, late frames, eviction and stale rank history."
+  },
+  {
+    "id": "required-host-lifecycle",
+    "phase": "I",
+    "behavior": "TUI and native host preserve live feed through suspend, reconnect and close.",
+    "kind": "pending",
+    "next": "Run target builds and real host lifecycle regressions in owning clients."
+  },
+  {
+    "id": "excluded-react-hooks",
+    "phase": "later",
+    "behavior": "SDK does not own framework-specific rendering hooks.",
+    "kind": "out-of-scope",
+    "next": "Preserve host-owned rendering decision in docs/PRODUCT.md."
+  },
+  {
+    "id": "excluded-payments",
+    "phase": "later",
+    "behavior": "Payments remain outside selected first applications.",
+    "kind": "out-of-scope",
+    "next": "Revisit only with selected authorized payment caller and interoperability fixtures."
+  },
+  {
+    "id": "required-persistent-store",
+    "phase": "later",
+    "behavior": "Persistent store preserves retained events and rank memory across restart.",
+    "kind": "pending",
+    "next": "Select persistence contract, then add restart regressions; sqlite package naming is not runtime evidence."
+  }
+]
