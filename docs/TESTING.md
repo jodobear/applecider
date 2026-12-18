@@ -2,6 +2,27 @@
 
 [Contributing](../CONTRIBUTING.md#checks) defines required checks, including when to run cargo-mutants and what to do with proptest failures.
 
+## Behavior across implementations
+
+For a port, replacement or host change, pick the applicable cases below. Compare caller results and side effects against the pinned source or last working revision. Keep a deterministic fixture and nearby passing control for every confirmed regression. Record intentional differences in the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities).
+
+| Risk | Probe |
+|---|---|
+| Numeric conversion | Feed raw JSON for `kind`, `created_at` and filter `limit`. Compare `1`, `1.0`, fractions, negatives, field bounds, 2^53 and 2^53+1. Check rejection or exact round-trip before JS rounding. Exercise 32-bit WASM and native `usize` limits. |
+| Defaults | Separate absent, `null`, empty string, empty list and zero. Check empty content, empty tag values, `#e: []`, `until=0` and `limit=0`. JS `||` can replace values that Rust `unwrap_or` preserves. |
+| Event bytes | Compare escaping, Unicode, duplicate fields, computed ID and signature outcome through import and relay decoding. See [lesson 47](NOSTR-FIELD-GUIDE.md#47-id-serialization-follows-the-verifiers-escaping). |
+| Ordering | Permute same-second events, duplicates across relays and page caps. Check IDs, source evidence and remaining gaps. |
+| Ambient inputs | Pin clock, time zone and environment. Change them across a wait. Specify when the operation captures each value. |
+| Cancellation and cleanup | Pair admission with release and state changes with stopping in-flight work. Cancel before and after admission, drop one reader then the last, reconnect and inject late frames. Check sibling progress, CLOSE, queued callbacks and driver shutdown. |
+| Host responsiveness | During a verification burst, measure timer, input and cancellation delays on the async executor or browser main thread. A native pass cannot establish browser responsiveness. |
+| Missing behavior | Trace each public entry point through I/O, callbacks, errors and completion. Replay existing caller tests unchanged and account for omitted behavior explicitly. |
+
+## Downstream replay
+
+Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. Start with the headless timeline. Add CLI, development relay and Uzel as each gains an executable consumer suite. The application owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
+
+Use the application's documented checks and `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA` where available. Verify Cargo selected the candidate, keep the app pin intact and fail empty selections. Record both revisions, counts, failures and skipped cases. Publish only non-sensitive summaries. A missing run stays unverified. For a planned break, preserve the before result and replay the reviewed caller migration against the candidate.
+
 ## Concurrent reads
 
 Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.

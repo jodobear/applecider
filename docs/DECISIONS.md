@@ -43,7 +43,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | 22 | App network policy applies to every route, including discovered hints. | Discovery grants no connection authority. |
 | 23 | Account-scoped decrypted state; private persistence explicit. | Plaintext stays outside public queries/caches/exports. |
 | 24 | Custom reactive models use same public tools as built-ins. | One projection serves snapshot and watch. |
-| 25 | Preserve relevant TypeScript behavior with fixtures; document intentional deviations. | Protocol knowledge survives Rust API changes. |
+| 25 | [Check TypeScript semantics](TESTING.md#behavior-across-implementations) with fixtures. Record [coverage and deliberate differences](NOSTR-FIELD-GUIDE.md#applesauce-capabilities). | Protocol knowledge survives Rust API changes. |
 | 26 | Core-first end-to-end slices. First proposed slice fetches/watches one profile in minimal CLI. | Exercise whole path before expanding layers. |
 
 ## Profiles and store

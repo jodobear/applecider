@@ -16,7 +16,7 @@ Example: relay replies before initiating operation listens. Success means immedi
 
 ## PR scope
 
-One coherent review question per PR. Reproduce failure or identify inaccurate claim. Check existing implementation first. Follow [STYLE.md](STYLE.md) for Rust changes.
+One coherent review question per PR. Follow [incremental delivery](docs/PRODUCT.md#incremental-delivery). Reproduce failure or identify inaccurate claim. Check existing implementation first. Follow [STYLE.md](STYLE.md) for Rust changes.
 
 Keep implementation, regression tests and relevant docs together when establishing the same contract. Split changes independently reviewable, mergeable, revertible. Listener fix and immediate/delayed tests belong together across modules. Unrelated dependency change can ship separately.
 
@@ -54,6 +54,8 @@ Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-questio
 | Change | Required evidence |
 |---|---|
 | Prose/guidance | Verify claims, links, paths, commands. Compile changed Rust examples against actual crate. Prose alone needs no Rust build. |
+| Port or replacement | Use the [semantic checklist](docs/TESTING.md#behavior-across-implementations). Update affected [capabilities](docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities) with evidence. |
+| Change affecting an application | Run [downstream replay](docs/TESTING.md#downstream-replay) before merge, including changes to shared store, relay or SDK behavior. |
 | Performance | Repeat the same release workload on one machine. Report command, before/after timings and variability. Limit claims to what you measured. |
 | Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests prove nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. Commit any `.proptest-regressions` file a real failure wrote. |
 | Behavior in `src/store.rs` or `src/client.rs` | Also run `cargo mutants --file <file>` for each affected file. Add tests for surviving mutants that matter. |
@@ -63,6 +65,10 @@ Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-questio
 When baseline fails, compare against it. Report skipped checks, blockers, new failures. Compilation alone proves no runtime behavior.
 
 ## Review
+
+Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of the changed expectation before merge. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
+
+Trace each changed lifecycle through [cancellation and cleanup](docs/TESTING.md#behavior-across-implementations). After rebasing, check incoming fixes, callbacks and tests against the final diff. Repeat affected checks on the new tip.
 
 Make one simplification pass over whole PR. Prefer fresh reviewer. For trivial change or unavailable reviewer, self-review. Give reviewer outcome, relevant callers, one failure worth trying. For small docs PR, check accuracy and cut repetition.
 

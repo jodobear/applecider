@@ -1,6 +1,6 @@
 # Nostr field guide
 
-Protocol/porting cases for Applecider. [Architecture](ARCHITECTURE.md) owns current implementation limits; [decisions](DECISIONS.md) own agreed direction. Cases below supply counterexamples and test ideas, imply no shipped feature or release requirement.
+Protocol/porting cases for Applecider. [Architecture](ARCHITECTURE.md) owns current implementation limits; [decisions](DECISIONS.md) own agreed direction. The inventory links current evidence. Numbered cases supply counterexamples and test ideas. A proposed case alone establishes no shipped feature or release requirement.
 
 ## Evidence and scope
 
@@ -17,6 +17,31 @@ Historical probes ran selected TypeScript helper bodies, not full suite. Reporte
 | Publishing / accounts / private data | 17-20, 33-36, 44-46 |
 
 Signer permissions/revocation, encrypted-message interoperability, durable recovery, platform lifecycle need their own proofs. Relay administration, payments, full media storage outside first-profile scope.
+
+## Applesauce capabilities
+
+Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/README.md#packages) to spot omissions. Rows cover named behaviors only. **Ported** preserves the named behavior. **Partial** names a working subset and a gap. **Deviated** records a deliberate difference. **Deferred** awaits a caller or prerequisite. **Rejected** excludes a design from this layer. **Unassessed** means no decision yet.
+
+| TS package and behavior | Status | Rust evidence or remaining decision |
+|---|---|---|
+| core, collapse repeated relay path slashes | Ported | [Identity tests](../src/relay/identity.rs) preserve this [normalization rule](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/url.ts#L229-L251). |
+| core, store and reactive models | Partial | [Local snapshots and watches](CONCURRENT-READS.md#available-now) cover profiles and bounded timelines. General model composition remains open. |
+| core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
+| core, event factory and common, typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
+| common, NIP-specific casts and content, note parsing | Unassessed | Decide which projections callers need beyond [profiles](../src/profile.rs). |
+| relay, pool and subscriptions | Partial | [Requests and publication](ARCHITECTURE.md#current-contract-limits) work. Account authentication policy remains open. |
+| relay, counts and reconciliation | Unassessed | Check caller needs and fallback authority separately. See lesson 43. |
+| loaders, timeline paging | Deviated | [Changing caps](READ-EXPERIMENTS.md#timeline) keep gaps visible in the [history cursor](../src/sdk/history.rs). |
+| loaders, automatic batching and address lookup | Unassessed | Check sharing, cancellation and source scope before choosing a policy. |
+| signers and accounts, active signer and multiple identities | Deferred | Establish grant and persistence rules first. See lessons 34 and 35. |
+| actions, follow, mute and bookmark writes | Deferred | Need an authorized signer and per-destination outcomes. |
+| react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#which-product-owns-a-feature). |
+| sqlite, persistent event store | Deferred | [Rank memory](ARCHITECTURE.md#store-rank-memory) needs restart cases. |
+| wallet and wallet-connect, payments | Deferred | Outside first applications. See lesson 46. |
+| extra, messaging and napplet hosting | Deferred | Require private delivery and [grant isolation](APPLICATIONS.md#headless-uzel). |
+| extra, spam filters and external services | Unassessed | No selected application policy. |
+
+When touching a capability, check the pinned entry points, including callbacks and errors. Split rows where statuses differ. Link the fixture or explain the decision. On a pin change, compare the package list and touched exports again. The [roadmap](ROADMAP.md) sets priorities.
 
 ## Worked case: immediate reply
 

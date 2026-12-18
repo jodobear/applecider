@@ -10,8 +10,8 @@
 
 ## How
 
-<!-- Explain the key decision and any remaining limits. -->
+<!-- Explain the decision and limits. Flag changed expectations, baselines or waivers for independent review. -->
 
 ## How to test
 
-<!-- Give a runnable command or manual steps. Include expected behavior, observed results and relevant failures or skipped checks. -->
+<!-- Give runnable steps, expected and actual results, failures and skips. For affected consumers include replay revisions and counts. Keep private details out. -->
