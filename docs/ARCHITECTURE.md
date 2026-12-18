@@ -89,7 +89,7 @@ Finite requests retain failed-identity and eligible EOSE contributor histories u
 
 ### First SDK workflow
 
-**Proposal.** Replace the coordination inside [fetch and follow](../src/client.rs). Keep verified events, synchronous store access, per-relay operations and existing direct helpers. First prove two independent views can make progress on one store. Then reuse that path for timeline history. Keep the host in charge of driver lifetime.
+[Concurrent reads](CONCURRENT-READS.md#available-now) use one store owner and independent relay operations. The SDK reuses the library's checked ingestion and reports. The host drives the client and pool. Local snapshots and live leases have separate lifetimes.
 
 [Application architecture](APPLICATIONS.md) records the experiments, proposed boundaries, failure cases and conditions for revisiting packaging. [Rust library reuse](#rust-library-reuse) covers dependency choices.
 
@@ -136,16 +136,9 @@ Original [lifecycle](https://github.com/hzrd149/rustic-applesauce/blob/f026dca24
 
 ### Profile call patterns
 
-`store.profile` and `store.watch_profile` are implemented on `EventStore`. `fetch_into` covers the finite fetch row for explicit relays. `follow_into` with a store watch covers the live row; a `client.watch_profile` handle that owns its demand remains a proposal.
+Use `store.profile` for a local answer and `store.watch_profile` or `client.watch_profile` for a local watch. No network work starts. For an online view, keep the watch open while driving a finite refresh or holding a live lease for the author and kind 0. A timeout changes network status and keeps accepted data. See the [SDK calls](CONCURRENT-READS.md#available-now).
 
-| Sketch | Result | Network effect |
-|---|---|---|
-| `store.profile(alice)` | Local answer once | None |
-| `store.watch_profile(alice)` | Initial local answer plus local changes | None |
-| `client.fetch_profile(alice)` | Bounded refresh feeds store, per-relay report | Finite |
-| `client.watch_profile(alice)` | Live profile view with owned demand | While held/driven |
-
-Browser: start local watch, render cached answer, run finite fetch concurrently. Timeout changes network status; useful local answer stays. CLI: verify/import file, query once. Online fetch: drive finite work, inspect relay report, query store. Follow: retain client watch. App controls driver startup/shutdown.
+The [profile CLI](../examples/profile/main.rs) continues to use the direct library helpers `fetch_into` and `follow_into`. These borrow the store for the duration of the operation.
 
 ### Proposed trusted ingress
 

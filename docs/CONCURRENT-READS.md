@@ -1,25 +1,30 @@
 # Concurrent reads and timeline history
 
-**Proposed implementation.** Preserve the [library and SDK roles](PRODUCT.md). Keep one synchronous store writer per data-sharing policy. Drive relay operations independently of UI polling. Begin with one source, one exact filter and two readers. Extend to history before adding routing, persistence or cross-account sharing. See [experiments](READ-EXPERIMENTS.md) for measured results and limits.
+## Available now
 
-## What callers should learn
+Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver owns one store. Use `WebSocketClient` for the built-in WebSocket pool. The host runs and shuts down the pool driver separately. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
 
-Sketch only. Names below describe behavior. Existing interfaces appear in [Architecture](ARCHITECTURE.md#profile-call-patterns).
+| Caller action | Behavior |
+|---|---|
+| `Client::open(store, max_reads, now)` | Returns a cloneable handle and a driver. Run both concurrently. Supply Unix seconds for profile admission. |
+| `client.timeline(&filter, size)` | Reads one bounded local snapshot and its store revision. No network. |
+| `client.observe(filter, size)` | Poll to get the initial snapshot. Subsequent polls resnapshot on revision changes. Slow readers skip intermediate revisions. |
+| `client.watch_profile(pubkey)` | Opens a local profile watch. Its lifetime follows the store. No network. |
+| `client.follow(&relay, filter)` | Admit one live request. Clone the returned lease to share demand. Separate calls create separate subscriptions. Inspect `report()` and await `changed()` for coalesced updates. |
+| `client.refresh(&relay, filter, timeout)` | Request one finite history page. Poll independent futures concurrently for separate sources. Inspect the end reason and counts, including drops. |
+| `client.shutdown()` | Signal stop outside the command queue. Await the driver to reclaim the store. Keep a client alive while using a live lease. |
 
-```rust,ignore
-let (client, driver) = Client::open(config)?;
-let task = host.start(driver);
-let mut feed = client.observe(&notes, window).await?;
-render(feed.snapshot());
-let live = client.follow(&notes, &relays).await?;
-let page = client.refresh(&notes, &relays, window).await?;
-render_with_status(feed.snapshot(), page);
-live.close().await?;
-client.shutdown().await?;
-task.join().await?;
-```
+A maximum of 32 pending commands and the caller's active relay limit bound admission. Both can return `ReadError::Busy`. Dropping a refresh or the last live lease wakes cancellation. Already committed events remain. EOSE ends a finite request. Live demand continues through EOSE. Dropping a lease provides no acknowledgment from the relay. The SDK disables retries for these operations.
 
-Here the query, relay set and window are reusable descriptions. The host must also shut down on early return. Keep the task and owner guard in the host for the full session. Offer one convenience call that owns observation and live demand for ordinary feeds. Keep these distinctions available underneath.
+[`EventStore::timeline`](../src/store/timeline.rs) scans retained rows with bounded candidate storage. The smaller of size and filter limit wins. A zero limit selects no rows. The result includes eligible superseded versions. Use `profile` for a current profile. Observation can yield identical rows at a newer revision. Use the library's `changes()` for ordered changes and explicit lag.
+
+Use one client only within one data-sharing policy. The current SDK provides no per-reader access control, automatic history repair, reconnect policy or coverage guarantee. Use [`follow_into`](../src/client.rs) for the existing single-owner reconnect policy.
+
+## Further design
+
+The remaining sections describe proposals. Preserve the [library and SDK roles](PRODUCT.md). See [experiments](READ-EXPERIMENTS.md) for evidence and limitations.
+
+A future convenience call can combine observation and live demand. Keep the distinct lifetimes available underneath.
 
 - **Observe.** Read only the authorized local store. Return the initial snapshot and subsequent revisions without an intervening gap. Empty means no local match. Offline library callers can use the same query synchronously.
 - **Follow.** Return an owned lease after local admission. Expose connecting, stored-prefix end, live, reconnecting and terminal states per relay. Opening a handle proves neither connection nor remote acknowledgment. Holding it keeps demand even when rendering pauses.

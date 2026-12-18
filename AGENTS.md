@@ -20,6 +20,12 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 
 Return result, evidence, material uncertainty. For local-only tasks, report actionable follow-ups without remote changes. Create/update issues or PRs, push, merge, publish only when authorized.
 
+## Parallel development
+
+- Check `git worktree list`, branch and diff before editing. Use separate checkouts for concurrent writers. Give each checkout and mutation-test copy its own Cargo target directory. Sharing one can silently reuse another checkout's test binary.
+- For concurrent reads, start with [current behavior](docs/CONCURRENT-READS.md#available-now) and `dev/check reads`. Run the [SDK traces](tests/profile_trace/sdk.rs) and [timeline tests](tests/timeline.rs) against the integrated tree after store or relay changes. Reconcile overlapping work before merging. Keep the full [native and change-specific checks](CONTRIBUTING.md#checks).
+- Keep admission, eviction and profile rank history in the store. Reuse the client's verified ingestion path. When changing either, check a refused insert followed by EOSE and verify the reported drop, unchanged revision and empty local result.
+
 ## Autonomous assignments
 
 When asked to complete a plan, continue through its authorized scope. Use the plan's order, review requirements and stopping point. For the SDK read path, see [implementation order](docs/READ-EXPERIMENTS.md#implementation-order).

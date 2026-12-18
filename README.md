@@ -6,6 +6,8 @@ Current 0.1 code covers client-side WebSocket operations, relay pooling, fixed/d
 
 ## Current API
 
+For [concurrent reads](docs/CONCURRENT-READS.md#available-now), start with `sdk::WebSocketClient`. Observe a bounded local timeline while a live lease and independent refreshes feed one store. The host runs the client and relay pool drivers.
+
 - `OperationSpec`: inert, cloneable factory. `.activate()` creates independent single-use `Operation`; first poll acquires demand. Drop cancels that consumer.
 - `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat.
 - `transport`: WebSocket sessions, demand leases, idle keep-alive, construction cooldown. Passive state observation creates no demand. Lower-level `ManagedSocket::subscribe()` acquires demand immediately.

@@ -2,6 +2,10 @@
 
 [Contributing](../CONTRIBUTING.md#checks) defines required checks, including when to run cargo-mutants and what to do with proptest failures.
 
+## Concurrent reads
+
+Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs) and [bounded history](../tests/timeline.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
+
 ## Which tool for which question
 
 | Question | Tool | Command |
