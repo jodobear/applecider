@@ -159,13 +159,15 @@ impl EventStore {
   }
 }
 
+// Only reached with no ID selector. The index supplies rows from exactly
+// the requested author ranges, or the global range if authors are absent.
 fn page<'a>(
   rows: impl Iterator<Item = &'a VerifiedEvent>,
   filter: &Filter,
   limit: usize,
 ) -> Vec<VerifiedEvent> {
   rows
-    .filter(|row| filter.matches(row.as_event()))
+    .filter(|row| filter.matches_after_id_and_author(row.as_event()))
     .take(limit)
     .cloned()
     .collect()

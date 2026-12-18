@@ -165,6 +165,12 @@ impl Filter {
     {
       return false;
     }
+    self.matches_after_id_and_author(event)
+  }
+
+  // The timeline's selected author ranges establish membership without a
+  // second linear search. This path still checks kind, time and tags.
+  pub(crate) fn matches_after_id_and_author(&self, event: &Event) -> bool {
     if self
       .kinds
       .as_ref()
