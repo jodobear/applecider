@@ -96,7 +96,7 @@ fn sleep(duration: Duration) -> futures_util::future::BoxFuture<'static, ()> {
       }
     });
     // This fixture only accepts short timers; avoid browser i32 wrapping.
-    let ms = u32::try_from(duration.as_millis()).unwrap();
+    let ms = u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap();
     assert!(ms <= i32::MAX as u32);
     let id = timer_start(ms, &callback);
     cancelled.await.ok();

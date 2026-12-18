@@ -75,6 +75,25 @@ jobs:
         if: failure()
         run: docker compose -f dev/relays/compose.yaml logs
 
+  android:
+    name: Android ARM64 link
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain and Android target
+        run: rustup target add aarch64-linux-android
+      - name: Link profile CLI for Android ARM64
+        run: |
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android28-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android28-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --locked --target aarch64-linux-android --example profile
+
   wasm:
     name: WASM probe
     runs-on: ubuntu-latest

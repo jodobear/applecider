@@ -30,7 +30,14 @@ peer = subprocess.Popen([executable], stdout=subprocess.PIPE, text=True)
 try:
     if peer.stdout.readline().strip() != "ws://127.0.0.1:18765":
         raise RuntimeError("loopback relay failed to start; port 18765 must be free")
-    subprocess.run(["cargo", "test", "--locked", *probe], env=wasm_env, check=True)
+    tests = subprocess.run(["cargo", "test", "--locked", *probe], env=wasm_env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(tests.stdout, end="")
+    tests.check_returncode()
+    for suite in ("browser::", "event::verified::tests::"):
+        if not any(line.startswith(f"test {suite}") and line.endswith(" ... ok")
+                   for line in tests.stdout.splitlines()):
+            raise RuntimeError(f"No browser tests passed for {suite}")
 finally:
     peer.terminate()
     peer.wait(timeout=5)
