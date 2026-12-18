@@ -165,6 +165,7 @@ fn merged_authors_and_exact_ids_match_scan_with_duplicates_and_exclusions() {
     for selected in [
       None,
       Some(all_ids.clone()),
+      Some(vec![id(NOTE_60), id(NOTE_60), id(HIGH_42), id(LOW_42)]),
       Some(vec![]),
       Some(vec![id(LOW_42), id(LOW_42), id(BOB_50)]),
     ] {
