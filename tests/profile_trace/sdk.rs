@@ -317,6 +317,69 @@ async fn local_read_and_shutdown_make_progress_during_a_burst() {
   .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn driver_returns_control_during_a_verified_burst() {
+  use std::future::{Future, poll_fn};
+  use std::sync::atomic::AtomicUsize;
+
+  bounded_trace(async {
+    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 512);
+    let r = &mut remote[0];
+    let applies = Arc::new(AtomicUsize::new(0));
+    let clock_calls = applies.clone();
+    let size = Capacity::new(1).unwrap();
+    let (client, driver) = Client::open(EventStore::new(), size, move || {
+      clock_calls.fetch_add(1, Ordering::SeqCst);
+      NOW
+    });
+    let mut driver = Box::pin(driver);
+    let task = tokio::spawn(poll_fn(move |cx| {
+      let before = applies.load(Ordering::SeqCst);
+      let result = driver.as_mut().poll(cx);
+      let processed = applies.load(Ordering::SeqCst) - before;
+      // Leave sibling monitors frequent opportunities to poll during verified
+      // ingestion. Eight permits small batches without prescribing a yield
+      // algorithm or making a wall-clock promise on a particular host.
+      assert!(
+        processed <= 8,
+        "driver applied {processed} events in one poll"
+      );
+      result
+    }));
+    let mut live = client.follow(&pool[0], alice_profiles()).await.unwrap();
+    r.accept().await;
+    for _ in 0..256 {
+      r.send(event(OLD_41));
+    }
+    r.eose();
+    while !live.report().is_complete() {
+      live.changed().await.unwrap();
+      let report = live.report();
+      if report.accepted > 0 {
+        // Reading a report never exposes a partially applied event.
+        let page = client.timeline(&alice_profiles(), size).await.unwrap();
+        assert_eq!(page.revision, 1);
+        assert_eq!(page.events[0].as_event().id, id(OLD_41));
+      }
+    }
+    let report = live.report();
+    assert_eq!(
+      (report.accepted, report.invalid, report.dropped),
+      (256, 0, 0)
+    );
+    drop(live);
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert_eq!((store.len(), store.revision()), (1, 1));
+    assert_eq!(seen_on(&store, OLD_41), [R1]);
+    assert_eq!(
+      r.closed.lock().unwrap().as_slice(),
+      std::slice::from_ref(&r.sub)
+    );
+  })
+  .await
+}
+
 #[path = "sdk/admission.rs"]
 mod admission;
 #[path = "sdk/history.rs"]

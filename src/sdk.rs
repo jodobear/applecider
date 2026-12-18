@@ -453,10 +453,13 @@ async fn drive<E: Clone>(
             // Keep unreaped reads below the cap. Each has no lease and was
             // woken when its lease dropped, so this wait ends promptly.
             while active.len().saturating_sub(leases.len()) >= reads {
-              if let Some(stale) = active.next().await
-                && let Some(read) = step(stale, &mut store, &now, &revision)
-              {
-                active.push(read.next());
+              if let Some(stale @ Some(_)) = active.next().await {
+                if let Some(read) = step(stale, &mut store, &now, &revision) {
+                  active.push(read.next());
+                }
+                // A live read can be ready ahead of canceled reads. Yield
+                // after its input, but keep cancellation-only reaping immediate.
+                tokio::task::yield_now().await;
               }
             }
             leases.push(Arc::downgrade(&read.status));
@@ -468,6 +471,8 @@ async fn drive<E: Clone>(
         if let Some(read) = step(result, &mut store, &now, &revision) {
           active.push(read.next());
         }
+        // Give lease monitors a turn between synchronous event applies.
+        tokio::task::yield_now().await;
       }
     }
   }
