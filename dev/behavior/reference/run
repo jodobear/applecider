@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+mode=${1:-reference}
+if (( $# > 1 )) || [[ $mode != reference && $mode != --upstream-core ]]; then
+  echo "Usage: dev/behavior/reference/run [--upstream-core]" >&2
+  exit 2
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/applecider-reference.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+revision=6642bf3925e5cfdfd4e17174c094609c3f6d2517
+archive=${APPLESAUCE_ARCHIVE:-$work/source.tar.gz}
+if [[ -z ${APPLESAUCE_ARCHIVE:-} ]]; then
+  curl -fsSL "https://codeload.github.com/hzrd149/applesauce/tar.gz/$revision" -o "$archive"
+fi
+printf '%s  %s\n' cb2740cdc49ce8e5e9a976158cbfc678c28ce23cae00f29ca5385bb6304fbe3a "$archive" | sha256sum -c - >&2
+mkdir "$work/ts"
+tar -xzf "$archive" --strip-components=1 -C "$work/ts"
+cp dev/bench/package*.json "$work/"
+cp dev/behavior/reference/{*.json,*.ts,*.mjs} "$work/"
+cd "$work"
+npm ci --ignore-scripts --no-audit --no-fund >&2
+if [[ $mode == --upstream-core ]]; then
+  node upstream-core.mjs
+else
+  node_modules/.bin/vitest run reference.test.ts >&2
+  cat observed.json
+fi
