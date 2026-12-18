@@ -6,6 +6,7 @@
 | Existing client, limits, runtime boundaries, proposed call patterns | [Architecture](ARCHITECTURE.md) |
 | First applications, scheduled delivery, resource limits | [Application architecture and experiments](APPLICATIONS.md) |
 | Driver ownership, feed snapshots, paging and cache permissions | [Concurrent reads](CONCURRENT-READS.md) |
+| Phases D through I, closure evidence, local next-task command | [Application roadmap](ROADMAP.md) |
 | TS differences, local probes, performance pilot and implementation order | [Read experiments](READ-EXPERIMENTS.md) |
 | Which Rust dependencies to reuse and why | [Rust library reuse](ARCHITECTURE.md#rust-library-reuse) |
 | Fork agreements, rationale, open choices | [Decisions](DECISIONS.md) |

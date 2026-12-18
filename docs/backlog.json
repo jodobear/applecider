@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "D1",
+      "title": "Roadmap and deterministic local selector",
+      "depends_on": [],
+      "owns": [
+        "applecider/docs/README.md",
+        "applecider/docs/ROADMAP.md",
+        "applecider/docs/backlog.json",
+        "applecider/dev/next-task",
+        "applecider/dev/test-next-task.py"
+      ],
+      "closure": [
+        "Selector validation, restart and concurrent claim tests pass",
+        "Docs links and local command verified",
+        "Reviewed commit and check artifacts recorded"
+      ]
+    },
+    {
+      "id": "D2",
+      "title": "Paired benchmark scoreboard",
+      "depends_on": [],
+      "owns": [
+        "applecider/dev/bench/",
+        "applecider/docs/TESTING.md",
+        "applecider/.github/workflows/checks.yml"
+      ],
+      "closure": [
+        "Reproducible report records pinned baselines, workload, pair order, variability and misses",
+        "Warm reads remain separate from end-to-end metrics",
+        "Reviewed commit, CI and fork revision recorded"
+      ]
+    },
+    {
+      "id": "D3",
+      "title": "Deterministic consumer replay and hidden evaluator",
+      "depends_on": [],
+      "owns": [
+        "applecider/dev/consumer",
+        "applecider/dev/consumer-replay/",
+        "applecider/tests/consumer.rs",
+        "applecider/tests/consumer/"
+      ],
+      "closure": [
+        "Fixed public replay protocol with hidden evaluator outside builder context",
+        "Saved regressions, manual repairs and inference cost",
+        "Reviewed commit, CI and fork revision recorded"
+      ]
+    },
+    {
+      "id": "E",
+      "title": "External headless timeline",
+      "depends_on": [
+        "D1",
+        "D2",
+        "D3"
+      ],
+      "owns": [
+        "headless-timeline/"
+      ],
+      "closure": [
+        "Cache first, live during refresh, timeout, gap repair, reconnect and close pass",
+        "Public SDK only, forged cache rejection and slow reader recovery",
+        "Paired live metrics on named dense/sparse workloads; report 100x misses"
+      ]
+    },
+    {
+      "id": "F",
+      "title": "Nak-style CLI and deterministic dev relay",
+      "depends_on": [
+        "E"
+      ],
+      "owns": [
+        "nostr-cli/",
+        "dev-relay/"
+      ],
+      "closure": [
+        "CLI and dev relay in separate repos; help, JSON and exit codes usable by agents",
+        "Deterministic relay reproduces reads, reconnect, publication rejection and unknown"
+      ]
+    },
+    {
+      "id": "G",
+      "title": "Durable scheduled publication",
+      "depends_on": [
+        "F"
+      ],
+      "owns": [
+        "nostr-cli/"
+      ],
+      "closure": [
+        "Explicit authorization, exact signed event or sign-later mode and exclusive execution",
+        "Durable attempts, crash-before-send and acceptance-before-ack persistence tests",
+        "Unknown outcome never retries without explicit policy"
+      ]
+    },
+    {
+      "id": "H",
+      "title": "Scoped two-grant headless Uzel",
+      "depends_on": [
+        "G"
+      ],
+      "owns": [
+        "uzel/"
+      ],
+      "closure": [
+        "Separate repo, scoped cache and diagnostics, eviction and stale-rank isolation",
+        "Revoke in flight drops queued and late deliveries; reopen and sibling progress"
+      ]
+    },
+    {
+      "id": "I",
+      "title": "Ghostty TUI and Debian/KDE Uzel native host",
+      "depends_on": [
+        "H"
+      ],
+      "owns": [
+        "headless-timeline/",
+        "uzel/"
+      ],
+      "closure": [
+        "TUI in timeline repo; thread close preserves feed demand",
+        "Debian/KDE host lifecycle plus target build/runtime evidence",
+        "Document exercised portable subsets without unsupported device claims"
+      ]
+    }
+  ]
+}
