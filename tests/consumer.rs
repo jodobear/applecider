@@ -49,7 +49,10 @@ impl Probe {
   }
 
   async fn line(&mut self) -> String {
-    self.1.recv().await.expect("consumer stopped early")
+    tokio::time::timeout(Duration::from_secs(4), self.1.recv())
+      .await
+      .expect("consumer output stalled")
+      .expect("consumer stopped early")
   }
 
   async fn finish(&mut self, success: bool) {
@@ -101,6 +104,7 @@ async fn exercise(first_cap: usize) {
   assert_eq!(json!(filter), json!({"kinds":[1]}));
   send(&mut socket, json!(["EOSE", live])).await;
   let (profile, filter) = request(&mut socket, Some(&live)).await;
+  let refresh_started = tokio::time::Instant::now();
   assert_ne!(profile, live);
   assert_eq!(
     json!(filter),
@@ -108,12 +112,24 @@ async fn exercise(first_cap: usize) {
   );
   let mut fake = event(CAROL_NOTE_2100);
   fake.content.clear();
-  for row in [fake, event(CAROL_NOTE_2100)] {
-    send(&mut socket, json!(["EVENT", live, row])).await;
-  }
+  send(&mut socket, json!(["EVENT", live, fake])).await;
+  // Same ID as the valid duplicate. Observe rejection before sending it.
+  assert!(
+    tokio::time::timeout(Duration::from_millis(150), probe.1.recv())
+      .await
+      .is_err(),
+    "consumer emitted output for forged live input"
+  );
+  send(&mut socket, json!(["EVENT", live, event(CAROL_NOTE_2100)])).await;
   assert_eq!(probe.line().await, format!("live {}", id(CAROL_NOTE_2100)));
   if first_cap == 5 {
     assert_eq!(probe.line().await, "timeout");
+    // Allow local scheduling/transport delay between starting the request
+    // and observing REQ, but reject an immediate fabricated timeout.
+    assert!(
+      refresh_started.elapsed() >= Duration::from_millis(1800),
+      "consumer reported timeout before the request deadline"
+    );
   } else {
     // Only settle the refresh after the app has printed a live update.
     send(&mut socket, json!(["EOSE", profile])).await;
@@ -127,7 +143,7 @@ async fn exercise(first_cap: usize) {
   }
   let mut notes: Vec<Event> =
     serde_json::from_str(include_str!("profile_trace/sdk/history.json")).unwrap();
-  notes.sort_by(applecider::compare_events_newest_first);
+  notes.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id.clone()));
   let mut expected = vec![event(NOTE_60), event(CAROL_NOTE_2100)];
   // Expected inclusive bounds for this fixture. The small relay leaves one
   // tie behind. Both traversals conservatively flag the last second.
@@ -153,7 +169,7 @@ async fn exercise(first_cap: usize) {
   for second in gaps {
     assert_eq!(probe.line().await, format!("gap {second}"));
   }
-  expected.sort_by(applecider::compare_events_newest_first);
+  expected.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id.clone()));
   expected.dedup_by_key(|e| e.id.clone());
   let ids: Vec<_> = expected.iter().map(|e| e.id.as_str()).collect();
   assert_eq!(probe.line().await, format!("feed {}", ids.join(" ")));
@@ -170,13 +186,131 @@ async fn public_feed() {
     forged.content.clear();
     let mut probe = Probe::start(&listener, &forged);
     tokio::select! {
+      biased;
       _ = listener.accept() => panic!("contacted relay with invalid input"),
       _ = probe.finish(false) => {}
     }
+    // A fast failing child can exit before accept wins the select. TCP
+    // connections remain queued after exit, so check once more.
+    assert!(
+      tokio::time::timeout(Duration::from_millis(50), listener.accept())
+        .await
+        .is_err(),
+      "contacted relay with invalid input"
+    );
     exercise(5).await;
     exercise(7).await;
     exercise(0).await;
   })
   .await
   .expect("consumer stalled");
+}
+
+#[test]
+fn check_rejects_another_checkout_before_building() {
+  let project = std::env::temp_dir().join(format!("consumer-path-control-{}", std::process::id()));
+  std::fs::create_dir_all(project.join("src")).unwrap();
+  std::fs::write(
+    project.join("Cargo.toml"),
+    "[package]\nname = \"applecider\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+  )
+  .unwrap();
+  std::fs::write(project.join("src/lib.rs"), "").unwrap();
+  let lock = Command::new("cargo")
+    .args(["generate-lockfile", "--offline", "--manifest-path"])
+    .arg(project.join("Cargo.toml"))
+    .output()
+    .unwrap();
+  assert!(lock.status.success());
+  let output = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dev/consumer"))
+    .arg("check")
+    .arg(&project)
+    .output()
+    .unwrap();
+  std::fs::remove_dir_all(project).unwrap();
+  assert!(!output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("dependency differs"));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs a passing FEED_PROBE binary; runs rejection controls"]
+fn evaluator_rejects_flawed_consumers() {
+  use std::os::unix::fs::PermissionsExt;
+  let baseline = std::env::var_os("FEED_PROBE").expect("use a passing consumer binary");
+  let project = std::env::temp_dir().join(format!("consumer-controls-{}", std::process::id()));
+  std::fs::create_dir_all(&project).unwrap();
+  let wrapper = project.join("probe");
+  std::fs::write(
+    &wrapper,
+    r#"#!/usr/bin/env python3
+import json, os, pathlib, socket, subprocess, sys
+from urllib.parse import urlparse
+mode = os.environ['CONSUMER_FLAW']
+data = sys.stdin.buffer.read()
+invalid = not json.loads(data)['content']
+if mode == 'premature-timeout' and not invalid:
+    counter = pathlib.Path(os.environ['CONSUMER_COUNTER'])
+    count = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(count + 1))
+    if count:
+        mode = 'positive'
+if mode == 'invalid-network' and invalid:
+    url = urlparse(sys.argv[1])
+    socket.create_connection((url.hostname, url.port)).close()
+p = subprocess.Popen([os.environ['CONSUMER_BASELINE'], sys.argv[1]],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+p.stdin.write(data)
+p.stdin.close()
+for line in p.stdout:
+    if mode == 'missing-gap' and line.startswith(b'gap '):
+        continue
+    if mode in ('missing-timeout', 'premature-timeout') and line == b'timeout\n':
+        continue
+    if mode == 'forged-live' and line.startswith(b'live '):
+        continue
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+    if mode == 'premature-timeout' and line.startswith(b'live '):
+        print('timeout', flush=True)
+    if mode == 'forged-live' and line.startswith(b'cached '):
+        print('live ' + os.environ['CONSUMER_LIVE_ID'], flush=True)
+code = p.wait()
+sys.exit(0 if mode == 'interrupted-success' and not invalid else code)
+"#,
+  )
+  .unwrap();
+  std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+  let positive = Command::new(std::env::current_exe().unwrap())
+    .args(["--ignored", "--exact", "public_feed", "--nocapture"])
+    .output()
+    .unwrap();
+  std::fs::write(project.join("positive.log"), &positive.stdout).unwrap();
+  assert!(
+    positive.status.success(),
+    "baseline consumer must pass first"
+  );
+  for flaw in [
+    "invalid-network",
+    "forged-live",
+    "missing-gap",
+    "missing-timeout",
+    "premature-timeout",
+    "interrupted-success",
+  ] {
+    let output = Command::new(std::env::current_exe().unwrap())
+      .args(["--ignored", "--exact", "public_feed", "--nocapture"])
+      .env("FEED_PROBE", &wrapper)
+      .env("CONSUMER_BASELINE", &baseline)
+      .env("CONSUMER_FLAW", flaw)
+      .env("CONSUMER_LIVE_ID", id(CAROL_NOTE_2100))
+      .env("CONSUMER_COUNTER", project.join(format!("{flaw}.count")))
+      .output()
+      .unwrap();
+    let mut log = output.stdout.clone();
+    log.extend_from_slice(&output.stderr);
+    std::fs::write(project.join(format!("{flaw}.log")), log).unwrap();
+    assert!(!output.status.success(), "evaluator accepted {flaw}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("public_feed ... FAILED"));
+  }
 }

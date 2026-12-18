@@ -43,14 +43,56 @@ Keep live demand until done. Shut down and await both drivers. Flush each
 output line. Send diagnostics only to stderr. Do not use external services.
 TASK
     ;;
+  replay)
+    source=$(realpath "${2:?consumer directory required}")
+    # Reuse source only. The new manifest binds this checkout and task deps.
+    project=$("$0" new | head -1)
+    cp "$source/src/main.rs" "$project/src/main.rs"
+    echo "Replay $project"
+    exec "$0" check "$project"
+    ;;
   check)
     project=$(realpath "${2:?consumer directory required}")
-    (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline)
+    log=$(mktemp -d "${TMPDIR:-/tmp}/applecider-consumer-check.XXXXXXXX")
+    echo "Evidence $log"
+    git -C "$root" rev-parse HEAD > "$log/revision"
+    git -C "$root" diff HEAD > "$log/checkout.patch"
+    git -C "$root" status --short > "$log/status"
+    echo 'Inference cost unknown; source repairs and prior compile attempts unknown.' > "$log/limits"
+    echo 'not run' > "$log/evaluator"
+    cargo metadata --offline --locked --format-version 1 --manifest-path "$project/Cargo.toml" > "$log/metadata.json"
+    python3 - "$root" "$project" "$log" <<'PYTHON'
+import hashlib, json, pathlib, sys
+root, project, log = map(pathlib.Path, sys.argv[1:])
+metadata = json.loads((log / "metadata.json").read_text())
+packages = [p for p in metadata["packages"] if p["name"] == "applecider"]
+expected = (root / "Cargo.toml").resolve()
+if len(packages) != 1 or pathlib.Path(packages[0]["manifest_path"]).resolve() != expected:
+    sys.exit("Consumer dependency differs from evaluator checkout; use dev/consumer replay PROJECT")
+(log / "dependency").write_text(str(expected) + "\n")
+files = sorted((project / "src").rglob("*"))
+(log / "source.sha256").write_text("".join(
+    f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(project)}\n"
+    for p in files if p.is_file()))
+PYTHON
+    echo 'attempt 1' > "$log/build-attempts"
+    if ! (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline) > "$log/build.log" 2>&1; then
+      cat "$log/build.log" >&2
+      exit 1
+    fi
     cd "$root"
     export FEED_PROBE="$project/target/debug/feed-probe"
-    log=$(mktemp "${TMPDIR:-/tmp}/applecider-consumer-check.XXXXXXXX")
-    cargo test --locked --test consumer -- --ignored --exact public_feed --nocapture | tee "$log"
-    grep -q '^test result: ok. 1 passed' "$log" || { echo "Consumer check did not run" >&2; exit 1; }
+    echo 'started' > "$log/evaluator"
+    if ! cargo test --locked --test consumer -- --ignored --exact public_feed --nocapture 2>&1 | tee "$log/evaluator.log"; then
+      echo 'failed' > "$log/evaluator"
+      exit 1
+    fi
+    if ! grep -q '^test result: ok. 1 passed' "$log/evaluator.log"; then
+      echo 'not confirmed' > "$log/evaluator"
+      echo "Consumer check did not run" >&2
+      exit 1
+    fi
+    echo 'passed' > "$log/evaluator"
     ;;
-  *) echo "usage: dev/consumer new | check PROJECT" >&2; exit 2 ;;
+  *) echo "usage: dev/consumer new | check PROJECT | replay PROJECT" >&2; exit 2 ;;
 esac
