@@ -37,6 +37,15 @@ jobs:
           print(exe)')
           test -x "$PROFILE_EXAMPLE"
           PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --ignored
+      - name: Behavior runner tests
+        run: python3 -B -m unittest discover -s dev/behavior -p 'test_*.py' -v
+      - name: Roadmap selector tests
+        run: python3 -B dev/test-next-task.py -v
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.15.0'
+      - name: Pinned behavior cases and application regressions
+        run: dev/behavior/check --json
       - name: Doctests
         run: cargo test --locked --doc
       - name: Rustdoc

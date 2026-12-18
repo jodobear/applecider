@@ -1,0 +1,394 @@
+[
+  {
+    "id": "filter-kind",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"kinds\":[0]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "filter-wrong-kind",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"kinds\":[1]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": false,
+    "rust": false
+  },
+  {
+    "id": "filter-empty-authors",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"authors\":[]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": false,
+    "rust": false
+  },
+  {
+    "id": "filter-inclusive-time",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"since\":42,\"until\":42}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "filter-limit-zero",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"limit\":0}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "filter-and-tags",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"&t\":[\"cat\",\"black\"]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "filter-and-missing",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"&t\":[\"cat\",\"white\"]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": false,
+    "rust": false
+  },
+  {
+    "id": "filter-or-tags",
+    "package": "core",
+    "behavior": "Match fixed kind-0 event with {\"#t\":[\"white\",\"cat\"]}",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "filter-empty-tag",
+    "package": "core",
+    "behavior": "Explicit empty #t matches nothing in Rust; upstream skips empty list",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": true,
+    "rust": false
+  },
+  {
+    "id": "filter-until-zero",
+    "package": "core",
+    "behavior": "until zero excludes positive timestamps in Rust; upstream treats zero as absent",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": true,
+    "rust": false
+  },
+  {
+    "id": "filter-long-tag",
+    "package": "core",
+    "behavior": "Rust matches multi-character tag names; upstream indexes one-character names",
+    "source": "packages/core/src/helpers/filter.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": false,
+    "rust": true
+  },
+  {
+    "id": "signed-verification",
+    "package": "core",
+    "behavior": "Accept original signature, reject changed content",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": [
+      true,
+      false
+    ],
+    "rust": [
+      true,
+      false
+    ]
+  },
+  {
+    "id": "duplicate-sources",
+    "package": "core",
+    "behavior": "Valid redelivery adds unique relay source once",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": [
+      "wss://a.example/",
+      "wss://b.example/"
+    ],
+    "rust": [
+      "wss://a.example/",
+      "wss://b.example/"
+    ]
+  },
+  {
+    "id": "timeline-distinct-seconds",
+    "package": "core",
+    "behavior": "Return signed note before older signed metadata",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": [
+      "NOTE_60",
+      "LOW_42",
+      "OLD_41"
+    ],
+    "rust": [
+      "NOTE_60",
+      "LOW_42",
+      "OLD_41"
+    ]
+  },
+  {
+    "id": "timeline-tie-order",
+    "package": "core",
+    "behavior": "Upstream newest encounter first on tie; Rust lower ID first",
+    "source": "packages/core/src/models/timeline.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": [
+      "HIGH_42",
+      "LOW_42"
+    ],
+    "rust": [
+      "LOW_42",
+      "HIGH_42"
+    ]
+  },
+  {
+    "id": "profile-winner",
+    "package": "core",
+    "behavior": "Lower signed event ID wins equal timestamp metadata",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": "LOW_42",
+    "rust": "LOW_42"
+  },
+  {
+    "id": "profile-history",
+    "package": "core",
+    "behavior": "Rust retains old signed metadata; upstream default retains winning version",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": [
+      "LOW_42"
+    ],
+    "rust": [
+      "LOW_42",
+      "OLD_41"
+    ]
+  },
+  {
+    "id": "profile-content",
+    "package": "core",
+    "behavior": "Parse signed profile name",
+    "source": "packages/core/src/helpers/profile.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": "alice-x",
+    "rust": "alice-x"
+  },
+  {
+    "id": "profile-invalid-json",
+    "package": "core",
+    "behavior": "Broken signed profile content remains invalid",
+    "source": "packages/core/src/helpers/profile.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": false,
+    "rust": false
+  },
+  {
+    "id": "profile-normalization",
+    "package": "core",
+    "behavior": "Upstream adds https website scheme; Rust preserves JSON field",
+    "source": "packages/core/src/helpers/profile.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": "https://example.org",
+    "rust": "example.org"
+  },
+  {
+    "id": "tag-empty-value",
+    "package": "core",
+    "behavior": "Empty tag value counts as present",
+    "source": "packages/core/src/helpers/event.ts",
+    "phase": "E",
+    "kind": "parity",
+    "ts": true,
+    "rust": true
+  },
+  {
+    "id": "store-callback-stop",
+    "package": "core",
+    "behavior": "Insert subscriber receives one event, unsubscribe prevents later callbacks",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "F",
+    "kind": "gap",
+    "ts": 1
+  },
+  {
+    "id": "profile-derived-model",
+    "package": "core",
+    "behavior": "Target reactive parsed profile model filters initial absence and invalid JSON, then stops callbacks on unsubscribe",
+    "source": "packages/core/src/models/profile.ts",
+    "phase": "F",
+    "kind": "gap",
+    "ts": [
+      "alice-x"
+    ]
+  },
+  {
+    "id": "profile-factory",
+    "package": "core",
+    "behavior": "Target fluent profile builder merges fields at explicit timestamp",
+    "source": "packages/core/src/factories/profile.ts",
+    "phase": "F",
+    "kind": "gap",
+    "ts": {
+      "kind": 0,
+      "created_at": 123,
+      "tags": [],
+      "content": {
+        "name": "Alice",
+        "about": "hi"
+      }
+    }
+  },
+  {
+    "id": "article-tags",
+    "package": "common",
+    "behavior": "Target article parser reads title and falls back to event timestamp",
+    "source": "packages/common/src/helpers/article.ts",
+    "phase": "G",
+    "kind": "gap",
+    "ts": {
+      "title": "Title",
+      "published": 42,
+      "valid": true
+    }
+  },
+  {
+    "id": "content-media",
+    "package": "content",
+    "behavior": "Target parsed content finds hash-addressed media URL",
+    "source": "packages/content/src/helpers/media.ts",
+    "phase": "G",
+    "kind": "gap",
+    "ts": [
+      {
+        "url": "https://example.org/abababababababababababababababababababababababababababababababab.png",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    ]
+  },
+  {
+    "id": "relay-count-valid",
+    "package": "relay",
+    "behavior": "Target COUNT parser preserves zero count and approximate flag",
+    "source": "packages/relay/src/helpers/count.ts",
+    "phase": "E",
+    "kind": "gap",
+    "ts": {
+      "count": 0,
+      "approximate": false
+    }
+  },
+  {
+    "id": "relay-count-invalid",
+    "package": "relay",
+    "behavior": "Target COUNT parser rejects negative and fractional counts",
+    "source": "packages/relay/src/helpers/count.ts",
+    "phase": "E",
+    "kind": "gap",
+    "ts": [
+      true,
+      true
+    ]
+  },
+  {
+    "id": "relay-abort-lifecycle",
+    "package": "relay",
+    "behavior": "Target abort stream emits once, completes, ignores repeated abort",
+    "source": "packages/relay/src/helpers/abort.ts",
+    "phase": "E",
+    "kind": "gap",
+    "ts": [
+      1,
+      1
+    ]
+  },
+  {
+    "id": "tag-pipeline",
+    "package": "core",
+    "behavior": "Target tag pipeline drops malformed tags and retains empty values",
+    "source": "packages/core/src/helpers/tags.ts",
+    "phase": "G",
+    "kind": "gap",
+    "ts": [
+      "",
+      "cat"
+    ]
+  },
+  {
+    "id": "readonly-signer",
+    "package": "signers",
+    "behavior": "Target readonly signer returns public key and rejects signing",
+    "source": "packages/signers/src/signers/readonly-signer.ts",
+    "phase": "H",
+    "kind": "gap",
+    "ts": {
+      "key": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+      "rejected": true
+    }
+  },
+  {
+    "id": "replacement-invalid-source",
+    "package": "core",
+    "behavior": "Rust verifies before admitting source evidence; upstream merges losing replacement source before signature verification",
+    "source": "packages/core/src/event-store/event-store.ts",
+    "phase": "E",
+    "kind": "deviation",
+    "ts": [
+      "wss://a.example/",
+      "wss://bad.example/"
+    ],
+    "rust": [
+      "wss://a.example/"
+    ]
+  },
+  {
+    "id": "relay-abort-unsubscribe",
+    "package": "relay",
+    "behavior": "Target abort observable removes listener on unsubscribe without callbacks",
+    "source": "packages/relay/src/helpers/abort.ts",
+    "phase": "E",
+    "kind": "gap",
+    "ts": [
+      0,
+      0
+    ]
+  }
+]

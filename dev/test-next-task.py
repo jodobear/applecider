@@ -60,10 +60,85 @@ class Selector(unittest.TestCase):
         self.finish('b', 'D2')
         self.assertIsNone(self.call('next')['task'])
         self.finish('c', 'D3')
-        for task in ['E', 'F', 'G', 'H', 'I']:
+        for task in ['E', 'E5', 'F', 'G', 'H', 'I']:
             self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
             self.finish('a', task)
         self.assertIsNone(self.call('next')['task'])
+
+    def test_e5_blocks_f_and_preserves_claimed_f_recovery_evidence(self):
+        current = copy.deepcopy(self.data)
+        self.data['tasks'] = [t for t in self.data['tasks'] if t['id'] != 'E5']
+        next(t for t in self.data['tasks'] if t['id'] == 'F')['depends_on'] = ['E']
+        next(t for t in self.data['tasks'] if t['id'] == 'H')['depends_on'] = ['G']
+        self.write_backlog()
+        for task in ['D1', 'D2', 'D3', 'E']:
+            self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
+            self.finish('a', task)
+        self.assertEqual(self.call('claim', '--owner', 'f-worker')['task']['id'], 'F')
+        original = self.state.read_bytes()
+        archived = json.loads(original)
+        done = copy.deepcopy({k: v for k, v in archived['tasks'].items()
+                              if v['status'] == 'done'})
+        self.data = current
+        self.write_backlog()
+        for command in [('validate',), ('next',), ('claim', '--owner', 'f-worker'),
+                        ('complete', '--owner', 'f-worker', '--task', 'F',
+                         '--revision', 'a' * 40, '--check', 'ok', '--artifact', 'review')]:
+            self.assertIn('backlog changed', self.call(*command, valid=False))
+            self.assertEqual(self.state.read_bytes(), original)
+        # Manual recovery on a separate scratch file, never shared live state.
+        self.state = self.folder / 'reconciled.json'
+        self.state.write_text(json.dumps(self.state_data(**done)))
+        self.assertEqual(self.call('validate')['eligible'], ['E5'])
+        self.assertEqual(self.call('next')['task']['id'], 'E5')
+        self.assertEqual(self.call('claim', '--owner', 'gate')['task']['id'], 'E5')
+        self.assertIsNone(self.call('claim', '--owner', 'f-worker')['task'])
+        self.finish('gate', 'E5')
+        self.assertEqual(self.call('validate')['eligible'], ['F', 'H'])
+        self.assertEqual(self.call('claim', '--owner', 'f-worker')['task']['id'], 'F')
+        self.assertEqual(self.call('claim', '--owner', 'h-worker')['task']['id'], 'H')
+        self.assertIsNone(self.call('next')['task'])
+        self.finish('f-worker', 'F')
+        self.assertEqual(self.call('next')['task']['id'], 'G')
+        self.finish('h-worker', 'H')
+        self.assertEqual(self.call('validate')['eligible'], ['G', 'I'])
+        recovered = json.loads(self.state.read_text())['tasks']
+        self.assertEqual({k: recovered[k] for k in done}, done)
+        self.assertEqual((self.folder / 'state.json').read_bytes(), original)
+
+    def test_selective_reconciliation_retains_unrelated_claim_and_done(self):
+        for task in ['D1', 'D2', 'D3', 'E', 'E5']:
+            self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
+            self.finish('a', task)
+        self.call('claim', '--owner', 'f-worker')
+        self.call('claim', '--owner', 'h-worker')
+        self.finish('f-worker', 'F')
+        self.call('claim', '--owner', 'g-worker')
+        original = self.state.read_bytes()
+        archived = json.loads(original)
+        next(t for t in self.data['tasks'] if t['id'] == 'F')['closure'].append('New acceptance')
+        self.write_backlog()
+        for owner in ['g-worker', 'h-worker']:
+            self.assertIn('backlog changed', self.call('claim', '--owner', owner, valid=False))
+            self.assertEqual(self.state.read_bytes(), original)
+        affected = {'F'}
+        while True:
+            expanded = affected | {t['id'] for t in self.data['tasks']
+                                   if affected.intersection(t['depends_on'])}
+            if expanded == affected:
+                break
+            affected = expanded
+        self.assertEqual(affected, {'F', 'G'})
+        # Operator retains all archived evidence, requeues affected work only.
+        retained = {k: v for k, v in archived['tasks'].items() if k not in affected}
+        self.state = self.folder / 'selective.json'
+        self.state.write_text(json.dumps(self.state_data(**retained)))
+        self.call('validate')
+        self.assertTrue(self.call('claim', '--owner', 'h-worker')['resumed'])
+        self.assertEqual(json.loads(self.state.read_text())['tasks'], retained)
+        self.assertEqual((self.folder / 'state.json').read_bytes(), original)
+        self.assertEqual(archived['tasks']['F']['status'], 'done')
+        self.assertEqual(archived['tasks']['G']['owner'], 'g-worker')
 
     def test_concurrent_different_owners(self):
         with ThreadPoolExecutor(max_workers=8) as pool:

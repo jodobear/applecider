@@ -8,7 +8,7 @@ Use maintained libraries for all cryptography. Use established signer implementa
 
 ## Incremental delivery
 
-Choose the next missing behavior in a real application. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
+Choose the next missing behavior in a real application. Establish [executable acceptance](TESTING.md#executable-behavior) independently before implementation. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
 
 When replacing working code, establish the current behavior first. Switch callers and retire the old path together. Review redesign and optimization separately against that baseline. For a deliberate behavior change, show the old result, the intended difference and the migration in the same PR.
 
@@ -45,6 +45,6 @@ Each application belongs in its own repository and exercises the public interfac
 ## How we judge both products
 
 - **Correctness.** Replay identical evidence, policy, time and relevant history. Compare answers, missing evidence and side effects. Use [TypeScript Applesauce](NOSTR-FIELD-GUIDE.md#evidence-and-scope) as the primary behavioral reference. Record deliberate differences and protect previously accepted cases.
-- **Usability.** Give a fresh coding agent an empty Rust project, public docs and a task. Test the library and SDK separately. Check whether the agent found and used the intended capability, rebuilt it unnecessarily or needed private source. Run the result against unseen cases. Record repairs and inference cost alongside correctness. Repeat representative tasks with human developers.
+- **Usability.** Give a fresh coding agent an empty Rust project, public docs and a task. Test the library and SDK separately. Check whether the agent found and used the intended capability, rebuilt it unnecessarily or needed private source. Run the result against unseen cases. Record repairs alongside correctness. Repeat representative tasks with human developers.
 - **Performance.** Target **100×** over pinned TypeScript Applesauce on comparable application workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. The [first pilot](READ-EXPERIMENTS.md#performance-pilot) covers two local workloads. See [performance criteria](TESTING.md#performance-target).
 - **Portability.** Keep deterministic rules usable without a network driver. Let small consumers omit unused transports and storage engines. Test each advertised target with the capabilities it actually runs.

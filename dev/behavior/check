@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Run pinned cross-language observations and exact Applecider regressions."""
+import argparse
+import collections
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PIN = '6642bf3925e5cfdfd4e17174c094609c3f6d2517'
+PACKAGES = ('core', 'common', 'content', 'relay', 'loaders', 'signers', 'accounts',
+            'actions', 'react', 'sqlite', 'wallet', 'wallet-connect', 'extra')
+PHASES = ('D', 'E', 'F', 'G', 'H', 'I', 'later')
+ID = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
+SUMMARY = re.compile(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;.*$', re.M)
+
+
+class Invalid(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Invalid(message)
+
+
+def pairs(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, f'duplicate JSON key: {key}')
+        result[key] = value
+    return result
+
+
+def decode(value):
+    def invalid_constant(value):
+        raise Invalid(f'invalid JSON constant: {value}')
+    return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def reference_cases(root):
+    path = root / 'dev/behavior/reference/cases.json'
+    seal = (root / 'dev/behavior/reference.sha256').read_text().strip()
+    require(digest(path) == seal, 'reference spec changed: review case diff, then update reference.sha256')
+    rows = decode(path.read_text())
+    require(type(rows) is list and rows, 'reference cases must be a nonempty array')
+    seen = set()
+    for row in rows:
+        require(type(row) is dict, 'reference case must be an object')
+        keys = {'id', 'package', 'behavior', 'source', 'phase', 'kind', 'ts'}
+        require(row.get('kind') in ('parity', 'deviation', 'gap'), 'unknown reference kind')
+        if row['kind'] != 'gap':
+            keys.add('rust')
+        require(set(row) == keys, f'invalid reference fields: {row.get("id")}')
+        validate_identity(row, seen)
+        require(row['package'] in PACKAGES, f'unknown package: {row["package"]}')
+        require(type(row['source']) is str and row['source'].startswith(f'packages/{row["package"]}/src/')
+                and '..' not in Path(row['source']).parts, f'invalid source: {row["id"]}')
+        if row['kind'] != 'gap':
+            same = canonical(row['ts']) == canonical(row['rust'])
+            require(same == (row['kind'] == 'parity'), f'kind/expectation mismatch: {row["id"]}')
+    require(any(r['kind'] != 'gap' for r in rows), 'no paired reference cases')
+    return rows
+
+
+def validate_identity(row, seen):
+    case_id = row.get('id')
+    require(type(case_id) is str and ID.fullmatch(case_id), f'invalid case ID: {case_id}')
+    require(case_id not in seen, f'duplicate case ID: {case_id}')
+    seen.add(case_id)
+    require(row.get('phase') in PHASES, f'invalid phase: {case_id}')
+    require(type(row.get('behavior')) is str and row['behavior'].strip(), f'empty behavior: {case_id}')
+
+
+def requirements(root):
+    path = root / 'dev/behavior/requirements.json'
+    seal = (root / 'dev/behavior/requirements.sha256').read_text().strip()
+    require(digest(path) == seal, 'requirements changed: review spec diff, then update requirements.sha256')
+    rows = decode(path.read_text())
+    require(type(rows) is list and rows, 'requirements must be a nonempty array')
+    seen = set()
+    for row in rows:
+        require(type(row) is dict, 'requirement must be an object')
+        validate_identity(row, seen)
+        require(row.get('kind') in ('native', 'pending', 'out-of-scope'), f'invalid requirement kind: {row["id"]}')
+        keys = {'id', 'phase', 'behavior', 'kind'}
+        if row['kind'] == 'native':
+            keys |= {'suite', 'test'}
+            require(type(row.get('suite')) is str and re.fullmatch(r'[a-z_]+', row['suite']), 'invalid suite')
+            require(type(row.get('test')) is str and re.fullmatch(r'[a-z_][a-z_0-9:]*', row['test']), 'invalid test name')
+            require((root / f'tests/{row["suite"]}.rs').is_file(), f'missing suite: {row["suite"]}')
+        else:
+            keys.add('next')
+            require(type(row.get('next')) is str and row['next'].strip(), f'missing next action: {row["id"]}')
+        require(set(row) == keys, f'invalid requirement fields: {row["id"]}')
+    return rows
+
+
+def check_keys(observed, expected, label):
+    require(type(observed) is dict, f'{label}: expected JSON object')
+    missing = sorted(set(expected) - set(observed))
+    extra = sorted(set(observed) - set(expected))
+    require(not missing and not extra, f'{label}: missing IDs {missing}; extra IDs {extra}')
+
+
+def rust_observed(output, expected):
+    # Single-threaded libtest prints its test label before uncaptured stdout.
+    lines = re.findall(r'^(?:test \S+ \.\.\. )?E5_OBSERVED=(.*)$', output, re.M)
+    require(len(lines) == 1, 'Rust: expected exactly one E5_OBSERVED= line')
+    summaries = SUMMARY.findall(output)
+    require(len(summaries) == 1 and int(summaries[0][0]) > 0
+            and summaries[0][1:] == ('0', '0'), 'Rust: missing/nonpassing/ignored test evidence')
+    observed = decode(lines[0])
+    check_keys(observed, expected, 'Rust')
+    return observed
+
+
+def exact_evidence(output, name):
+    names = re.findall(r'^test (\S+) \.\.\. (\S+)\s*$', output, re.M)
+    require(names == [(name, 'ok')], f'exact test evidence mismatch: wanted {name}, got {names}')
+    require(SUMMARY.findall(output) == [('1', '0', '0')], f'{name}: expected 1 passed, 0 failed, 0 ignored')
+
+
+def compare(case, ts, rust):
+    result = dict(case)
+    result['actual'] = {'ts': ts}
+    expected = {'ts': case['ts']}
+    if case['kind'] != 'gap':
+        expected['rust'] = case['rust']
+        result['actual']['rust'] = rust
+    result['intended'] = expected
+    result['status'] = 'rust-gap' if case['kind'] == 'gap' else 'passed'
+    if canonical(expected) != canonical(result['actual']):
+        result['status'] = 'failed'
+        before = json.dumps(expected, indent=2, sort_keys=True).splitlines()
+        after = json.dumps(result['actual'], indent=2, sort_keys=True).splitlines()
+        result['diff'] = '\n'.join(difflib.unified_diff(before, after, 'intended', 'observed', lineterm=''))
+    result['observation'] = ('no-rust-evidence' if case['kind'] == 'gap' else
+                             'observed-divergence' if canonical(ts) != canonical(rust) else 'observed-parity')
+    return result
+
+
+class Executor:
+    def __init__(self, root):
+        self.root = root
+        self.logs = Path(tempfile.mkdtemp(prefix='applecider-behavior-'))
+        self.env = dict(os.environ, CARGO_TERM_COLOR='never', RUST_TEST_THREADS='1', CARGO_BUILD_JOBS='2')
+        self.commands = []
+        self.profile = None
+
+    def run(self, label, command, extra=None):
+        log = self.logs / f'{len(self.commands):02d}-{label}.log'
+        self.commands.append({'command': command, 'log': str(log)})
+        env = dict(self.env, **(extra or {}))
+        with log.open('w') as output:
+            process = subprocess.Popen(command, cwd=self.root, env=env, stdout=output,
+                                       stderr=subprocess.STDOUT if label != 'ts' else subprocess.PIPE,
+                                       text=True, start_new_session=True)
+            try:
+                _, stderr = process.communicate(timeout=900)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise Invalid(f'{label}: stopped; see {log}')
+        if stderr:
+            log.with_suffix('.stderr').write_text(stderr)
+            self.commands[-1]['stderr_log'] = str(log.with_suffix('.stderr'))
+        require(process.returncode == 0, f'{label}: exit {process.returncode}; see {log}')
+        return log.read_text()
+
+    def native(self, case):
+        env = None
+        if case['suite'] == 'profile_cli':
+            if self.profile is None:
+                output = self.run('profile-build', ['cargo', 'build', '--locked', '--example', 'profile', '--message-format=json'])
+                artifacts = []
+                for line in output.splitlines():
+                    if line.startswith('{'):
+                        item = decode(line)
+                        if item.get('target', {}).get('name') == 'profile' and item.get('executable'):
+                            artifacts.append(item['executable'])
+                require(len(artifacts) == 1 and Path(artifacts[0]).is_file(), 'missing profile executable')
+                self.profile = artifacts[0]
+            env = {'PROFILE_EXAMPLE': self.profile}
+        command = ['cargo', 'test', '--locked', '--test', case['suite'], '--', case['test'], '--exact']
+        if case['suite'] == 'profile_cli':
+            command.append('--ignored')
+        output = self.run(case['id'], command, env)
+        exact_evidence(output, case['test'])
+        return dict(case, status='passed', intended={'passed': 1, 'ignored': 0},
+                    actual={'passed': 1, 'ignored': 0}, observation='native-regression', command=command)
+
+
+def report(root, args):
+    native = requirements(root)
+    # Native focus never invokes or requires Node or the reference test target.
+    focused_native = args.case and any(r['id'] == args.case for r in native)
+    shared = [] if focused_native else reference_cases(root)
+    rows = shared + native
+    require(len({r['id'] for r in rows}) == len(rows), 'IDs collide across catalogues')
+    if args.case:
+        require(any(r['id'] == args.case for r in rows), f'unknown case ID: {args.case}')
+        selected = [r for r in rows if r['id'] == args.case]
+    else:
+        selected = rows
+    rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    result = {'revision': rev, 'ts_revision': PIN, 'cases': [], 'commands': [],
+              'provenance': {'requirements_sha256': digest(root / 'dev/behavior/requirements.json')},
+              'scope': 'Named cases only; no package-wide or external-client conformance claim.',
+              'worktree_status': subprocess.check_output(['git', 'status', '--porcelain'], cwd=root, text=True).splitlines()}
+    for relative in ('dev/behavior/check', 'dev/behavior/reference/cases.json',
+                     'dev/behavior/reference/run', 'tests/behavior_reference.rs', 'Cargo.lock'):
+        if (root / relative).is_file():
+            result['provenance'][relative] = digest(root / relative)
+    if args.list or args.gaps:
+        result['cases'] = [dict(r, status='not-run' if r['kind'] in ('native', 'parity', 'deviation')
+                                     else 'rust-gap' if r['kind'] == 'gap' else r['kind'])
+                           for r in selected if not args.gaps or r['kind'] in ('gap', 'pending', 'out-of-scope')]
+    else:
+        executor = Executor(root)
+        try:
+            upstream = [r for r in selected if r['kind'] in ('parity', 'deviation', 'gap')]
+            ts = rust = {}
+            if upstream:
+                ts = decode(executor.run('ts', [str(root / 'dev/behavior/reference/run')]))
+                check_keys(ts, [r['id'] for r in shared], 'TS')
+                if any(r['kind'] != 'gap' for r in upstream):
+                    rust = rust_observed(executor.run('rust', ['cargo', 'test', '--locked', '--test',
+                        'behavior_reference', '--', '--nocapture']), [r['id'] for r in shared if r['kind'] != 'gap'])
+            for row in selected:
+                try:
+                    if row['kind'] == 'native':
+                        item = executor.native(row)
+                    elif row['kind'] in ('pending', 'out-of-scope'):
+                        item = dict(row, status=row['kind'], observation='no-evidence')
+                    else:
+                        item = compare(row, ts[row['id']], rust.get(row['id']))
+                except (Invalid, OSError, ValueError) as error:
+                    item = dict(row, status='error', error=str(error), observation='invalid-evidence')
+                result['cases'].append(item)
+        except (Invalid, OSError, ValueError) as error:
+            result['error'] = str(error)
+        result['commands'] = executor.commands
+        if args.case and not executor.commands:
+            result.setdefault('error', f'{args.case}: no executable evidence; inspect status and next guidance')
+    result['counts'] = dict(sorted(collections.Counter(r['status'] for r in result['cases']).items()))
+    result['packages'] = {p: {'exercised': [r['id'] for r in result['cases'] if r.get('package') == p
+                                         and 'ts' in r.get('actual', {})
+                                         and r['status'] in ('passed', 'rust-gap', 'failed')],
+                             'named': [r['id'] for r in shared if r['package'] == p],
+                             'untested': 'Other exports and caller behaviors remain untested.'}
+                          for p in PACKAGES}
+    result['next_gaps'] = [r['id'] for r in sorted(rows, key=lambda r: (PHASES.index(r['phase']), r['id']))
+                           if r['kind'] in ('gap', 'pending')]
+    result['ok'] = not result.get('error') and not any(r['status'] in ('failed', 'error') for r in result['cases'])
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--list', action='store_true', help='list named cases without running tools')
+    mode.add_argument('--gaps', action='store_true', help='show Rust gaps and roadmap requirements without running tools')
+    parser.add_argument('--case', metavar='ID', help='run one exact case; native cases need only Cargo')
+    parser.add_argument('--json', action='store_true', help='emit one JSON report')
+    args = parser.parse_args()
+    try:
+        result = report(ROOT, args)
+    except (Invalid, OSError, ValueError, subprocess.SubprocessError) as error:
+        result = {'ok': False, 'error': str(error), 'cases': [], 'counts': {}}
+    if args.json:
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+    else:
+        print(f'Rust {result.get("revision", "unknown")} / TS {PIN}')
+        for row in result['cases']:
+            print(f'{row["id"]}: {row["status"]} | {row["behavior"]}')
+            if row.get('diff'):
+                print(row['diff'])
+            if row.get('error'):
+                print(row['error'])
+            if row.get('next'):
+                print(f'  next: {row["next"]}')
+        print('Counts: ' + canonical(result['counts']))
+        for package, coverage in result.get('packages', {}).items():
+            print(f'{package}: {len(coverage["exercised"])} TS cases exercised, '
+                  f'{len(coverage["named"])} named; other behaviors untested')
+        if result.get('commands'):
+            print('Logs: ' + str(Path(result['commands'][0]['log']).parent))
+        if result.get('error'):
+            print(result['error'], file=sys.stderr)
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

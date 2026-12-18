@@ -77,7 +77,7 @@ Keep one package initially. Test the external caller in CI with the network feat
 
 ## What would change this recommendation?
 
-First give a fresh agent an empty project and the two-view task using only public docs. Fail the exercise if it needs a second store, loses the timeout, accepts the forgery or stops Alice. Replay locally on every relevant change. Spend inference on fresh attempts when public behavior or docs change.
+First give a fresh agent an empty project and the two-view task using only public docs. Fail the exercise if it needs a second store, loses the timeout, accepts the forgery or stops Alice. Replay locally on every relevant change. Use fresh blind trials for meaningful API, usability or discoverability changes; otherwise replay saved consumers.
 
 Before optimizing, replay the same signed events, duplicates, evictions and slow readers against pinned Applesauce and Rust. Check identical required outputs, verification work and retention first. Measure verified events per second, p95 time to visible update, peak memory and requests separately. The [first performance pilot](READ-EXPERIMENTS.md#performance-pilot) covers imports and a bounded query. The [100× target](PRODUCT.md#how-we-judge-both-products) still needs end-to-end measurements.
 
