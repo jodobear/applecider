@@ -20,7 +20,10 @@ futures-util = "0.3"
 TOML
     cargo generate-lockfile --offline --manifest-path "$project/Cargo.toml"
     cargo doc --locked --no-deps --quiet
-    cp -R "${CARGO_TARGET_DIR:-target}/doc" "$project/public"
+    mkdir "$project/public"
+    # Leave source HTML and unrelated crates outside the consumer project.
+    docs="${CARGO_TARGET_DIR:-target}/doc"
+    cp -R "$docs"/{applecider,crates.js,help.html,search.index,settings.html,static.files,trait.impl,type.impl} "$project/public/"
     cat > "$project/task.txt" <<'TASK'
 Build feed-probe using public Applecider APIs and the supplied dependencies.
 Run offline. Only inspect this project and public docs under public/applecider.
@@ -45,7 +48,9 @@ TASK
     (cd "$project" && CARGO_TARGET_DIR="$project/target" cargo build --locked --offline)
     cd "$root"
     export FEED_PROBE="$project/target/debug/feed-probe"
-    cargo test --locked --test consumer -- --ignored --nocapture
+    log=$(mktemp "${TMPDIR:-/tmp}/applecider-consumer-check.XXXXXXXX")
+    cargo test --locked --test consumer -- --ignored --exact public_feed --nocapture | tee "$log"
+    grep -q '^test result: ok. 1 passed' "$log" || { echo "Consumer check did not run" >&2; exit 1; }
     ;;
   *) echo "usage: dev/consumer new | check PROJECT" >&2; exit 2 ;;
 esac

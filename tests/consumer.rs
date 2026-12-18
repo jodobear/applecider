@@ -112,7 +112,19 @@ async fn exercise(first_cap: usize) {
     send(&mut socket, json!(["EVENT", live, row])).await;
   }
   assert_eq!(probe.line().await, format!("live {}", id(CAROL_NOTE_2100)));
-  assert_eq!(probe.line().await, "timeout");
+  if first_cap == 5 {
+    assert_eq!(probe.line().await, "timeout");
+  } else {
+    // Only settle the refresh after the app has printed a live update.
+    send(&mut socket, json!(["EOSE", profile])).await;
+  }
+  if first_cap == 0 {
+    let (sub, _) = request(&mut socket, Some(&live)).await;
+    send(&mut socket, json!(["CLOSED", sub, "blocked"])).await;
+    drop(socket);
+    probe.finish(false).await;
+    return;
+  }
   let mut notes: Vec<Event> =
     serde_json::from_str(include_str!("profile_trace/sdk/history.json")).unwrap();
   notes.sort_by(applecider::compare_events_newest_first);
@@ -163,6 +175,7 @@ async fn public_feed() {
     }
     exercise(5).await;
     exercise(7).await;
+    exercise(0).await;
   })
   .await
   .expect("consumer stalled");
