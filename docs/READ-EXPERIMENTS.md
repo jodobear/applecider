@@ -61,7 +61,30 @@ The [history tests](../tests/profile_trace/sdk/history.rs) now exercise both rel
 
 One fresh agent built a [headless consumer](TESTING.md#fresh-consumer-trial) from rustdoc. Default Rust 1.94.1 failed the version check. The first Rust 1.100.1 build passed without source edits. The generated project now pins the toolchain. Hidden checks covered a forged cache entry, live updates during a refresh, timeout, EOSE, changing caps and a refused page. The app compared only the first 20 visible notes. This exercise says nothing about off-screen updates or general agent success rates.
 
-The [paired runner](TESTING.md#paired-import-and-read-check) measures the current scan algorithm separately from the indexed prototype above. A preliminary 8,192-note run on a busy i7-1355U showed faster imports and slower queries than Applesauce in every pair. Prioritize an ordered time index experiment. Keep the scan as the reference and account for update time, eviction, refusal and extra memory before adopting an index.
+The first [paired runner](TESTING.md#paired-import-and-read-check) run measured the scan separately from the indexed prototype above. A preliminary 8,192-note run on a busy i7-1355U showed faster imports and slower queries than Applesauce in every pair. This prompted the index comparison below.
+
+## Indexed timeline measurements
+
+The [index](../src/store/timeline.rs) holds global and author ranges in one ordered set. A trial with 8,192 distinct authors used about 0.4 MiB more peak process memory than the time-only index. Separate trees for those authors added about 3 MiB. The store adds both positions after admission and removes both on eviction. Repeated sightings leave them alone. Multiple-author reads keep one head per nonempty selected range. Exact IDs keep at most the requested number of distinct matches after each lookup.
+
+Preliminary runs on a busy Linux i7-1355U with Rust 1.100.1 and Node 26.15. Use the [measurement commands](TESTING.md#index-and-live-feed-costs). These measurements compare the first combined time and author index with the Rust scan. The later multiple-author merge and exact ID paths need separate measurements. Three alternating pairs per batch, using 1,000 page reads at 512 and 8,192 notes, 100 reads at 65,536. The largest input groups four notes per second and mixes recurring and rare authors.
+
+| Notes | Newest 50, median scan/index time ratio | Observed range | Median peak KiB, scan to index |
+|---:|---:|---:|---:|
+| 512 | 11.0× | 10.3 to 11.7 | 4,212 to 4,388 |
+| 8,192 | 297× | 118 to 374 | 14,872 to 15,736 |
+| 65,536 | 2,745× | 2,429 to 6,117 | 94,636 to 101,316 |
+
+Maintaining the index cost more per insert. At 8,192 notes, median time to insert the first 4,096 already verified rows rose from 7.2 to 21.1 ms. Median p95 for a 64-insert eviction burst plus one read rose from 0.39 to 0.63 ms. At 65,536 notes the same burst measurement fell from 22.6 to 1.74 ms. The [SDK replay](TESTING.md#index-and-live-feed-costs) at 8,192 notes gave median p95 of 5.37 ms with the scan and 2.57 ms with the index over five pairs.
+
+The separate Applesauce comparison used 8,192 signed notes with unique seconds, eight authors and three pairs per verifier. Ratios below divide TypeScript time by indexed Rust time, including 1,000 queries per read batch.
+
+| Verifier | Import | Newest 50 | One author |
+|---|---:|---:|---:|
+| Default JS | 14.5× | 23.4× | 34.7× |
+| Full WASM | 3.8× | 30.9× | 41.4× |
+
+The verifier runs only during import. Differences between read runs reflect timing variation. All medians fall short of the 100× Applesauce target. Repeat on an idle host before making performance guarantees.
 
 ## Implementation order
 
@@ -69,6 +92,6 @@ The [paired runner](TESTING.md#paired-import-and-read-check) measures the curren
 2. Add the local bounded snapshot and change cursor. Require agreement with scan and sort under permutation, same-second ties, duplicate sightings, lag, eviction and refusal. Then attach the independent page loader and replay both cap patterns through the scripted relay.
 3. Exercise a headless feed in a separate consumer. Give a fresh agent the public docs and an empty project. Require cached first render, continued updates during profile refresh, explicit timeout, gap repair and clean close. Reject private imports, a second ad hoc store or reimplemented verification.
 4. Repeat with a second grant, revoke during an in-flight read, then reopen. Check delivery and diagnostic isolation. Keep shared restricted stores disabled until this includes eviction and stale rank history.
-5. Measure dense and sparse feeds at 512, 8,192 and 65,536 retained events. Include duplicate sources, ties, bursts and slow readers. Record p95 time to visible update, queue delay, peak bytes, requests and verification counts. Add an author index only if scans dominate. Add bounded verification workers only if inline verification delays control work. Re-run the same accepted cases after each change.
+5. Measure dense and sparse feeds at 512, 8,192 and 65,536 retained events. Include duplicate sources, ties, bursts and slow readers. Record p95 time to visible update, queue delay, peak bytes, requests and verification counts. Measure author ranges against the global index on each sparse workload. Add bounded verification workers only if inline verification delays control work. Re-run the same accepted cases after each change.
 
 Keep fixtures and cheap deterministic tests local. Repeat fresh-agent exercises on changes to public interfaces or docs. A failed replay needs a preserved input and an explanation of the changed rule. Escalate changes to trust, permissions, dependency policy or public compatibility. Routine implementation choices can proceed from these tests.

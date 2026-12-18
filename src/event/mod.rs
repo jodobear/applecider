@@ -143,8 +143,7 @@ impl Filter {
 
   /// Returns whether `event` satisfies every constraint in this filter.
   ///
-  /// `limit` does not affect matching. Relays apply it to stored history; this
-  /// crate does not apply it locally.
+  /// `limit` does not affect matching. Timeline queries apply it after matching.
   pub fn matches(&self, event: &Event) -> bool {
     if self
       .ids

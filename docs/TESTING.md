@@ -4,7 +4,7 @@
 
 ## Concurrent reads
 
-Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
+Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
 
 For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. It uses the local `origin/master` reference by default. Supply another local revision to pin a run. It prints both commits, merges inside a disposable clone with its own Cargo target, then runs both checks. It does not update remote references, publish work or resolve conflicts. Use trusted inputs. The check executes code from both revisions.
 
@@ -20,6 +20,24 @@ For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. 
 Run [`dev/bench/run 512 5 1000`](../dev/bench/run) for 512 signed notes, five measured pairs per verifier and 1,000 queries per selector. On Linux, use `taskset -c 5 dev/bench/run 8192 3 100` to repeat the larger workload on an available CPU. Inputs support up to 65,536 notes. Use Node 26, npm, Rust release builds, curl, tar, sha256sum and lscpu. The runner checks the pinned source archive digest and installs locked JS dependencies in a temporary directory. Set `APPLESAUCE_ARCHIVE` to an absolute path for a cached tarball. With a populated npm cache, use `npm_config_offline=true`.
 
 Each pair parses and verifies identical JSON in fresh stores. Eight published test keys, shuffled unique seconds, no eviction. After one warmup per verifier, TS runs first, followed by Rust. The runner compares all ordered IDs and the newest 50 overall and for one author against an independent sort. A mismatch fails the run. Read batches exclude import. The printed directory contains `environment`, `events.json`, raw milliseconds in `samples.jsonl` and paired TS/Rust ratios in `summary.jsonl`. Keep the full directory with any performance report. Run on an idle host for decisions. This microbenchmark excludes relay traffic, duplicate sources, tie policies, UI latency and peak memory.
+
+### Index and live feed costs
+
+For a Rust comparison build `cargo build --locked --release --example timeline_measure` on both revisions in separate checkouts. Use workers that support the same measurements. Commit `3fa7cc3` adds the measurement worker to the scan baseline. On Linux with GNU time run [`dev/bench/store`](../dev/bench/store) with the signed JSON batch and the absolute paths of the two binaries.
+
+```sh
+taskset -c 5 dev/bench/store "$BATCH" "$BEFORE" "$AFTER" --pairs 5 --rounds 1000
+```
+
+Use 128 to 65,536 distinct signed kind-1 notes in multiples of 128. The checker alternates workers and validates the ordered IDs. Each pair in `samples.jsonl` lists before then after. Ratios divide before by after. Peak KiB includes the whole process. The second mode verifies first, then times filling a half-size store, duplicate inserts, bursts of 64 inserts with eviction followed by a page read, deep reads and queries for the least frequent retained author. Read timings cover all rounds. Burst p95 has nanosecond units and includes one read. Small datasets provide few bursts.
+
+For the [SDK replay](../tests/profile_trace/sdk.rs), set `APPLECIDER_NOTES` to the absolute path of a batch of at least 512 notes. Run the same test on both revisions. A run must print 64 bursts and pass one test.
+
+```sh
+cargo test --release --locked --test profile_trace -- --ignored --exact sdk::bench_live_timeline_with_profile_refresh --nocapture
+```
+
+The scripted socket sends four new notes and one duplicate per burst. Latency starts before sending and ends when the active observer sees the fourth commit. The test drains the duplicate before the next burst. Verification stays enabled. A second reader skips intermediate revisions and checks the final 50 IDs. A profile refresh stays active across both halves. These times exclude real network delay and UI rendering.
 
 ## Which tool for which question
 
