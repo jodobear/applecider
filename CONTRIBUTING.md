@@ -66,15 +66,25 @@ When baseline fails, compare against it. Report skipped checks, blockers, new fa
 
 ## Review
 
-Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of the changed expectation before merge. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
-
-Trace each changed lifecycle through [cancellation and cleanup](docs/TESTING.md#behavior-across-implementations). After rebasing, check incoming fixes, callbacks and tests against the final diff. Repeat affected checks on the new tip.
-
-Make one simplification pass over whole PR. Prefer fresh reviewer. For trivial change or unavailable reviewer, self-review. Give reviewer outcome, relevant callers, one failure worth trying. For small docs PR, check accuracy and cut repetition.
+Match review depth to caller risk, including automated PRs. For a small docs fix, check accuracy and cut repetition. Trace each PR claim to the diff and supporting evidence. Verify that tests catch the caller's failure and that CI ran the relevant cases. Flag coverage gaps without repeating CI diagnostics.
 
 Inspect `git diff <base>...<head>`, run `git diff --check <base>...<head>` using actual target and submitted tip. Check `git status --short` for work outside diff. During edits, use `git diff --check HEAD` for tracked work.
 
-Can existing API or smaller change suffice? Does each rule have one owner? Remove redundant branches, abstractions, checks, weak tests while preserving validation and distinct contracts. Tests must catch caller's failure. Recheck affected behavior after edits. Clean review may need no changes.
+Check related issues and PRs across affected repositories. Judge the need to rebase by how incoming changes affect the PR. Preserve independently useful commits. Consult history when intent is unclear. Report an existing defect if the change exposes or worsens it.
+
+Trace changed lifecycles through [cancellation and cleanup](docs/TESTING.md#behavior-across-implementations). At trust boundaries, check malformed input, verification before use, permissions and secret exposure. For new crates, features, build tools or services, check necessity, privileges and deployment costs on affected targets.
+
+Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of changed expectations and check exceptions before merge. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
+
+Make one simplification pass over the whole PR. Prefer a fresh reviewer. Where independent review is optional, self-review for trivial changes or when no reviewer is available. Give the reviewer the outcome, affected callers and one failure worth trying. Can the existing API suffice? Does each rule have one owner? Remove redundancy while preserving validation and distinct contracts. Recheck affected behavior after edits.
+
+### Findings and follow-up
+
+Lead with the highest impact. Distinguish **blockers**, **follow-ups** and **questions**. For each, identify the affected caller, consequence and evidence, then suggest the smallest fix or check that would resolve it. Use full commit SHA permalinks for durable findings, external code and historical comparisons. Keep private evidence in its owning repository.
+
+On re-review, lead with changes since the reviewed commit. Revisit prior findings and affected interactions. After a rebase, check incoming fixes, callbacks and tests against the final diff. Repeat affected checks on the new tip.
+
+End with **merge** when ready, **merge with follow-ups** for nonblocking work, **request changes** for confirmed blockers or **blocked pending evidence** when required checks or review are missing. Name any outstanding work.
 
 ## Documentation ownership
 
