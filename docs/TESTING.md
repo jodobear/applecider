@@ -105,6 +105,38 @@ Timings include delivery to all views and exclude setup, network I/O and reconne
 
 Revisit shared decoding when several sustained subscriptions share one socket and repeated decoding costs matter. Check immediate replies, independent cancellation, lag, diagnostics and session boundaries through the real driver before adoption.
 
+### Managed-driver decoding comparison
+
+```sh
+cargo test --locked --release --test relay_benchmarks managed_shared_decoding -- --ignored --nocapture --test-threads=1
+cargo test --locked --test relay_benchmarks managed_
+```
+
+The [managed fixture](../tests/relay_benchmarks/managed.rs) compares per-view `Nip01Codec` decoding with a benchmark-only routed adapter. Both use `managed_socket_with_connector`, the real `SocketDriver` and a scripted transport. Each fixture binds one finite session. The adapter adds a decoding task, a 64-slot decoded broadcast queue and an event source that holds extra demand until teardown. Its task and driver are joined. This compares active delivery costs; it does not establish equivalent lazy activation or idle demand lifetime.
+
+Cases use 1, 2 and 8 views with signed profile duplicates, malformed EVENTs and synthetic 64-tag events. Synthetic tags invalidate the signature and exercise decoding only. Nine samples alternate method order. Every sample prints setup, steady delivery and teardown microseconds plus exact frame/reply count. Steady timing includes enqueueing, delivery to every view, draining unrelated replies through pending after each complete batch, outcome assertions and, for signed duplicates, matching, verification and insertion into a prepopulated store. Setup includes subscription admission, immediate EOSE observation, frame construction, store preparation and one untimed batch with complete payload agreement. Printed frame counts cover steady batches only. No network or build cost is measured.
+
+Ordinary controls check immediate finite/live replies, diagnostics, cancellation with continued sibling delivery, explicit manager loss and decoded-queue loss, and rejection of old commands/frames after replacement on the same manager. The extra queue can change loss counts; tests require explicit loss from each queue rather than identical missed counts between methods. Neither fixture measures general scheduling progress or native WebSocket throughput. Production shared decoding remains deferred. The older comparison still prints summaries of its nine internal samples, without raw samples or separate setup timings.
+
+
+Rust 1.100.1 release measurements on one pinned Linux x86-64 CPU, nine alternating samples per method, gave these microseconds per input frame. Ranges retain every sample.
+
+| Case | Views | Per-view median, min..max | Routed median, min..max | Routed faster pairs |
+|---|---:|---|---|---:|
+| Verified | 1 | 67.55, 64.22..71.26 | 68.54, 65.74..74.61 | 2/9 |
+| Verified | 2 | 64.79, 62.58..73.27 | 65.21, 62.67..68.49 | 7/9 |
+| Verified | 8 | 68.93, 67.67..76.43 | 63.19, 60.65..70.04 | 9/9 |
+| Malformed | 1 | 3.79, 3.59..4.09 | 4.44, 4.21..4.74 | 0/9 |
+| Malformed | 2 | 4.02, 3.96..4.12 | 3.64, 3.49..3.93 | 9/9 |
+| Malformed | 8 | 10.10, 9.60..10.63 | 4.84, 4.49..5.22 | 9/9 |
+| Tags64 | 1 | 19.77, 19.14..19.89 | 20.23, 19.60..20.34 | 0/9 |
+| Tags64 | 2 | 36.47, 34.94..41.94 | 33.46, 31.66..37.11 | 9/9 |
+| Tags64 | 8 | 147.75, 137.32..186.18 | 34.66, 33.17..40.27 | 9/9 |
+
+For eight verified views, setup medians were 321.70 µs per-view and 265.34 µs routed; teardown medians were 42.16 and 41.31 µs. Setup includes fixture/event/store preparation, so these totals do not isolate task creation. Routed decoding won all nine pairs at eight verified views, but only two pairs at one view. The extra task, queue and demand lifetime remain costs. Keep production shared decoding deferred and keep scans for one-author filters.
+
+The two older release workloads also ran three times before and after this benchmark-only addition. Frame and membership executables had identical before/after hashes. Their outputs remain aggregate timers or nine-sample summaries, with no separate setup or raw internal samples. Timing variation across those runs establishes no production speed change. These measurements cover this scripted driver and event mix only.
+
 ## Local relays
 
 `dev/relays/compose.yaml` starts the relays and the proxy. Images are pinned by digest. Every start begins with empty databases, and the local-relay tests can run again without a restart. CI runs them in the "Local relays" job.
