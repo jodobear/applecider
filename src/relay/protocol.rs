@@ -441,13 +441,13 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
 /// fields beyond these supported forms return [`Nip01DecodeError`].
 ///
 /// ```
-/// use rustic_applesauce::relay::{RelayMessageMetadata, decode_relay_message_with_metadata};
+/// use applecider::relay::{RelayMessageMetadata, decode_relay_message_with_metadata};
 ///
 /// let reply = decode_relay_message_with_metadata(
 ///   r#"["CLOSED","req","rate-limited: later","2500"]"#,
 /// )?;
 /// assert_eq!(reply.metadata, Some(RelayMessageMetadata::Params("2500".into())));
-/// # Ok::<(), rustic_applesauce::relay::Nip01DecodeError>(())
+/// # Ok::<(), applecider::relay::Nip01DecodeError>(())
 /// ```
 pub fn decode_relay_message_with_metadata(
   raw: &str,

@@ -1,9 +1,9 @@
 [package]
-name = "rustic-applesauce"
+name = "applecider"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Learning project: nostr stream primitives"
+description = "Rust library for verifying, storing and streaming Nostr events"
 license = "MIT"
 repository = "https://github.com/jodobear/rustic-applesauce"
 keywords = ["nostr", "relay", "websocket", "async", "stream"]

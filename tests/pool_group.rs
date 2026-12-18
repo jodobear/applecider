@@ -1,14 +1,14 @@
 //! Black-box adversarial checks for the public pool and group contracts.
 
-use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use rustic_applesauce::relay::{
+use applecider::relay::{
   DynamicRelayGroup, GroupConfig, GroupOperationError, GroupRelayError, GroupRequestCondition,
   GroupRequestOptions, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayGroup,
   RelayIdentity, RelayMessage, RelayPool, ReqAdmissionError, ReqMode, RequestEvent,
   TypedRelaySocket, all_conditions,
 };
-use rustic_applesauce::streams::{BoxStream, Driver, OperationSpec, SendError};
-use rustic_applesauce::{Event, Filter};
+use applecider::streams::{BoxStream, Driver, OperationSpec, SendError};
+use applecider::{Event, Filter};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,7 +19,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 #[derive(Clone, Debug)]
 struct Parent;
-impl rustic_applesauce::relay::ParentSignal for Parent {}
+impl applecider::relay::ParentSignal for Parent {}
 
 #[derive(Clone)]
 struct TestSocket {
@@ -44,8 +44,8 @@ impl TypedRelaySocket for TestSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     let events = self.events.clone();
     let requests = Arc::clone(&self.requests);
     let send_eose = self.send_eose;
@@ -67,8 +67,7 @@ impl TypedRelaySocket for TestSocket {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     self.publications.fetch_add(1, Ordering::SeqCst);
     Box::pin(async { Ok(()) })
   }
@@ -129,7 +128,7 @@ impl RelayFactory for BurstFactory {
   fn create(
     &self,
     _: &RelayIdentity,
-    _: &rustic_applesauce::relay::PoolConfig,
+    _: &applecider::relay::PoolConfig,
   ) -> Result<(Relay<BurstSocket>, Driver), Infallible> {
     let (events, _) = broadcast::channel(64);
     Ok((
@@ -162,8 +161,8 @@ impl TypedRelaySocket for BurstSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     let events = self.events.clone();
     let event_count = self.event_count;
     Box::pin(async move {
@@ -194,8 +193,7 @@ impl TypedRelaySocket for BurstSocket {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     Box::pin(async { Ok(()) })
   }
   fn capabilities(&self) -> RelayCapabilities {
@@ -211,7 +209,7 @@ impl RelayFactory for SilentFactory {
   fn create(
     &self,
     _: &RelayIdentity,
-    _: &rustic_applesauce::relay::PoolConfig,
+    _: &applecider::relay::PoolConfig,
   ) -> Result<(Relay<TestSocket>, Driver), FactoryError> {
     self.creates.fetch_add(1, Ordering::SeqCst);
     let (events, _) = broadcast::channel(16);
@@ -264,7 +262,7 @@ impl RelayFactory for TestFactory {
   fn create(
     &self,
     identity: &RelayIdentity,
-    _: &rustic_applesauce::relay::PoolConfig,
+    _: &applecider::relay::PoolConfig,
   ) -> Result<(Relay<TestSocket>, Driver), FactoryError> {
     if self.fail.as_ref() == Some(identity) {
       return Err(FactoryError);
@@ -307,7 +305,7 @@ fn pool(
 
 #[test]
 fn pool_defaults_remain_immutable_across_independent_overrides() {
-  let defaults = rustic_applesauce::relay::PoolConfig::default();
+  let defaults = applecider::relay::PoolConfig::default();
   let first = defaults
     .clone()
     .with_retry_attempts(1)
@@ -327,7 +325,7 @@ fn pool_defaults_remain_immutable_across_independent_overrides() {
 
 #[tokio::test]
 async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
-  let defaults = rustic_applesauce::relay::PoolConfig::default().with_operation_capacity(1);
+  let defaults = applecider::relay::PoolConfig::default().with_operation_capacity(1);
   let (pool, _) = RelayPool::new(BurstFactory { event_count: 4 }, defaults.clone()).unwrap();
   let pooled = pool.relay("wss://relay.example").unwrap();
   let overridden = pooled.clone().with_operation_capacity(8).unwrap();
@@ -346,7 +344,7 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
     .await;
   assert!(constrained.iter().any(|item| matches!(
     item,
-    Err(rustic_applesauce::relay::PooledRelayError::Lagged { .. })
+    Err(applecider::relay::PooledRelayError::Lagged { .. })
   )));
 
   let roomy = overridden
@@ -356,7 +354,7 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
     .await;
   assert!(!roomy.iter().any(|item| matches!(
     item,
-    Err(rustic_applesauce::relay::PooledRelayError::Lagged { .. })
+    Err(applecider::relay::PooledRelayError::Lagged { .. })
   )));
   assert_eq!(
     roomy
@@ -369,9 +367,9 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
 
 #[derive(Clone, Debug)]
 struct LossParent(u64);
-impl rustic_applesauce::relay::ParentSignal for LossParent {
-  fn stream_error(&self) -> Option<rustic_applesauce::streams::StreamError> {
-    Some(rustic_applesauce::streams::StreamError::Lagged { missed: self.0 })
+impl applecider::relay::ParentSignal for LossParent {
+  fn stream_error(&self) -> Option<applecider::streams::StreamError> {
+    Some(applecider::streams::StreamError::Lagged { missed: self.0 })
   }
 }
 #[derive(Clone)]
@@ -434,8 +432,8 @@ impl TypedRelaySocket for LossSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     let previous = self.attempts.fetch_add(1, Ordering::SeqCst);
     *self.id.lock().unwrap() = Some(id.clone());
     if previous == 0 && self.fail_first {
@@ -456,7 +454,7 @@ impl TypedRelaySocket for LossSocket {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<LossParent>>> {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<LossParent>>> {
     Box::pin(async { Ok(()) })
   }
   fn capabilities(&self) -> RelayCapabilities {
@@ -472,15 +470,15 @@ impl RelayFactory for LossFactory {
   fn create(
     &self,
     id: &RelayIdentity,
-    _: &rustic_applesauce::relay::PoolConfig,
+    _: &applecider::relay::PoolConfig,
   ) -> Result<(Relay<LossSocket>, Driver), Infallible> {
     Ok((Relay::new(self.0[id].clone()), Box::pin(async { Ok(()) })))
   }
 }
 type LossItem = Result<
-  rustic_applesauce::relay::RelayTagged<
+  applecider::relay::RelayTagged<
     RequestEvent,
-    GroupRelayError<Infallible, rustic_applesauce::relay::RelayOperationError<LossParent>>,
+    GroupRelayError<Infallible, applecider::relay::RelayOperationError<LossParent>>,
   >,
   GroupOperationError<String>,
 >;
@@ -518,19 +516,21 @@ async fn lagged_member_cannot_trigger_completion() {
             .zip(sockets.iter().cloned())
             .collect(),
         );
-        let (pool, _) =
-          RelayPool::new(
-            factory,
-            rustic_applesauce::relay::PoolConfig::default()
-              .with_operation_capacity(if socket_loss { 16 } else { 1 }),
-          )
-          .unwrap();
+        let (pool, _) = RelayPool::new(
+          factory,
+          applecider::relay::PoolConfig::default().with_operation_capacity(if socket_loss {
+            16
+          } else {
+            1
+          }),
+        )
+        .unwrap();
         let config =
           GroupConfig::try_new(8, 16, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
         let options = GroupRequestOptions::from_config(&config).with_condition(if all {
-          rustic_applesauce::relay::all_current_relays_settled()
+          applecider::relay::all_current_relays_settled()
         } else {
-          rustic_applesauce::relay::complete_after_first_eose()
+          applecider::relay::complete_after_first_eose()
         });
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut op: BoxStream<LossItem> = if dynamic {
@@ -573,8 +573,8 @@ async fn lagged_member_cannot_trigger_completion() {
           assert!(matches!(
             lag.outcome,
             Err(GroupRelayError::Operation(
-              rustic_applesauce::relay::PooledRelayError::Relay(
-                rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+              applecider::relay::PooledRelayError::Relay(
+                applecider::relay::RelayOperationError::Lagged { missed: 4 }
               )
             ))
           ));
@@ -582,7 +582,7 @@ async fn lagged_member_cannot_trigger_completion() {
           assert!(matches!(
             lag.outcome,
             Err(GroupRelayError::Operation(
-              rustic_applesauce::relay::PooledRelayError::Lagged { missed: 4 }
+              applecider::relay::PooledRelayError::Lagged { missed: 4 }
             ))
           ));
         }
@@ -637,7 +637,7 @@ async fn later_lag_retracts_only_its_own_eose_grace_contribution() {
             .zip(sockets.iter().cloned())
             .collect(),
         ),
-        rustic_applesauce::relay::PoolConfig::default().with_operation_capacity(if socket_loss {
+        applecider::relay::PoolConfig::default().with_operation_capacity(if socket_loss {
           16
         } else {
           1
@@ -684,8 +684,8 @@ async fn later_lag_retracts_only_its_own_eose_grace_contribution() {
         assert!(matches!(
           lag.outcome,
           Err(GroupRelayError::Operation(
-            rustic_applesauce::relay::PooledRelayError::Relay(
-              rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+            applecider::relay::PooledRelayError::Relay(
+              applecider::relay::RelayOperationError::Lagged { missed: 4 }
             )
           ))
         ));
@@ -693,7 +693,7 @@ async fn later_lag_retracts_only_its_own_eose_grace_contribution() {
         assert!(matches!(
           lag.outcome,
           Err(GroupRelayError::Operation(
-            rustic_applesauce::relay::PooledRelayError::Lagged { missed: 4 }
+            applecider::relay::PooledRelayError::Lagged { missed: 4 }
           ))
         ));
       }
@@ -731,7 +731,7 @@ async fn configured_group_retry_keeps_lag_visible_and_retries_nonlag_failure() {
       let silent = LossSocket::new(1);
       let (pool, _) = RelayPool::new(
         LossFactory([(a.clone(), failing.clone()), (b.clone(), silent)].into()),
-        rustic_applesauce::relay::PoolConfig::default().with_retry_attempts(1),
+        applecider::relay::PoolConfig::default().with_retry_attempts(1),
       )
       .unwrap();
       let config =
@@ -770,8 +770,8 @@ async fn configured_group_retry_keeps_lag_visible_and_retries_nonlag_failure() {
           matches!(
             item.outcome,
             Err(GroupRelayError::Operation(
-              rustic_applesauce::relay::PooledRelayError::Relay(
-                rustic_applesauce::relay::RelayOperationError::Lagged { missed: 4 }
+              applecider::relay::PooledRelayError::Relay(
+                applecider::relay::RelayOperationError::Lagged { missed: 4 }
               )
             ))
           ),
@@ -792,9 +792,7 @@ async fn configured_group_retry_keeps_lag_visible_and_retries_nonlag_failure() {
 fn capacity_operation(
   group: &DynamicRelayGroup<TestFactory, MembershipError>,
   mode: &str,
-) -> BoxStream<
-  Result<(), GroupOperationError<rustic_applesauce::streams::ShareError<MembershipError>>>,
-> {
+) -> BoxStream<Result<(), GroupOperationError<applecider::streams::ShareError<MembershipError>>>> {
   match mode {
     "subscribe" => Box::pin(
       group
@@ -964,7 +962,7 @@ async fn actual_membership_source_loss_keeps_its_nonzero_lag_count() {
         .await
         .unwrap(),
       Some(Err(GroupOperationError::Membership(
-        rustic_applesauce::streams::ShareError::Lagged { missed: 2 }
+        applecider::streams::ShareError::Lagged { missed: 2 }
       )))
     ));
     assert_eq!(creates.load(Ordering::SeqCst), 0);
@@ -1000,7 +998,7 @@ async fn late_member_cannot_settle_silent_original() {
       GroupConfig::default(),
     );
     let options = GroupRequestOptions::from_config(&GroupConfig::default())
-      .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+      .with_condition(applecider::relay::all_current_relays_settled());
     let mut op = group
       .request_with_options(vec![Filter::default()], options)
       .activate();
@@ -1099,7 +1097,7 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
       GroupConfig::default(),
     );
     let options = GroupRequestOptions::from_config(&GroupConfig::default())
-      .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+      .with_condition(applecider::relay::all_current_relays_settled());
     let mut op = group
       .request_with_options(vec![Filter::default()], options)
       .activate();
@@ -1113,7 +1111,7 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
       assert_eq!(requests.load(Ordering::SeqCst), 1);
       assert_eq!(
         pool.remove_identity(&relay),
-        rustic_applesauce::relay::PoolRemoval::Removed
+        applecider::relay::PoolRemoval::Removed
       );
     }
     let item = tokio::time::timeout(Duration::from_secs(1), op.next())
@@ -1128,7 +1126,7 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
       assert!(matches!(
         item.outcome,
         Err(GroupRelayError::Operation(
-          rustic_applesauce::relay::PooledRelayError::Removed
+          applecider::relay::PooledRelayError::Removed
         ))
       ));
     }
@@ -1207,7 +1205,7 @@ async fn rapid_membership_snapshots_use_the_child_owners_activation_set() {
     });
   let group = DynamicRelayGroup::new(pool, membership, GroupConfig::default());
   let options = GroupRequestOptions::from_config(&GroupConfig::default())
-    .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+    .with_condition(applecider::relay::all_current_relays_settled());
   let mut op = group
     .request_with_options(vec![Filter::default()], options)
     .activate();
@@ -1247,7 +1245,7 @@ async fn dynamic_request_options_deduplicate_before_composite_completion() {
   let config =
     GroupConfig::try_new(64, 1, Duration::from_millis(1), Duration::from_secs(1)).unwrap();
   let options = GroupRequestOptions::from_config(&config)
-    .with_condition(rustic_applesauce::relay::all_current_relays_settled());
+    .with_condition(applecider::relay::all_current_relays_settled());
   let group = DynamicRelayGroup::new(pool, membership, config);
   let values = group
     .request_with_options(vec![Filter::default()], options)
@@ -1351,7 +1349,7 @@ async fn group_all_condition_is_activation_local_across_separate_events() {
 
 #[tokio::test]
 async fn group_deduplication_keeps_first_provenance_and_reemits_after_bounded_eviction() {
-  use rustic_applesauce::streams::{Capacity, Tagged, dedup_lru_by};
+  use applecider::streams::{Capacity, Tagged, dedup_lru_by};
 
   let values = dedup_lru_by(
     futures_util::stream::iter([
@@ -1544,7 +1542,7 @@ async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
 
   tx.send(Ok(vec![relay])).unwrap();
   assert!(
-    matches!(operation.next().await, Some(Ok(tagged)) if matches!(tagged.outcome, Ok(rustic_applesauce::relay::SubscriptionEvent::Eose)))
+    matches!(operation.next().await, Some(Ok(tagged)) if matches!(tagged.outcome, Ok(applecider::relay::SubscriptionEvent::Eose)))
   );
   assert_eq!(creates.load(Ordering::SeqCst), 1);
   tx.send(Ok(vec![])).unwrap();
@@ -1907,7 +1905,7 @@ async fn bench_relay_membership() {
       let reply = live.next().await.unwrap().unwrap();
       assert!(matches!(
         reply.outcome,
-        Ok(rustic_applesauce::relay::SubscriptionEvent::Eose)
+        Ok(applecider::relay::SubscriptionEvent::Eose)
       ));
     }
   }

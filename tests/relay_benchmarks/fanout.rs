@@ -5,8 +5,7 @@ use super::{
   compare,
   fixtures::{self, ALICE, LOW_42, NOW},
 };
-use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use rustic_applesauce::{
+use applecider::{
   Event, Filter, Source, VerifiedEvent,
   relay::{
     ClientMessage, Nip01Codec, RawRelaySocket, Relay, RelayCapabilities, RelayEvent, RelayIdentity,
@@ -17,6 +16,7 @@ use rustic_applesauce::{
   streams::{BoxStream, Duplex, SendError, Sender, StreamError},
   transport::{ConnectionEvent, ManagedSocket, ManagedSocketEvent as Parent, SocketFrame},
 };
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use std::{
   hint::black_box,
   sync::{Arc, Mutex, OnceLock},
@@ -67,8 +67,8 @@ impl Sender for RawSocket {
   fn send_scoped(
     &self,
     frame: SocketFrame,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, SendError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, SendError>> {
     cleanup.arm();
     let send = self.send(frame);
     Box::pin(async move {
@@ -92,13 +92,12 @@ impl RawRelaySocket for RawSocket {
   fn send_frame(
     &self,
     frame: SocketFrame,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     let send = self.send(frame);
     Box::pin(async move {
       send
         .await
-        .map_err(rustic_applesauce::relay::RelaySendError::Unsent)
+        .map_err(applecider::relay::RelaySendError::Unsent)
     })
   }
 
@@ -151,8 +150,8 @@ impl<const ROUTE: bool> TypedRelaySocket for DecodedSocket<ROUTE> {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     cleanup.arm();
     self.subscription.set(id.clone()).unwrap();
     self.ids.lock().unwrap().push(id);
@@ -166,8 +165,7 @@ impl<const ROUTE: bool> TypedRelaySocket for DecodedSocket<ROUTE> {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     unreachable!("subscription benchmark")
   }
 

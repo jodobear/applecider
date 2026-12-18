@@ -1,4 +1,4 @@
-use rustic_applesauce::{
+use applecider::{
   relay::{GroupConfig, PoolConfig},
   streams::ShareConfig,
   transport::ConnectionConfig,
@@ -31,7 +31,7 @@ fn oversize_config_fails_before_allocation() {
 
 #[test]
 fn channel_bounds_are_distinct_from_retention() {
-  use rustic_applesauce::{
+  use applecider::{
     relay::{GroupConfigError, PoolConfigError, RelayPool, WebSocketRelayFactory},
     store::EventStore,
     streams::{Capacity, CapacityError},

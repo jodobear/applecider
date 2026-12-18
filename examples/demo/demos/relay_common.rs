@@ -1,5 +1,5 @@
+use applecider::relay::{RelayIdentity, RelayTagged, RequestEvent};
 use futures_util::StreamExt;
-use rustic_applesauce::relay::{RelayIdentity, RelayTagged, RequestEvent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};

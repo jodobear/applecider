@@ -1,9 +1,9 @@
 use super::relay_common::{print_group_request, printable, relay_host, stamp, url_host};
-use futures_util::StreamExt;
-use rustic_applesauce::relay::{
+use applecider::relay::{
   PoolConfig, RelayGroup, RelayIdentity, RelayPool, RequestEvent, WebSocketRelayFactory,
 };
-use rustic_applesauce::{Event, Filter};
+use applecider::{Event, Filter};
+use futures_util::StreamExt;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -204,7 +204,7 @@ fn seeded_rng() -> impl FnMut() -> u64 {
 /// Closes every pooled connection and reports how the aggregate driver ended.
 async fn shutdown(
   pool: &RelayPool<WebSocketRelayFactory>,
-  driver: tokio::task::JoinHandle<Result<(), rustic_applesauce::relay::PoolDriverError>>,
+  driver: tokio::task::JoinHandle<Result<(), applecider::relay::PoolDriverError>>,
 ) {
   pool.shutdown();
   match driver.await {

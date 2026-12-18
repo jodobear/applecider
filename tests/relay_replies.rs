@@ -1,6 +1,5 @@
 // Only the connector and peer are scripted. Socket, driver, codec and relay are real.
-use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
-use rustic_applesauce::{
+use applecider::{
   Event, Filter,
   relay::{
     Nip01Codec, PoolConfig, PublishError, PublishIndeterminateCause, Relay, RelayFactory,
@@ -12,6 +11,7 @@ use rustic_applesauce::{
     SocketEvents, SocketFrame, TransportConnector, managed_socket_with_connector,
   },
 };
+use futures_util::{FutureExt, Sink, Stream, StreamExt, future::BoxFuture};
 use serde_json::{Value, json};
 use std::{
   collections::VecDeque,
@@ -26,7 +26,7 @@ use tokio::time::{Sleep, timeout};
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 
 const LIMIT: Duration = Duration::from_secs(2);
@@ -268,7 +268,7 @@ async fn invalid_event_objects_count_once_but_malformed_envelopes_do_not() {
 
 #[test]
 fn event_shape_is_consistent_across_ingress() {
-  use rustic_applesauce::{
+  use applecider::{
     VerifiedEvent,
     relay::{ClientMessage, decode_client_message, decode_relay_message},
   };
@@ -325,7 +325,7 @@ fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
     &original[1..]
   );
   let event: Event = serde_json::from_str(&valid).unwrap();
-  rustic_applesauce::VerifiedEvent::try_from(event.clone()).unwrap();
+  applecider::VerifiedEvent::try_from(event.clone()).unwrap();
   assert_eq!(
     serde_json::to_value(event).unwrap(),
     serde_json::from_str::<Value>(original).unwrap()
@@ -336,12 +336,8 @@ fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
     format!("{original} trailing"),
   ] {
     assert!(serde_json::from_str::<Event>(&raw).is_err());
-    assert!(
-      rustic_applesauce::relay::decode_client_message(&format!(r#"["EVENT",{raw}]"#)).is_err()
-    );
-    assert!(
-      rustic_applesauce::relay::decode_relay_message(&format!(r#"["EVENT","s",{raw}]"#)).is_err()
-    );
+    assert!(applecider::relay::decode_client_message(&format!(r#"["EVENT",{raw}]"#)).is_err());
+    assert!(applecider::relay::decode_relay_message(&format!(r#"["EVENT","s",{raw}]"#)).is_err());
   }
   let mut value: Event = serde_json::from_str(original).unwrap();
   value.content = "é\\\"\n\u{0}".into();
@@ -351,11 +347,11 @@ fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
     vec!["p".into(), "a".into()],
   ];
   let expected = serde_json::to_value(&value).unwrap();
-  let client = rustic_applesauce::relay::ClientMessage::Event(value.clone())
+  let client = applecider::relay::ClientMessage::Event(value.clone())
     .to_json()
     .unwrap();
-  let rustic_applesauce::relay::ClientMessage::Event(decoded) =
-    rustic_applesauce::relay::decode_client_message(&client).unwrap()
+  let applecider::relay::ClientMessage::Event(decoded) =
+    applecider::relay::decode_client_message(&client).unwrap()
   else {
     panic!("EVENT")
   };
@@ -367,7 +363,7 @@ fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
   .to_json()
   .unwrap();
   let RelayMessage::Event { event: decoded, .. } =
-    rustic_applesauce::relay::decode_relay_message(&relay).unwrap()
+    applecider::relay::decode_relay_message(&relay).unwrap()
   else {
     panic!("EVENT")
   };
@@ -376,7 +372,7 @@ fn event_extensions_preserve_signed_values_but_reject_invalid_unicode() {
 
 #[tokio::test(start_paused = true)]
 async fn codec_validates_selectors_before_send_and_preserves_compatible_wire_filter() {
-  use rustic_applesauce::{
+  use applecider::{
     relay::{ReqAdmissionError, ReqMode, TypedRelaySocket},
     streams::SendCleanup,
   };
@@ -763,13 +759,13 @@ struct CountingFactory {
 
 impl RelayFactory for CountingFactory {
   type Socket = Nip01Codec<ManagedSocket>;
-  type Error = rustic_applesauce::transport::ManagedSocketSetupError;
+  type Error = applecider::transport::ManagedSocketSetupError;
 
   fn create(
     &self,
     identity: &RelayIdentity,
     config: &PoolConfig,
-  ) -> Result<(Relay<Self::Socket>, rustic_applesauce::streams::Driver), Self::Error> {
+  ) -> Result<(Relay<Self::Socket>, applecider::streams::Driver), Self::Error> {
     let (socket, driver) = managed_socket_with_connector(
       identity.as_str(),
       config.connection_config().clone(),
@@ -784,7 +780,7 @@ impl RelayFactory for CountingFactory {
       Box::pin(async move {
         driver
           .await
-          .map_err(|error| rustic_applesauce::streams::DriverError(error.to_string()))
+          .map_err(|error| applecider::streams::DriverError(error.to_string()))
       }),
     ))
   }
@@ -888,7 +884,7 @@ async fn drop_after_peer_reply_closes_only_own_request() {
       sibling.next().await,
       Some(Ok(SubscriptionEvent::Eose))
     ));
-    let mut original: rustic_applesauce::streams::BoxStream<()> = match mode {
+    let mut original: applecider::streams::BoxStream<()> = match mode {
       0 => Box::pin(
         relay
           .subscribe(vec![Filter::default()])
@@ -972,9 +968,7 @@ async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_sile
   tokio::time::advance(LIMIT).await;
   assert!(matches!(
     request.next().await,
-    Some(Err(
-      rustic_applesauce::relay::RelayOperationError::Timeout { .. }
-    ))
+    Some(Err(applecider::relay::RelayOperationError::Timeout { .. }))
   ));
   drop(request);
   lease
@@ -1110,7 +1104,7 @@ async fn failed_flush_after_event_is_indeterminate() {
     matches!(
       result,
       Some(Err(PublishError::Indeterminate {
-        cause: PublishIndeterminateCause::Transport(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { ref cause, .. }))
+        cause: PublishIndeterminateCause::Transport(applecider::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { ref cause, .. }))
       })) if **cause == ConnectionError::Write("scripted flush failure".into())
     ),
     "{result:?}"
@@ -1152,12 +1146,12 @@ async fn readiness_failure_before_event_is_admission() {
 async fn multiplex_preserves_failed_flush_transport_cause() {
   let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::FailFlush);
   let driver = tokio::spawn(driver);
-  let relay = Relay::new(rustic_applesauce::streams::Multiplex::new(Nip01Codec::new(
+  let relay = Relay::new(applecider::streams::Multiplex::new(Nip01Codec::new(
     socket.clone(),
   )));
   let result = relay.publish_attempt(event()).activate().next().await;
   assert!(
-    matches!(result, Some(Err(PublishError::Indeterminate { cause: PublishIndeterminateCause::Transport(rustic_applesauce::streams::MultiplexParent::Inner(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))) })) if *cause == ConnectionError::Write("scripted flush failure".into()))
+    matches!(result, Some(Err(PublishError::Indeterminate { cause: PublishIndeterminateCause::Transport(applecider::streams::MultiplexParent::Inner(applecider::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))) })) if *cause == ConnectionError::Write("scripted flush failure".into()))
   );
   socket.shutdown();
   driver.await.unwrap().unwrap();
@@ -1181,8 +1175,8 @@ async fn pooled_flush_failure_replays_only_under_explicit_policy() {
     let relay = relay.with_retry_attempts(retries);
     let mut publish = relay.publish_with_timeout(event(), LIMIT).activate();
     assert!(matches!(publish.next().await,
-      Some(Err(rustic_applesauce::relay::PooledRelayError::Relay(PublishError::Indeterminate {
-        cause: PublishIndeterminateCause::Transport(rustic_applesauce::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))
+      Some(Err(applecider::relay::PooledRelayError::Relay(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::Transport(applecider::transport::ManagedSocketEvent::Connection(ConnectionEvent::Disconnected { cause, .. }))
       }))) if *cause == ConnectionError::Write("scripted flush failure".into())
     ));
     assert!(publish.next().await.is_none());

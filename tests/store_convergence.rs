@@ -2,10 +2,10 @@
 //! whatever order events and their sightings arrive in. Past it, eviction
 //! depends on arrival order by design (decision 28).
 
+use applecider::VerifiedEvent;
+use applecider::relay::RelayIdentity;
+use applecider::store::EventStore;
 use proptest::prelude::*;
-use rustic_applesauce::VerifiedEvent;
-use rustic_applesauce::relay::RelayIdentity;
-use rustic_applesauce::store::EventStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{
   BOB_50, BROKEN_43, CAROL_50, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, STRAY_D_44, verified,

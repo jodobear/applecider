@@ -1,17 +1,15 @@
 //! Fetching from scripted relays into a store through the public API.
 
-use futures_util::{StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{
-  FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into,
-};
-use rustic_applesauce::relay::{
+use applecider::client::{FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into};
+use applecider::relay::{
   PoolConfig, PooledRelayError, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayOperationError, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
   decode_relay_message,
 };
-use rustic_applesauce::store::EventStore;
-use rustic_applesauce::streams::{BoxStream, Driver, SendError};
-use rustic_applesauce::{Event, Filter};
+use applecider::store::EventStore;
+use applecider::streams::{BoxStream, Driver, SendError};
+use applecider::{Event, Filter};
+use futures_util::{StreamExt, future::BoxFuture};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::pending;
@@ -28,13 +26,13 @@ use tokio_stream::wrappers::BroadcastStream;
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, event, id, verified};
 
 #[derive(Clone, Debug)]
 struct Parent;
-impl rustic_applesauce::relay::ParentSignal for Parent {}
+impl applecider::relay::ParentSignal for Parent {}
 
 /// Replies to every REQ with a notice, an unsupported AUTH frame, a broken
 /// EVENT frame for another subscription, `undecodable` broken EVENT frames for
@@ -66,8 +64,8 @@ impl TypedRelaySocket for ScriptedSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     self.sends.fetch_add(1, Ordering::Relaxed);
     let (replies, script) = (self.replies.clone(), self.script.clone());
     Box::pin(async move {
@@ -102,8 +100,7 @@ impl TypedRelaySocket for ScriptedSocket {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     Box::pin(async { Ok(()) })
   }
 
@@ -483,7 +480,7 @@ fn bench_relay_frames() {
       panic!("expected EVENT");
     };
     assert!(filter.matches(&event));
-    let checked = rustic_applesauce::VerifiedEvent::try_from(event).unwrap();
+    let checked = applecider::VerifiedEvent::try_from(event).unwrap();
     black_box(store.insert(checked, Some(relay.clone()), NOW));
   }
   println!(

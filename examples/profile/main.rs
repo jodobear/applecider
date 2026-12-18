@@ -3,19 +3,17 @@
 //!
 //! Data goes to stdout, one JSON object per line. Diagnostics go to stderr.
 
-use futures_util::StreamExt;
-use rustic_applesauce::client::{
-  FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into,
-};
-use rustic_applesauce::event::VerifiedEvent;
-use rustic_applesauce::profile::ProfileContent;
-use rustic_applesauce::relay::{
+use applecider::client::{FetchEnd, FetchError, Reconnect, RelayFetch, fetch_into, follow_into};
+use applecider::event::VerifiedEvent;
+use applecider::profile::ProfileContent;
+use applecider::relay::{
   PoolConfig, PooledRelay, RelayFactory, RelayIdentity, RelayPool, TypedRelaySocket,
   WebSocketRelayFactory,
 };
-use rustic_applesauce::store::{EventStore, ProfileView};
-use rustic_applesauce::streams::BoxStream;
-use rustic_applesauce::{Event, Filter};
+use applecider::store::{EventStore, ProfileView};
+use applecider::streams::BoxStream;
+use applecider::{Event, Filter};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -462,15 +460,15 @@ fn now() -> u64 {
 mod fixtures;
 #[cfg(test)]
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, id, verified};
-  use rustic_applesauce::relay::Relay;
-  use rustic_applesauce::streams::Driver;
+  use applecider::relay::Relay;
+  use applecider::streams::Driver;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
 

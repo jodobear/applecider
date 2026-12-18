@@ -1,15 +1,15 @@
 //! The implementation plan's profile trace, run step by step against scripted
 //! relays through `fetch_into` and `follow_into`.
 
-use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use rustic_applesauce::client::{FetchEnd, Reconnect, RelayFetch, fetch_into, follow_into};
-use rustic_applesauce::relay::{
+use applecider::client::{FetchEnd, Reconnect, RelayFetch, fetch_into, follow_into};
+use applecider::relay::{
   PoolConfig, PooledRelay, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayIdentity,
   RelayMessage, RelayPool, ReqAdmissionError, ReqMode, TypedRelaySocket,
 };
-use rustic_applesauce::store::{EventStore, ProfileView, StoreChange};
-use rustic_applesauce::streams::{BoxStream, Driver, SendError, StreamError};
-use rustic_applesauce::{Event, Filter};
+use applecider::store::{EventStore, ProfileView, StoreChange};
+use applecider::streams::{BoxStream, Driver, SendError, StreamError};
+use applecider::{Event, Filter};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::pending;
@@ -26,7 +26,7 @@ use tokio_stream::wrappers::BroadcastStream;
 #[path = "../src/fixtures.rs"]
 mod fixtures;
 mod event {
-  pub use rustic_applesauce::event::{Event, VerifiedEvent};
+  pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{ALICE, BOB_50, BROKEN_43, HIGH_42, LOW_42, NOW, OLD_41, event, id, verified};
 
@@ -36,7 +36,7 @@ const R2: &str = "wss://r2.example/";
 /// The only parent signal the scripted socket sends: the connection dropped.
 #[derive(Clone, Debug)]
 struct Parent;
-impl rustic_applesauce::relay::ParentSignal for Parent {
+impl applecider::relay::ParentSignal for Parent {
   fn disconnected(&self) -> bool {
     true
   }
@@ -65,8 +65,8 @@ impl TypedRelaySocket for ManualSocket {
     id: String,
     _: Vec<Filter>,
     _: ReqMode,
-    mut cleanup: rustic_applesauce::streams::SendCleanup,
-  ) -> BoxFuture<'static, Result<rustic_applesauce::streams::SendCleanup, ReqAdmissionError>> {
+    mut cleanup: applecider::streams::SendCleanup,
+  ) -> BoxFuture<'static, Result<applecider::streams::SendCleanup, ReqAdmissionError>> {
     if self.fail_next.swap(false, Ordering::SeqCst) {
       return Box::pin(async { Err(ReqAdmissionError::Transport(SendError::NotOpen)) });
     }
@@ -83,8 +83,7 @@ impl TypedRelaySocket for ManualSocket {
   fn send_event(
     &self,
     _: Event,
-  ) -> BoxFuture<'static, Result<(), rustic_applesauce::relay::RelaySendError<Self::ParentEvent>>>
-  {
+  ) -> BoxFuture<'static, Result<(), applecider::relay::RelaySendError<Self::ParentEvent>>> {
     Box::pin(async { Ok(()) })
   }
 
@@ -620,8 +619,8 @@ async fn reconnect_failed_open_counts_started_attempt() {
   assert!(matches!(
     reports[0].end,
     Some(FetchEnd::Failed(
-      rustic_applesauce::relay::PooledRelayError::Relay(
-        rustic_applesauce::relay::RelayOperationError::Admission(SendError::NotOpen)
+      applecider::relay::PooledRelayError::Relay(
+        applecider::relay::RelayOperationError::Admission(SendError::NotOpen)
       )
     ))
   ));
@@ -718,7 +717,7 @@ async fn reconnect_retains_immediate_pool_shutdown_error() {
   assert!(matches!(
     reports[0].end,
     Some(FetchEnd::Failed(
-      rustic_applesauce::relay::PooledRelayError::PoolShutdown
+      applecider::relay::PooledRelayError::PoolShutdown
     ))
   ));
   assert!(remote.reqs.try_recv().is_err());

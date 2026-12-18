@@ -1,11 +1,11 @@
 use super::relay_common::{printable, short_id, stamp, url_host};
-use futures_util::StreamExt;
-use rustic_applesauce::Filter;
-use rustic_applesauce::relay::{Nip01Codec, Relay, RelayOperationError, SubscriptionEvent};
-use rustic_applesauce::transport::{
+use applecider::Filter;
+use applecider::relay::{Nip01Codec, Relay, RelayOperationError, SubscriptionEvent};
+use applecider::transport::{
   BackoffState, ConnectionConfig, ConnectionState, ManagedSocket, ManagedSocketEvent,
   managed_socket,
 };
+use futures_util::StreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

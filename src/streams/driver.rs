@@ -55,7 +55,7 @@ impl std::error::Error for DriverStopped {}
 /// releasing owned work before their separately owned [`Driver`] resolves.
 ///
 /// ```rust,no_run
-/// use rustic_applesauce::streams::{Driver, Shutdown};
+/// use applecider::streams::{Driver, Shutdown};
 ///
 /// # async fn run() {
 /// let shutdown = Shutdown::new();
