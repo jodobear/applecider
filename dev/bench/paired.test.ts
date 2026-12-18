@@ -33,8 +33,11 @@ it('compares verified imports and matching ordered feed IDs', async () => {
   const author = rows[0].pubkey
   const ids = events => events.map(e => e.id)
   const sorted = [...rows].sort((a,b) => b.created_at - a.created_at)
+  const subset = rows.slice(0, 1024)
+  const selected = ids(subset)
   const expected = {
     all: ids(sorted),
+    exact: ids(subset.sort((a,b) => b.created_at - a.created_at).slice(0, 50)),
     dense: ids(sorted.slice(0, 50)),
     sparse: ids(sorted.filter(e => e.pubkey === author).slice(0, 50))
   }
@@ -66,19 +69,20 @@ it('compares verified imports and matching ordered feed IDs', async () => {
       const ts = {
         import: elapsed,
         dense: read({kinds:[1],limit:50}, expected.dense),
-        sparse: read({kinds:[1],authors:[author],limit:50}, expected.sparse)
+        sparse: read({kinds:[1],authors:[author],limit:50}, expected.sparse),
+        exact: read({kinds:[1],ids:selected,limit:50}, expected.exact)
       }
       const result = JSON.parse(execFileSync('./measure', {
-        encoding: 'utf8', maxBuffer: 8 << 20, env: {...process.env, AUTHOR: author}
+        encoding: 'utf8', maxBuffer: 8 << 20, env: {...process.env, AUTHOR: author, EXACT_IDS: "1"}
       }))
       assert.deepEqual(result.all, expected.all)
-      for (const key of ['dense','sparse']) assert.deepEqual(result[key].ids, expected[key])
+      for (const key of ['dense','sparse','exact']) assert.deepEqual(result[key].ids, expected[key])
       if (i < 0) continue
-      const rust = { import: result.import, dense: result.dense.ms, sparse: result.sparse.ms }
+      const rust = { import: result.import, dense: result.dense.ms, sparse: result.sparse.ms, exact: result.exact.ms }
       appendFileSync('samples.jsonl', JSON.stringify({mode, i, ts, rust}) + '\n')
       samples.push({ts, rust})
     }
-    for (const key of ['import','dense','sparse']) {
+    for (const key of ['import','dense','sparse','exact']) {
       const ratios = samples.map(s => s.ts[key] / s.rust[key]).sort((a,b) => a - b)
       const median = (ratios[(pairs-1)>>1] + ratios[pairs>>1]) / 2
       appendFileSync('summary.jsonl', JSON.stringify({mode, key, median, min:ratios[0], max:ratios.at(-1)}) + '\n')

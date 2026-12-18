@@ -50,10 +50,24 @@ fn main() {
     }
     json!({"ms": start.elapsed().as_secs_f64() * 1000., "ids": expected})
   };
-  println!(
-    "{}",
-    json!({"import":import,"all":ids(&all),"dense":measure(&dense),"sparse":measure(&sparse)})
-  );
+  let ordered = ids(&all);
+  let mut result = json!({
+    "import": import, "all": ordered, "dense": measure(&dense), "sparse": measure(&sparse)
+  });
+  if std::env::var_os("EXACT_IDS").is_some() {
+    // Take the same unsorted IDs as the TS runner, outside timed work.
+    let selected = serde_json::from_str::<Vec<Event>>(&input)
+      .unwrap()
+      .into_iter()
+      .take(1024)
+      .map(|row| row.id)
+      .collect();
+    result["exact"] = measure(&Filter {
+      ids: Some(selected),
+      ..dense
+    });
+  }
+  println!("{result}");
 }
 
 // Keep signature cost outside this measurement. Time a reader that refreshes
