@@ -7,6 +7,7 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 ## Before editing
 
 - State requested outcome, behavior to preserve, smallest check. Plan in conversation unless task requests file.
+- Define independent [executable acceptance](docs/TESTING.md#executable-behavior) before implementation. Inspect inventory/gaps; preserve unsupported cases.
 - Trace real caller through behavior owner and tests. Search equivalent helpers, literals, fixtures. Check deletion, config, standard library, existing dependencies before adding mechanisms.
 - For performance work, measure the caller's baseline before editing.
 - Read the [Lean plan](docs/LEAN.md) before formal proof work, edits to a covered rule or its dependencies, or claims of formal verification.

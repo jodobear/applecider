@@ -12,6 +12,7 @@
 | Fork agreements, rationale, open choices | [Decisions](DECISIONS.md) |
 | Why Rust for the SDK; C++ and Elixir tradeoffs; relay-server considerations | [Language choice](LANGUAGE-CHOICE.md) |
 | Nostr failure cases, porting examples, pinned sources and evidence limits | [Nostr field guide](NOSTR-FIELD-GUIDE.md) |
+| Executable acceptance, pinned parity, deviations/gaps and focused replay | [Executable behavior](TESTING.md#executable-behavior) |
 | Which test tool answers which question, local relays, network faults | [Testing](TESTING.md) |
 | Profile selection proofs, limits of Rust extraction and proposed SDK milestones | [Lean adoption plan](LEAN.md) |
 

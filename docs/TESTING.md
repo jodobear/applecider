@@ -2,6 +2,38 @@
 
 [Contributing](../CONTRIBUTING.md#checks) defines required checks, including when to run cargo-mutants and what to do with proptest failures.
 
+## Executable behavior
+
+Start from application use. Before implementation, define independently reviewable acceptance through public interfaces. Keep small deterministic happy and negative end-to-end cases. Assert returned results, errors, observable effects and cleanup, including callbacks after cancellation and sibling progress. Unit tests support this contract; compilation alone cannot establish it. Clients may link directly to this section.
+
+Separate three claims: observed TypeScript behavior, intended Rust/application behavior, and evidence that implementation meets that intent. Pin real Applesauce at `6642bf3925e5cfdfd4e17174c094609c3f6d2517`; record package, source and input with each observation. TS quirks need not become Rust requirements. Name each deliberate deviation and reason. Add Rust ownership, resource, platform and application requirements explicitly. Keep architecture free within observable acceptance.
+
+Use the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) to discover missing paths. Unsupported behavior remains a visible gap, never a passing parity case. Follow [incremental delivery](PRODUCT.md#incremental-delivery) when choosing which gap to close.
+
+### Commands and registry
+
+Phase E.5 introduces the central command below. Integration must verify these commands against the runner before reporting this gate complete.
+
+```sh
+dev/behavior/check             # full executable behavior checks
+dev/behavior/check --list      # case inventory
+dev/behavior/check --gaps      # unsupported cases
+dev/behavior/check --case ID   # focused replay
+dev/behavior/check --json      # machine-readable full report
+```
+
+`dev/behavior/reference/cases.json` is an array of entries with `id`, `package`, `behavior`, `source`, `phase`, `kind`, and `ts.expected`. Kind is `parity`, `deviation` or `gap`. Supported entries also carry `rust.expected`; gaps omit it. An observed TS result is evidence, never an instruction to regenerate Rust expectations. Preserve failing inputs and report selected cases, failures, gaps and skipped work. Inventory output alone proves no execution or coverage.
+
+To extend coverage, choose a missing application behavior from inventory, assign stable ID, pin its source, then observe TS independently. For example, add a cancellation case: two consumers share demand, one stops, sibling still receives its event, final stop releases demand, late callback stays silent. Record the TS observation under `ts.expected`; write independently reviewed Rust/application acceptance under `rust.expected`. Mark parity only when both contracts agree. Mark a deliberate different cleanup contract as deviation with named reason. If Rust cannot exercise it yet, register gap without `rust.expected`. Add deterministic input, nearest negative control and actual public-interface execution before changing gap status.
+
+Test drift independently in a disposable copy: alter one supported case's expected observable result while leaving execution and input unchanged. Replay its ID; require failure identifying expected versus actual. Restore copy afterward. Also verify a changed actual result fails against untouched expectations. These checks must exercise comparison, not refresh snapshots or copy expected output into actual output. Keep this test independent of implementation under test and retain its command/result as review evidence.
+
+### Agent loop and completion
+
+Inspect inventory and gaps before choosing work. Preserve failing input, fix behavior owner, replay that ID plus nearest positive control, then run full behavior command and every applicable [required check](../CONTRIBUTING.md#checks). Inspect effects and teardown as well as output. Record exact revisions, commands, actual selections and remaining unsupported cases under existing [evidence rules](../CONTRIBUTING.md#evidence-and-links). Focused replay does not replace full appropriate verification.
+
+Require independent review of acceptance and changed expectations before merge. Never auto-refresh expectations, weaken checks or waive failures to make implementation pass. A named deviation needs reviewed intent and both old/new evidence. Missing checks remain unverified; discovery of a gap creates follow-up rather than permission to add unrelated features.
+
 ## Behavior across implementations
 
 For a port, replacement or host change, pick the applicable cases below. Compare caller results and side effects against the pinned source or last working revision. Keep a deterministic fixture and nearby passing control for every confirmed regression. Record intentional differences in the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities).

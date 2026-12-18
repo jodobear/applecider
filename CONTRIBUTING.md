@@ -54,10 +54,10 @@ Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-questio
 | Change | Required evidence |
 |---|---|
 | Prose/guidance | Verify claims, links, paths, commands. Compile changed Rust examples against actual crate. Prose alone needs no Rust build. |
-| Port or replacement | Use the [semantic checklist](docs/TESTING.md#behavior-across-implementations). Update affected [capabilities](docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities) with evidence. |
+| Port or replacement | Establish [executable acceptance](docs/TESTING.md#executable-behavior), then use the [semantic checklist](docs/TESTING.md#behavior-across-implementations). Update affected [capabilities](docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities) with evidence. |
 | Change affecting an application | Run [downstream replay](docs/TESTING.md#downstream-replay) before merge, including changes to shared store, relay or SDK behavior. |
 | Performance | Repeat the same release workload on one machine. Report command, before/after timings and variability. Limit claims to what you measured. |
-| Behavior | Show failure before fix, success after. Confirm selected test ran. Zero matching tests prove nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. Commit any `.proptest-regressions` file a real failure wrote. |
+| Behavior | Run affected [executable behavior cases and full check](docs/TESTING.md#executable-behavior). Show failure before fix, success after. Confirm selected test ran. Zero matching tests prove nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. Commit any `.proptest-regressions` file a real failure wrote. |
 | Behavior in `src/store.rs` or `src/client.rs` | Also run `cargo mutants --file <file>` for each affected file. Add tests for surviving mutants that matter. |
 | Public API/rustdoc | Also run `cargo test --locked --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. README Rust snippets need separate compile check unless included in doctests. |
 | Dependency/features/platform | Inspect manifest/lock diff. Run `cargo tree --locked -e features`, build affected target. Report runtime paths exercised. |

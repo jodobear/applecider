@@ -67,10 +67,30 @@
       ]
     },
     {
+      "id": "E5",
+      "title": "Executable behavior acceptance and pinned parity",
+      "depends_on": [
+        "E"
+      ],
+      "owns": [
+        "applecider/AGENTS.md",
+        "applecider/CONTRIBUTING.md",
+        "applecider/docs/",
+        "applecider/dev/behavior/",
+        "applecider/dev/test-next-task.py",
+        "applecider/.github/workflows/checks.yml"
+      ],
+      "closure": [
+        "Application acceptance precedes implementation; pinned TS observations, Rust expectations, deviations and gaps remain distinct",
+        "Central behavior command supports full checks, inventory, gaps, focused replay and JSON; independent drift test proves failure",
+        "Guidance, selector ordering and safe state reconciliation verified; reviewed integrated commit and CI evidence reported before remaining F work"
+      ]
+    },
+    {
       "id": "F",
       "title": "Nak-style CLI and deterministic dev relay",
       "depends_on": [
-        "E"
+        "E5"
       ],
       "owns": [
         "nostr-cli/",

@@ -8,7 +8,7 @@ Use maintained libraries for all cryptography. Use established signer implementa
 
 ## Incremental delivery
 
-Choose the next missing behavior in a real application. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
+Choose the next missing behavior in a real application. Establish [executable acceptance](TESTING.md#executable-behavior) independently before implementation. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
 
 When replacing working code, establish the current behavior first. Switch callers and retire the old path together. Review redesign and optimization separately against that baseline. For a deliberate behavior change, show the old result, the intended difference and the migration in the same PR.
 
