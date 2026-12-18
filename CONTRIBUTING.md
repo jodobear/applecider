@@ -20,7 +20,7 @@ One coherent review question per PR. Follow [incremental delivery](docs/PRODUCT.
 
 Keep implementation, regression tests and relevant docs together when establishing the same contract. Split changes independently reviewable, mergeable, revertible. Listener fix and immediate/delayed tests belong together across modules. Unrelated dependency change can ship separately.
 
-Soft budget of **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split or PR size cap. Deletions, prose, generated output and lockfiles still need review. Keep a fix with its evidence.
+Keep commits coherent and independently reviewable. Keep a fix with its evidence.
 
 ## PR format
 
@@ -58,11 +58,13 @@ Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-questio
 | Change affecting an application | Run [downstream replay](docs/TESTING.md#downstream-replay) before merge, including changes to shared store, relay or SDK behavior. |
 | Performance | Repeat the same release workload on one machine. Report command, before/after timings and variability. Limit claims to what you measured. |
 | Behavior | Run affected [executable behavior cases and full check](docs/TESTING.md#executable-behavior). Show failure before fix, success after. Confirm selected test ran. Zero matching tests prove nothing. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets`. Commit any `.proptest-regressions` file a real failure wrote. |
-| Behavior in `src/store.rs` or `src/client.rs` | Also run `cargo mutants --file <file>` for each affected file. Add tests for surviving mutants that matter. |
+| Affected logic or high-risk behavior | Run [targeted mutation checks](docs/TESTING.md#mutation-selection) for affected rules, including indirect effects, new files and deletions. Store/client behavior always requires mutation evidence. |
 | Public API/rustdoc | Also run `cargo test --locked --doc`, `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`. README Rust snippets need separate compile check unless included in doctests. |
 | Dependency/features/platform | Inspect manifest/lock diff. Run `cargo tree --locked -e features`, build affected target. Report runtime paths exercised. |
 
 When baseline fails, compare against it. Report skipped checks, blockers, new failures. Compilation alone proves no runtime behavior.
+
+Reuse passed evidence only for identical revision(s) and conditions. Record inputs, environment, flags, check version, nonzero selection and result records. Failure, missing evidence, changed inputs or a new combination of changes invalidates reuse; rerun affected checks. Required verification and CI remain mandatory.
 
 ## Review
 
@@ -74,7 +76,7 @@ Check related issues and PRs across affected repositories. Judge the need to reb
 
 Trace changed lifecycles through [cancellation and cleanup](docs/TESTING.md#behavior-across-implementations). At trust boundaries, check malformed input, verification before use, permissions and secret exposure. For new crates, features, build tools or services, check necessity, privileges and deployment costs on affected targets.
 
-Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of changed expectations and check exceptions before merge. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
+Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of material changed expectations, weakened safeguards and check exceptions before merge. Never waive required verification or CI. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
 
 Make one simplification pass over the whole PR. Prefer a fresh reviewer. Where independent review is optional, self-review for trivial changes or when no reviewer is available. Give the reviewer the outcome, affected callers and one failure worth trying. Can the existing API suffice? Does each rule have one owner? Remove redundancy while preserving validation and distinct contracts. Recheck affected behavior after edits.
 

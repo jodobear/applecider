@@ -45,7 +45,7 @@
       ],
       "closure": [
         "Fixed public replay protocol with hidden evaluator outside builder context",
-        "Saved regressions, manual repairs and inference cost",
+        "Saved regressions, manual repairs",
         "Reviewed commit, CI and fork revision recorded"
       ]
     },
@@ -78,7 +78,20 @@
         "applecider/docs/",
         "applecider/dev/behavior/",
         "applecider/dev/test-next-task.py",
-        "applecider/.github/workflows/checks.yml"
+        "applecider/.github/workflows/checks.yml",
+        "applecider/tests/behavior_reference.rs",
+        "applecider/tests/behavior_reference/",
+        "applecider/dev/consumer",
+        "applecider/dev/next-task",
+        "applecider/dev/bench/",
+        "applecider/dev/check",
+        "headless-timeline/",
+        "nostr-cli/",
+        "dev-relay/",
+        "uzel/",
+        "applecider/dev/check-browser",
+        "applecider/dev/integrate",
+        "applecider/dev/consumer-replay/"
       ],
       "closure": [
         "Application acceptance precedes implementation; pinned TS observations, Rust expectations, deviations and gaps remain distinct",
@@ -120,7 +133,7 @@
       "id": "H",
       "title": "Scoped two-grant headless Uzel",
       "depends_on": [
-        "G"
+        "E5"
       ],
       "owns": [
         "uzel/"
