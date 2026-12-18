@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Native CI checks or a focused lib/integration test. Keep full output out of agent context.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+case "$#:${1-}" in
+  0:) ;;
+  2:*) [[ -n $1 && -n $2 && $2 != -* ]] || exit 2 ;;
+  *) echo "usage: dev/check [lib|INTEGRATION_TEST FILTER]" >&2; exit 2 ;;
+esac
+
+logs=$(mktemp -d "${TMPDIR:-/tmp}/applecider-check.XXXXXXXX")
+echo "Logs $logs"
+git rev-parse HEAD > "$logs/head"
+git status --short > "$logs/status"
+
+run_check() {
+  local label=$1
+  shift
+  local file="$logs/$label.log"
+  if ! "$@" > "$file" 2>&1; then
+    echo "Failed $label" >&2
+    tail -40 "$file" >&2
+    return 1
+  fi
+  case "$label" in
+    tests|doctests|focused)
+      awk '/^test result: ok\./ {passed += $4; ignored += $8}
+           END {printf "%s passed=%d ignored=%d\n", name, passed, ignored; exit !passed}' name="$label" "$file" ||
+        { echo "No tests passed. Check the filter and $file" >&2; return 1; } ;;
+    *) echo "Passed $label" ;;
+  esac
+}
+
+if (( $# )); then
+  target=(--test "$1")
+  if [[ $1 == lib ]]; then target=(--lib); fi
+  run_check focused cargo test --locked "${target[@]}" -- "$2"
+  exit
+fi
+
+run_check diff git diff --check HEAD
+run_check format cargo fmt --check
+run_check lint cargo clippy --locked --all-targets -- -D warnings
+run_check tests cargo test --locked --all-targets
+run_check doctests cargo test --locked --doc
+run_check rustdoc env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
