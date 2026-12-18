@@ -1,4 +1,5 @@
 """Offline runner controls. Fixtures never replace production observations."""
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -120,7 +121,9 @@ class RunnerTests(unittest.TestCase):
         marker = 'E5_OBSERVED={"shared-case":{"value":1}}\n'
         summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s\n'
         self.assertEqual(check.rust_observed('cargo prefix\n' + marker + summary + 'suffix', ['shared-case']), {'shared-case': {'value': 1}})
-        for output in (summary, marker + marker + summary, marker, marker + summary.replace('1 passed', '0 passed'),
+        for output in (summary, marker + marker + summary, marker, 'unexpected ' + marker + summary,
+                       'test public_observations_match_checked_expectations ... ' + marker + marker + summary,
+                       marker + summary.replace('1 passed', '0 passed'),
                        marker + summary.replace('0 ignored', '1 ignored'), marker + summary * 2,
                        marker.replace('"value":1', '"value":1,"value":2') + summary):
             with self.subTest(output=output), self.assertRaises(ValueError):
@@ -143,6 +146,48 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result['counts'], {'not-run': 2})
         self.assertEqual(len(result['packages']), 13)
         self.assertFalse(result['packages']['core']['exercised'])
+
+    def test_catalogue_gap_rows_have_no_exercised_coverage(self):
+        gap = dict(self.row, id='open', kind='gap')
+        del gap['rust']
+        self.write_reference([self.row, gap])
+        for mode in ('list', 'gaps'):
+            with self.subTest(mode=mode):
+                args = self.args()
+                setattr(args, mode, True)
+                result = self.run_report(args, {})
+                self.assertTrue(result['ok'])
+                self.assertFalse(result['commands'])
+                self.assertEqual(result['packages']['core']['exercised'], [])
+                self.assertEqual(result['packages']['core']['named'], ['shared-case', 'open'])
+                self.assertEqual(next(r for r in result['cases'] if r['id'] == 'open')['status'], 'rust-gap')
+
+    def test_focused_unexecutable_case_retains_guidance_but_exits_nonzero(self):
+        for kind in ('pending', 'out-of-scope'):
+            with self.subTest(kind=kind):
+                row = dict(id='unimplemented', phase='G', behavior='Required caller behavior.',
+                           kind=kind, next='Add executable caller regression.')
+                self.write_requirements([row])
+                stdout = io.StringIO()
+                with patch.object(check, 'ROOT', self.root), patch.object(sys, 'argv', ['check', '--case', row['id'], '--json']), \
+                     patch.object(check.subprocess, 'check_output', return_value='abc'), \
+                     patch.object(check.Executor, 'run', side_effect=AssertionError('must not run')), \
+                     patch('sys.stdout', stdout):
+                    exit_code = check.main()
+                result = json.loads(stdout.getvalue())
+                self.assertNotEqual(exit_code, 0)
+                self.assertFalse(result['ok'])
+                self.assertIn('no executable evidence', result['error'])
+                self.assertEqual(result['cases'][0]['status'], kind)
+                self.assertEqual(result['cases'][0]['next'], row['next'])
+                self.assertEqual(result['cases'][0]['observation'], 'no-evidence')
+                self.assertFalse(result['commands'])
+
+    def test_rust_single_thread_inline_prefix(self):
+        output = ('running 1 test\ntest public_observations_match_checked_expectations ... '
+                  'E5_OBSERVED={"shared-case":{"value":1}}\nok\n\n'
+                  'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n')
+        self.assertEqual(check.rust_observed(output, ['shared-case']), {'shared-case': {'value': 1}})
 
     def test_native_focus_requires_no_reference(self):
         (self.base / 'reference/cases.json').unlink()
@@ -185,10 +230,31 @@ class RunnerTests(unittest.TestCase):
         args = self.args()
         args.case = 'durable-write'
         result = self.run_report(args, {})
-        self.assertTrue(result['ok'])
+        self.assertFalse(result['ok'])
+        self.assertIn('no executable evidence', result['error'])
         self.assertEqual(result['counts'], {'pending': 1})
         self.assertEqual(result['cases'][0]['observation'], 'no-evidence')
         self.assertFalse(result['commands'])
+
+    def test_full_run_keeps_gaps_pending_and_exclusions_without_false_failure(self):
+        gap = dict(self.row, id='ts-only', kind='gap')
+        del gap['rust']
+        self.write_reference([self.row, gap])
+        pending = dict(id='durable-write', phase='G', behavior='Durable authorization.',
+                       kind='pending', next='Add crash regression.')
+        excluded = dict(pending, id='rendering-hooks', kind='out-of-scope')
+        self.write_requirements([self.native, pending, excluded])
+        result = self.run_report(self.args(), {
+            'ts': '{"shared-case":{"value":1},"ts-only":{"value":1}}',
+            'rust': 'test public_observations_match_checked_expectations ... '
+                    'E5_OBSERVED={"shared-case":{"value":1}}\nok\n'
+                    'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s',
+            'native-case': 'test exact_name ... ok\n'
+                           'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s'})
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['counts'], {'passed': 2, 'rust-gap': 1, 'pending': 1, 'out-of-scope': 1})
+        self.assertEqual(result['packages']['core']['exercised'], ['shared-case', 'ts-only'])
+        self.assertNotIn('rust', next(r for r in result['cases'] if r['id'] == 'ts-only')['actual'])
 
     def test_invalid_native_types_fail_with_actionable_error(self):
         for field in ('suite', 'test'):

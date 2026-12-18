@@ -119,12 +119,13 @@ def check_keys(observed, expected, label):
 
 
 def rust_observed(output, expected):
-    lines = [line for line in output.splitlines() if line.startswith('E5_OBSERVED=')]
+    # Single-threaded libtest prints its test label before uncaptured stdout.
+    lines = re.findall(r'^(?:test \S+ \.\.\. )?E5_OBSERVED=(.*)$', output, re.M)
     require(len(lines) == 1, 'Rust: expected exactly one E5_OBSERVED= line')
     summaries = SUMMARY.findall(output)
     require(len(summaries) == 1 and int(summaries[0][0]) > 0
             and summaries[0][1:] == ('0', '0'), 'Rust: missing/nonpassing/ignored test evidence')
-    observed = decode(lines[0].removeprefix('E5_OBSERVED='))
+    observed = decode(lines[0])
     check_keys(observed, expected, 'Rust')
     return observed
 
@@ -255,8 +256,11 @@ def report(root, args):
         except (Invalid, OSError, ValueError) as error:
             result['error'] = str(error)
         result['commands'] = executor.commands
+        if args.case and not executor.commands:
+            result.setdefault('error', f'{args.case}: no executable evidence; inspect status and next guidance')
     result['counts'] = dict(sorted(collections.Counter(r['status'] for r in result['cases']).items()))
     result['packages'] = {p: {'exercised': [r['id'] for r in result['cases'] if r.get('package') == p
+                                         and 'ts' in r.get('actual', {})
                                          and r['status'] in ('passed', 'rust-gap', 'failed')],
                              'named': [r['id'] for r in shared if r['package'] == p],
                              'untested': 'Other exports and caller behaviors remain untested.'}
