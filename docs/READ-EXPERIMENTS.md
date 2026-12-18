@@ -79,27 +79,35 @@ Maintaining the index cost more per insert. At 8,192 notes, median time to inser
 
 ### Applesauce comparison
 
-At `120c0ed`, two local queries beat the 100× target across both [paired runs](TESTING.md#paired-import-and-read-check). The common-topic page returned 50 notes. The missing topic returned none. Both selected 1,024 authors. Most other workloads remained below target. These are warm store reads on one busy host. They exclude relay traffic, UI delivery and cold index construction.
+With the bounded tag index, two local queries beat the 100× target across both [paired runs](TESTING.md#paired-import-and-read-check). The common-topic page returned 50 notes. The missing topic returned none. Both selected 1,024 authors. Most other workloads remained below target. These are warm store reads on one busy host. They exclude relay traffic, UI delivery and cold index construction.
 
-Each cell gives the median paired TS/Rust time ratio and observed range. All inputs used 8,192 signed kind-1 events, shuffled unique timestamps and a page limit of 50. The default input used eight authors, 1,000 queries per batch and five pairs per TS verifier. Verification runs during import. Read differences between verifier runs reflect variation.
+Each cell gives the median paired TS/Rust time ratio and observed range. All inputs used 8,192 signed kind-1 events, shuffled unique timestamps and a page limit of 50. The default run at `e2c1f85` used eight authors, 1,000 queries per batch and five pairs per TS verifier. Verification runs during import. Read differences between verifier runs reflect variation.
 
 | Verifier | Import | Newest 50 | One author | 1,024 exact IDs |
 |---|---:|---:|---:|---:|
-| Default JS | 14.9× (14.9–15.2) | 25.2× (23.4–31.0) | 37.1× (31.7–39.3) | 3.4× (2.5–3.9) |
-| Full WASM | 3.0× (3.0–3.6) | 21.4× (20.0–24.8) | 34.1× (29.2–43.4) | 3.1× (2.1–3.4) |
+| Default JS | 16.6× (12.5–24.2) | 26.3× (20.4–27.4) | 41.3× (29.2–54.0) | 4.7× (2.9–5.2) |
+| Full WASM | 3.6× (3.0–4.1) | 24.7× (15.4–33.2) | 34.2× (23.1–61.8) | 3.6× (1.9–3.7) |
 
-For the mixed feed, each note had a distinct author. Each column combines ten pairs, five per verifier, 300 queries per read batch. Both seeds selected 1,024 authors. Seed 13 selected 264 common and nine rare notes. Seed 42 selected 235 common and eleven rare notes. An earlier shuffle used low generator bits that correlated with tag assignment. These figures use the corrected shuffle.
+For the mixed feed at `47c129c`, each note had a distinct author. Each column combines ten pairs, five per verifier, 300 queries per read batch. Both seeds selected 1,024 authors. Seed 13 selected 264 common and nine rare notes. Seed 42 selected 235 common and eleven rare notes. An earlier shuffle used low generator bits that correlated with tag assignment. These figures use the corrected shuffle.
 
 | Selected authors | TS first, seed 13, CPU 5 | Rust first, seed 42, CPU 7 |
 |---|---:|---:|
-| No topic constraint | 8.0× (7.8–15.9) | 8.4× (6.8–9.2) |
-| Common topic | 269.0× (247.6–350.8) | 262.4× (213.1–297.5) |
-| Rare topic | 18.0× (14.7–24.5) | 18.2× (14.6–19.7) |
-| Missing topic | 292.8× (228.1–385.9) | 417.7× (389.1–518.8) |
+| No topic constraint | 8.0× (6.8–13.2) | 8.0× (5.7–9.0) |
+| Common topic | 273.1× (164.1–317.2) | 248.7× (183.4–279.8) |
+| Rare topic | 17.1× (10.0–26.4) | 15.8× (14.0–26.9) |
+| Missing topic | 213.9× (107.9–326.7) | 278.9× (226.8–461.0) |
 
-The common-topic median per query was about 106–107 µs in Rust and 28–29 ms in TS. A missing topic can end at the first index lookup. These results depend on tag frequency, authors per page and overlap. Test different event distributions before extrapolating.
+Median time per common-topic query was about 154–156 µs in Rust and 39 ms in TS. Every pair exceeded 100× for common and missing topics. This feed had at most three tags per note. A missing topic can end at the first lookup when no long rows need checking. These ratios depend on tag frequency, author overlap and list lengths.
 
-Five separate Rust pairs measured the cost of adding [tag ranges](../src/store/timeline/tags.rs) to the author and time indexes. On the original mixed batch, median peak process memory rose from 17,472 to 17,908 KiB. Filling the first 4,096 verified rows rose from 8.8 to 11.2 ms. Median burst p95 rose from 0.27 to 0.42 ms. Entries share verified events and retain one offset per distinct indexed tag pair per event. Tag-heavy workloads need their own memory measurements.
+### Tag indexing cost
+
+Before the cap, five Rust pairs measured the cost of adding [tag ranges](../src/store/timeline/tags.rs) to the author and time indexes. On the original mixed batch, median peak process memory rose from 17,472 to 17,908 KiB. Filling the first 4,096 verified rows rose from 8.8 to 11.2 ms. Median burst p95 rose from 0.27 to 0.42 ms.
+
+The larger risk came from long lists. Five pairs per input used 512 signed notes with 0, 16, 128 or 512 distinct `p` values per note. At 512 tags per note, indexing every value raised median verified import from 235 to 700 ms. We chose eight tags per event as a conservative initial budget, below the first measured long list. An event with more tags gets one time-ordered entry. Reads must check those events, including for missing topics.
+
+With this cap and the same 512-tag input, median import was 276 ms against 267 ms without the tag index. Median peak process memory was 86,676 against 86,592 KiB. Separate trials ran under changing host load. These figures do not establish an optimal threshold or a byte limit on event bodies.
+
+### Exact IDs
 
 Once an exact-ID page fills, a candidate at or below its last rank cannot improve it. Skipping that insertion improved the shuffled-ID query by a median 1.56× over the prior Rust path in seven alternating pairs (1.31–2.27×). With oldest first, each newer match still forces a replacement. That trial ranged from 0.79× to 1.40×.
 

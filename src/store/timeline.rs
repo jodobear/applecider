@@ -123,8 +123,11 @@ impl EventStore {
   ///
   /// Matches the full filter before applying the smaller of `size` and
   /// `filter.limit`. Ties use the lower event ID. Exact IDs use direct lookups.
-  /// Other queries seek to the time window, merging selected author ranges
-  /// when needed. An empty page proves no local match only when the requested
+  /// A single ASCII letter selector with one value can use the tag index. Events
+  /// with more than eight tags remain searchable in a separate time range.
+  /// Other queries seek by time and merge selected author ranges as needed.
+  ///
+  /// An empty page proves no local match only when the requested
   /// limit is positive and the filter is supported.
   /// Use [`Self::profile`] for the current profile and its eviction rules.
   pub fn timeline(&self, filter: &Filter, size: Capacity) -> Timeline {
