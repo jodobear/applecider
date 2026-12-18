@@ -257,3 +257,16 @@ fn recovery_traversal_and_index_agree_after_lag_and_eviction() {
   assert_eq!(ids(&store, &alice, 3), [id(LOW_42), id(OLD_41)]);
   assert_eq!(page.events[1].as_event().id, id(HIGH_42));
 }
+
+#[test]
+fn store_debug_summarizes_the_index_without_exposing_retained_data() {
+  let mut store = EventStore::new();
+  let note = verified(NOTE_60);
+  store.insert(note.clone(), None, NOW);
+  let summary = format!("{store:?}");
+  assert!(summary.contains("events: 1"));
+  let row = note.as_event();
+  for field in [&row.id, &row.pubkey, &row.content, &row.sig] {
+    assert!(!summary.contains(field));
+  }
+}
