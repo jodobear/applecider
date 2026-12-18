@@ -58,7 +58,7 @@ TASK
     git -C "$root" rev-parse HEAD > "$log/revision"
     git -C "$root" diff HEAD > "$log/checkout.patch"
     git -C "$root" status --short > "$log/status"
-    echo 'Inference cost unknown; source repairs and prior compile attempts unknown.' > "$log/limits"
+    echo 'Source repairs and prior compile attempts unknown.' > "$log/limits"
     echo 'not run' > "$log/evaluator"
     # The evaluator executes a native binary. Pin both resolution and build
     # to its host, even when project config names a cross-compilation target.

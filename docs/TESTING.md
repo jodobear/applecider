@@ -12,7 +12,7 @@ Use the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) to 
 
 ### Commands and registry
 
-Phase E.5 introduces the central command below. Integration must verify these commands against the runner before reporting this gate complete.
+Central command combines pinned observations and exact native regressions. Grow pinned coverage incrementally across inventory; exhaustive package coverage is no completion gate.
 
 ```sh
 dev/behavior/check             # full executable behavior checks
@@ -22,17 +22,48 @@ dev/behavior/check --case ID   # focused replay
 dev/behavior/check --json      # machine-readable full report
 ```
 
-`dev/behavior/reference/cases.json` is an array of entries with `id`, `package`, `behavior`, `source`, `phase`, `kind`, and `ts.expected`. Kind is `parity`, `deviation` or `gap`. Supported entries also carry `rust.expected`; gaps omit it. An observed TS result is evidence, never an instruction to regenerate Rust expectations. Preserve failing inputs and report selected cases, failures, gaps and skipped work. Inventory output alone proves no execution or coverage.
+`dev/behavior/reference/cases.json` is an array of entries with `id`, `package`, `behavior`, `source`, `phase`, `kind`, and `ts`. Kind is `parity`, `deviation` or `gap`; `ts` and `rust` hold literal expected JSON results. Supported entries also carry `rust`; gaps omit it. An observed TS result is evidence, never an instruction to regenerate Rust expectations. Preserve failing inputs and report selected cases, failures, gaps and skipped work. Inventory output alone proves no execution or coverage.
 
-To extend coverage, choose a missing application behavior from inventory, assign stable ID, pin its source, then observe TS independently. For example, add a cancellation case: two consumers share demand, one stops, sibling still receives its event, final stop releases demand, late callback stays silent. Record the TS observation under `ts.expected`; write independently reviewed Rust/application acceptance under `rust.expected`. Mark parity only when both contracts agree. Mark a deliberate different cleanup contract as deviation with named reason. If Rust cannot exercise it yet, register gap without `rust.expected`. Add deterministic input, nearest negative control and actual public-interface execution before changing gap status.
+Reference execution needs Node 26, npm, curl, tar, sha256sum and Cargo. Runner verifies pinned source archive digest, then uses locked npm dependencies with install scripts disabled. Set `APPLESAUCE_ARCHIVE` to absolute cached archive path; populated npm cache supports `npm_config_offline=true`. Native focus needs Cargo only. `--list` and `--gaps` discover cases without execution. Requirements in `dev/behavior/requirements.json` use `native`, `pending` or `out-of-scope`; only native entries name executable suite/test. Selecting pending/out-of-scope must fail without execution, never count as passing acceptance.
 
-Test drift independently in a disposable copy: alter one supported case's expected observable result while leaving execution and input unchanged. Replay its ID; require failure identifying expected versus actual. Restore copy afterward. Also verify a changed actual result fails against untouched expectations. These checks must exercise comparison, not refresh snapshots or copy expected output into actual output. Keep this test independent of implementation under test and retain its command/result as review evidence.
+Optional `dev/behavior/reference/run --upstream-core` runs pinned upstream core self-tests only, without Rust parity evidence. [upstream-core.mjs](../dev/behavior/reference/upstream-core.mjs) owns the six observer-spy dependency exclusions and exact source/selection/result checks.
+
+`dev/behavior/reference/inventory.json` pins package name/main/exports metadata. Metadata checks establish no runtime coverage and cannot detect new named exports inside existing modules. Named cases exercise selected core, common, content, relay and signers behavior. Other packages and unlisted exports remain untested. Gap rows describe missing Rust adapters, not absence of all Rust watches or reactive behavior. The pinned wallet-connect manifest has `dist/types.js` and `dist/types.d.ts` exports without `src/types.ts`; checker preserves this known anomaly and rejects new missing entrypoints.
+
+Use these field-guide owners when extending inventory:
+
+| Case family | Behavioral questions |
+|---|---|
+| Filter matching and timeline order | [Matching versus paging](NOSTR-FIELD-GUIDE.md#7-matching-differs-from-page-selection), [same-second ties](NOSTR-FIELD-GUIDE.md#3-same-second-edits-need-tie-break) |
+| Signed store input and duplicate source evidence | [Verify duplicates](NOSTR-FIELD-GUIDE.md#2-verify-before-accepting-duplicates), [admission versus verification](NOSTR-FIELD-GUIDE.md#33-admission-differs-from-verification) |
+| Profile models, subscriptions and cleanup | [Watch startup](NOSTR-FIELD-GUIDE.md#6-watch-startup-needs-revision-boundary), [whole-answer replay](NOSTR-FIELD-GUIDE.md#30-replay-whole-answer), [callback replacement](NOSTR-FIELD-GUIDE.md#28-terminal-callback-can-install-replacement) |
+| Factories, readonly signers and content helpers | [Signer result](NOSTR-FIELD-GUIDE.md#34-signer-must-return-intended-draft), [media metadata](NOSTR-FIELD-GUIDE.md#38-join-media-metadata-by-url) |
+| Relay counts and abort observables | [Recovery boundaries](NOSTR-FIELD-GUIDE.md#12-reconciliation-differs-from-bodycount-recovery), [demand lifetime](NOSTR-FIELD-GUIDE.md#41-old-idle-timer-must-not-close-new-demand) |
+
+After inspecting a deliberate catalogue diff, compute its matching digest locally to verify final head. Commit catalogue and digest together; both require [independent review before merge](../CONTRIBUTING.md#review). Seals detect edits, not correctness. Digest-only method from repo root:
+
+```sh
+sha256sum dev/behavior/reference/cases.json | cut -d ' ' -f 1 > dev/behavior/reference.sha256
+sha256sum dev/behavior/requirements.json | cut -d ' ' -f 1 > dev/behavior/requirements.sha256
+```
+
+Update only the seal for the deliberately changed catalogue. Never reseal drift to make checks green.
+
+To extend coverage, choose a missing application behavior from inventory, assign stable ID, pin its source, then observe TS independently. For example, add a cancellation case: two consumers share demand, one stops, sibling still receives its event, final stop releases demand, late callback stays silent. Record the TS observation under `ts`; write independently reviewed Rust/application acceptance under `rust`. Mark parity only when both contracts agree. Mark a deliberate different cleanup contract as deviation with named reason. If Rust cannot exercise it yet, register gap without `rust`. Add deterministic input, nearest negative control and actual public-interface execution before changing gap status.
+
+Test drift in a disposable copy: change one supported case's expected result while leaving input and execution unchanged. Do not reseal. Run raw producer `dev/behavior/reference/run` for a TS expectation, or `cargo test --locked --test behavior_reference -- --nocapture` for Rust, bypassing central seal guard. Require failure naming changed case; inspect and retain its log. Restore exact bytes, then rerun. Also verify changed actual output fails against untouched expectations. Never copy expectations into actual output.
 
 ### Agent loop and completion
 
 Inspect inventory and gaps before choosing work. Preserve failing input, fix behavior owner, replay that ID plus nearest positive control, then run full behavior command and every applicable [required check](../CONTRIBUTING.md#checks). Inspect effects and teardown as well as output. Record exact revisions, commands, actual selections and remaining unsupported cases under existing [evidence rules](../CONTRIBUTING.md#evidence-and-links). Focused replay does not replace full appropriate verification.
 
-Require independent review of acceptance and changed expectations before merge. Never auto-refresh expectations, weaken checks or waive failures to make implementation pass. A named deviation needs reviewed intent and both old/new evidence. Missing checks remain unverified; discovery of a gap creates follow-up rather than permission to add unrelated features.
+Follow [review rules](../CONTRIBUTING.md#review) for acceptance, expectation changes and check exceptions. A named deviation needs intent and old/new evidence. Gaps create follow-up, not authority for unrelated features.
+
+## Mutation selection
+
+Select affected rules by caller risk, including indirect dependencies, new files and behavior removed by deletion. Inspect `cargo mutants --list --file PATH` output before execution. `cargo mutants --list --in-diff PATCH` accepts a diff file but may miss changed branches or deleted logic; nonzero count alone proves no coverage of the risk. Run selected mutations with `cargo mutants --file PATH` or narrower verified flags. Keep selection, outcomes and surviving relevant mutants as evidence.
+
+If generated mutations miss the changed rule, require a specific red/green regression or a documented hand mutation in a disposable copy. Show failure with the fault, success without it. For observer shutdown, constructor replacements cannot establish that a changed select branch ends under continuous input. Exercise that branch directly. Empty or inadequate selection never waives checks.
 
 ## Behavior across implementations
 
@@ -66,7 +97,7 @@ For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. 
 1. Run [`dev/consumer new`](../dev/consumer) after building the library. It prints a temporary project directory. The offline resolver needs cached Rust dependencies.
 2. Give a fresh agent only the generated project and its task. Keep the library checkout and [relay checks](../tests/consumer.rs) out of its instructions. This measures discoverability. The path dependency gives filesystem access, so this is an honor system.
 3. Review the code before running it. Check for public APIs, one store, checked imports, SDK paging and cleanup on errors. Run `dev/consumer check PROJECT`. It builds offline and runs the binary against loopback WebSockets. Expected rejection cases can write diagnostics to stderr.
-4. Record compile attempts, source repairs and confusion. Check inference cost when available. Repeat after relevant API or docs changes. The trial checks one live update within a bounded feed. It cannot establish arbitrary late-event handling or prove cleanup on every failure.
+4. Record compile attempts, source repairs and confusion. Reserve fresh blind trials for meaningful API, usability or discoverability changes; otherwise use `dev/consumer replay PROJECT`. The trial checks one live update within a bounded feed. It cannot establish arbitrary late-event handling or prove cleanup on every failure.
 
 ### Paired import and read check
 
