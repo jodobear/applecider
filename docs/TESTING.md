@@ -10,6 +10,7 @@
 | How long do EVENT decoding, verified duplicate ingestion and group membership changes take? | Offline benchmarks with scripted sockets | `cargo test --locked --release --test verified_fetch --test pool_group bench_relay -- --ignored --nocapture` |
 | When do prepared filters or shared decoding help? | Offline benchmarks | See [Relay comparisons](#relay-comparisons) |
 | Below capacity at fixed time, do [current profile IDs and relay sightings](../tests/store_convergence.rs) agree after shuffling arrivals? | proptest | `cargo test --locked --test store_convergence` |
+| At capacities 1–3, do admission, eviction, watch protection, rank memory and clock changes match an independent policy model after every step? | proptest | `PROPTEST_CASES=10000 cargo test --locked --test store_convergence bounded_store_matches_policy_after_every_step` |
 | Does the client work with real relays? | strfry and nostr-rs-relay in Docker | `cargo test --locked --test local_relays -- --ignored` |
 | What happens when a connection drops, stalls or slows down? | toxiproxy in front of each local relay | See [Faults](#faults) |
 | Does [event ID and signature verification](../src/event/verified.rs) work in a browser? | wasm-bindgen-test in headless Chrome | CI's WASM probe job |
@@ -21,6 +22,8 @@
 | What do public relays actually send? | The profile CLI | `cargo run --example profile -- fetch <pubkey> --relay=wss://...` |
 
 nextest does not run doctests, so run `cargo test --locked --doc` as well. Set `PROPTEST_CASES=10000` for a longer property run than the default 256 cases. When proptest finds a real failure, it writes the case to a `.proptest-regressions` file next to the test.
+
+The bounded-store model uses admission-ordered rows, FIFO cutoff memory and direct timestamp/lexical-ID comparisons. Every step checks public known-ID rows, exact-ID sightings, current winners, ordered profile history, event count, insert outcomes, revisions and change records. Named trace prefixes cover the Carol cutoff counterexample, equal-rank readmission, future-time boundaries, rollback and an unreadable winner; generated suffixes add repeated arrivals, sibling watches and clock changes. Capacity stays fixed. Evidence covers ten signed fixture IDs and finite traces, excluding arbitrary event contents, watch-registry cleanup, concurrency and restart equivalence. The separate below-capacity shuffle property retains its narrower convergence claim.
 
 ## Choosing where a test goes
 
