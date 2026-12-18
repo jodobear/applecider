@@ -299,14 +299,29 @@ fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> applecider::VerifiedEvent {
 
 #[test]
 fn tag_pages_match_retained_history_before_and_after_eviction() {
+  // A match beyond the tag indexing budget must still displace an
+  // indexed match. Also exercise a tie and a newer long row with no hit.
+  let long = |time, value: &'static str| {
+    let mut tags = vec![&["r", "unrelated"][..]; 8];
+    let last = ["t", value];
+    tags.push(&last);
+    let row = tagged(1, time, &tags);
+    assert_eq!(row.as_event().tags.len(), 9);
+    row
+  };
   let rows = [
     tagged(1, 40, &[&["t", "x"], &["t", "x", "extra"], &["t", "y"]]),
     tagged(2, 42, &[&["t", "x"], &["T", "X"]]),
     tagged(3, 42, &[&["t", "x"]]),
     tagged(4, 43, &[&["t", "x"]]),
+    long(42, "x"),
+    long(47, "y"),
+    long(48, "x"),
     tagged(4, 44, &[&["t", "x"]]),
     tagged(4, 45, &[&["t", "y"], &["t"], &["topic", "x"]]),
     tagged(3, 46, &[&["t", ""], &["r", "x"]]),
+    tagged(2, 49, &[&["t", "y"]]),
+    tagged(2, 50, &[&["t", "x"]]),
   ];
   let mut store = EventStore::new().with_event_capacity(Capacity::new(5).unwrap());
   let author = |i: usize| rows[i].as_event().pubkey.clone();

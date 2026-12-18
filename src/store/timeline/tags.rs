@@ -3,17 +3,24 @@ use super::{Filter, VerifiedEvent, page, replacement_rank};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, HashSet};
 
+// Bound insertion and eviction work for large contact and relay lists.
+// The zero byte sorts before every single ASCII letter.
+const MAX_TAGS: usize = 8;
+const OVERFLOW: u8 = 0;
+
 // Store offsets into immutable rows. Equal name, value and ID describe
 // the same posting even when the tag occurs more than once.
 enum Tag<'a> {
   Before(u8, &'a str, u64),
   Row(VerifiedEvent, usize),
+  Overflow(VerifiedEvent),
 }
 
 fn tag_rows(event: &VerifiedEvent) -> impl Iterator<Item = Tag<'static>> + '_ {
-  event
-    .as_event()
-    .tags
+  let tags = &event.as_event().tags;
+  let overflow = tags.len() > MAX_TAGS;
+  let indexed = if overflow { &[][..] } else { tags.as_slice() };
+  indexed
     .iter()
     .enumerate()
     .filter_map(|(i, tag)| {
@@ -27,12 +34,14 @@ fn tag_rows(event: &VerifiedEvent) -> impl Iterator<Item = Tag<'static>> + '_ {
         .is_ascii_alphabetic()
         .then(|| Tag::Row(event.clone(), i))
     })
+    .chain(overflow.then(|| Tag::Overflow(event.clone())))
 }
 
 impl Tag<'_> {
   fn rank(&self) -> (u8, &str, (Reverse<u64>, &str)) {
     match self {
       Self::Before(k, v, t) => (*k, v, (Reverse(*t), "")),
+      Self::Overflow(row) => (OVERFLOW, "", replacement_rank(row.as_event())),
       Self::Row(row, i) => {
         let event = row.as_event();
         let tag = &event.tags[*i];
@@ -72,6 +81,30 @@ impl Index {
     }
   }
 
+  fn window<'a>(
+    &'a self,
+    name: u8,
+    value: &'a str,
+    filter: &Filter,
+  ) -> impl Iterator<Item = &'a VerifiedEvent> {
+    let before = Tag::Before(name, value, filter.until.unwrap_or(u64::MAX));
+    let since = filter.since.unwrap_or(0);
+    self
+      .0
+      .range(before..)
+      .map_while(move |tag| {
+        let (key, v, (Reverse(t), _)) = tag.rank();
+        if key != name || v != value || t < since {
+          return None;
+        }
+        match tag {
+          Tag::Row(row, _) | Tag::Overflow(row) => Some(row),
+          Tag::Before(..) => None,
+        }
+      })
+      .fuse()
+  }
+
   // A single value under either operator must occur. Other shapes use
   // the ordinary time and author ranges, including empty AND constraints.
   pub(super) fn page(&self, filter: &Filter, limit: usize) -> Option<Vec<VerifiedEvent>> {
@@ -88,16 +121,18 @@ impl Index {
     if !name.is_ascii_alphabetic() {
       return None;
     }
-    let before = Tag::Before(*name, value, filter.until.unwrap_or(u64::MAX));
-    let mut rows = self
-      .0
-      .range(before..)
-      .map_while(|tag| {
-        let Tag::Row(row, _) = tag else { return None };
-        let (key, v, (Reverse(t), _)) = tag.rank();
-        (key == *name && v == value && t >= filter.since.unwrap_or(0)).then_some(row)
-      })
-      .peekable();
+    // The ranges are disjoint. Merge before limiting so long rows compete
+    // for the same slots, including at an equal timestamp.
+    let mut hits = self.window(*name, value, filter).peekable();
+    let mut long = self.window(OVERFLOW, "", filter).peekable();
+    let mut rows = std::iter::from_fn(|| match (hits.peek(), long.peek()) {
+      (Some(a), Some(b)) if replacement_rank(b.as_event()) < replacement_rank(a.as_event()) => {
+        long.next()
+      }
+      (Some(_), _) => hits.next(),
+      _ => long.next(),
+    })
+    .peekable();
     let Some(authors) = &filter.authors else {
       return Some(page(rows, filter, limit));
     };
