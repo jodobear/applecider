@@ -132,7 +132,13 @@ impl EventStore {
         .filter_map(|id| self.get(id))
         .filter(|row| filter.matches_after_id(row.as_event()))
       {
-        best.insert(replacement_rank(row.as_event()), row);
+        let rank = replacement_rank(row.as_event());
+        // A full page can only improve. Skip ties (the same ID) and
+        // older matches without inserting and immediately removing them.
+        if best.len() == limit && best.last_key_value().is_some_and(|(last, _)| rank >= *last) {
+          continue;
+        }
+        best.insert(rank, row);
         if best.len() > limit {
           best.pop_last();
         }
