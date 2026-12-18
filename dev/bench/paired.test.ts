@@ -33,7 +33,8 @@ it('compares verified imports and matching ordered feed IDs', async () => {
   let seed = Number(process.env.SHUFFLE_SEED)
   for (let i = rows.length - 1; i > 0; i--) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0
-    const j = seed % (i + 1)
+    // Modulo repeats low-bit patterns shared by the author and tag cycles.
+    const j = Math.floor((seed / 0x100000000) * (i + 1))
     ;[rows[i], rows[j]] = [rows[j], rows[i]]
   }
   const input = JSON.stringify(rows)
