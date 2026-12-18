@@ -22,6 +22,15 @@ Keep implementation, regression tests and relevant docs together when establishi
 
 Soft budget of **200 added handwritten Rust lines per commit**, including tests. No line-triggered checkpoint, required split or PR size cap. Deletions, prose, generated output and lockfiles still need review. Keep a fix with its evidence.
 
+## PR format
+
+- Use a Conventional Commit-style title: `type(scope): imperative summary`, e.g. `fix(relay): preserve cancellation cleanup`.
+- Write the body in short bullet points, usually 3–5 total. Lead with the concrete problem and resulting behavior. Cover changes, validation and material limits; omit empty sections.
+- Report meaningful checks and observed results, including skipped checks or known failures. Explain breaking changes and caller migration where relevant. Skip work diaries, procedural checklists and repeated implementation detail.
+- Include relevant diagrams and performance charts directly in the body using GitHub-compatible Mermaid or hosted images. Do not leave visual evidence only in chat or reference local image paths. Label units, measured revision, sample scope and material uncertainty; keep PR-head results separate from later reruns.
+- Link extended evidence or place it in collapsed details. Add review focus only when it helps assess a risky change.
+- Link relevant issues. Use `Refs #42` for partial work; use `Closes #42` only when merge satisfies all remaining acceptance criteria. Keep issues open while work remains. Record decisions/blockers there, skip repeated commit/status comments.
+
 ## API compatibility
 
 Before `0.5.0`, breaking API changes are welcome when they solve a concrete problem. No separate approval is needed for the break. Explain the problem and how callers should adapt in the PR. Update affected callers, examples, tests and docs together. Avoid wrappers kept solely for backward compatibility.
@@ -50,8 +59,6 @@ Make one simplification pass over whole PR. Prefer fresh reviewer. For trivial c
 Inspect `git diff <base>...<head>`, run `git diff --check <base>...<head>` using actual target and submitted tip. Check `git status --short` for work outside diff. During edits, use `git diff --check HEAD` for tracked work.
 
 Can existing API or smaller change suffice? Does each rule have one owner? Remove redundant branches, abstractions, checks, weak tests while preserving validation and distinct contracts. Tests must catch caller's failure. Recheck affected behavior after edits. Clean review may need no changes.
-
-Describe change, reason, evidence. Link relevant issue. Add review focus for risky change. Omit empty sections and procedural checklists. Use `Refs #42` for partial work. Use `Closes #42` only when merge satisfies remaining acceptance criteria. Keep issue open while work remains. Record decisions/blockers there, skip repeated commit/status comments.
 
 ## Documentation ownership
 
