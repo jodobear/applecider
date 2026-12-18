@@ -16,6 +16,7 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 
 - Implement named change only. Extend existing path. Preserve unrelated local edits. Follow the [API compatibility policy](CONTRIBUTING.md#api-compatibility).
 - Follow [incremental delivery](docs/PRODUCT.md#incremental-delivery). State what completes this step, including cleanup and callbacks. Use the [review rules](CONTRIBUTING.md#review) before changing expected results. Never waive a failed check yourself.
+- For PR reviews, record the base and head commits with findings and outstanding checks. On a new revision, compare against the last reviewed head. If unavailable, review the current diff in full. Use the [shared verdicts](CONTRIBUTING.md#findings-and-follow-up). A merge recommendation grants no permission to merge.
 - Keep a deterministic test for each confirmed regression. When a failure class recurs, identify the cause and give prevention one owner. Prefer a test or automated check. If automation cannot observe it, add a scoped rule to the owning guide. Show how it catches the repeat.
 - Make failures observable. Never silently broaden query, bypass verification, report unconfirmed success. Retry uncertain writes only under explicit caller policy. Never implement cryptography yourself.
 - If a proof breaks, preserve the counterexample and report the affected theorem and gap. Never weaken the claim, add assumptions or skip checks just to pass.
