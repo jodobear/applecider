@@ -8,7 +8,7 @@ mod event {
   pub use applecider::event::{Event, VerifiedEvent};
 }
 use fixtures::{
-  ALICE, BOB_50, CAROL_NOTE_2100, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, id, verified,
+  ALICE, BOB_50, CAROL_NOTE_2100, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, id, tagged, verified,
 };
 
 fn ids(store: &EventStore, filter: &Filter, size: usize) -> Vec<String> {
@@ -270,31 +270,6 @@ fn store_debug_summarizes_the_index_without_exposing_retained_data() {
   for field in [&row.id, &row.pubkey, &row.content, &row.sig] {
     assert!(!summary.contains(field));
   }
-}
-
-fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> applecider::VerifiedEvent {
-  use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
-  use nostr::key::Keys;
-  use nostr::types::Timestamp;
-
-  let keys = Keys::parse(&format!("{key:064x}")).unwrap();
-  let unsigned = EventBuilder::new(Kind::from_u16(1), "")
-    .tags(
-      tags
-        .iter()
-        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
-    )
-    .custom_created_at(Timestamp::from_secs(second))
-    .finalize_unsigned(keys.public_key());
-  let signature = keys.sign_schnorr_with_aux_rand(
-    &Default::default(),
-    unsigned.compute_id().as_bytes(),
-    &[0; 32],
-  );
-  let signed = unsigned.add_signature(signature).unwrap();
-  let row: applecider::Event =
-    serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap();
-  row.try_into().unwrap()
 }
 
 #[test]

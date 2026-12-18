@@ -160,6 +160,32 @@ mod tests {
   use crate::fixtures::{ALICE, STRAY_D_44, verified};
 
   #[test]
+  fn the_tag_budget_applies_to_the_whole_event_and_releases_it_on_eviction() {
+    let mut index = Index::default();
+    let tags = [&["t", "x"][..]; MAX_TAGS + 1];
+    let small = crate::fixtures::tagged(1, 40, &tags[..MAX_TAGS]);
+    let large = crate::fixtures::tagged(1, 42, &tags);
+    index.add(&small);
+    index.add(&large);
+    // Duplicate pairs collapse. A long list occupies one fallback position.
+    assert_eq!(index.0.len(), 2);
+    for (key, value, row) in [(b't', "x", &small), (OVERFLOW, "", &large)] {
+      let filter = Filter::default();
+      let mut rows = index.window(key, value, &filter);
+      assert_eq!(rows.next().unwrap().as_event().id, row.as_event().id);
+      assert!(rows.next().is_none());
+      let after = Filter {
+        since: Some(row.as_event().created_at + 1),
+        ..Default::default()
+      };
+      assert!(index.window(key, value, &after).next().is_none());
+    }
+    index.remove(&large);
+    index.remove(&small);
+    assert!(index.0.is_empty());
+  }
+
+  #[test]
   fn a_single_value_seeks_before_ties_and_eviction_empties_the_range() {
     let row = verified(STRAY_D_44);
     let key = Tag::Row(row.clone(), 0);

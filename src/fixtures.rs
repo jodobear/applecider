@@ -36,3 +36,28 @@ pub(crate) fn verified(json: &str) -> VerifiedEvent {
 pub(crate) fn id(json: &str) -> String {
   event(json).id
 }
+
+/// Signed kind-1 note with explicit tags and a public test key.
+pub(crate) fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> VerifiedEvent {
+  use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
+  use nostr::key::Keys;
+  use nostr::types::Timestamp;
+
+  let keys = Keys::parse(&format!("{key:064x}")).unwrap();
+  let unsigned = EventBuilder::new(Kind::from_u16(1), "")
+    .tags(
+      tags
+        .iter()
+        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+    )
+    .custom_created_at(Timestamp::from_secs(second))
+    .finalize_unsigned(keys.public_key());
+  let signature = keys.sign_schnorr_with_aux_rand(
+    &Default::default(),
+    unsigned.compute_id().as_bytes(),
+    &[0; 32],
+  );
+  let signed = unsigned.add_signature(signature).unwrap();
+  let row: Event = serde_json::from_value(serde_json::to_value(signed).unwrap()).unwrap();
+  row.try_into().unwrap()
+}
