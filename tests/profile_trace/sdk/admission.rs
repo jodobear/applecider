@@ -1,6 +1,7 @@
 use super::*;
-use applecider::sdk::{Client, ReadError};
+use applecider::sdk::{Client, PageProgress, ReadError};
 use applecider::streams::Capacity;
+use serde_json::json;
 
 fn notes() -> Filter {
   Filter {
@@ -135,6 +136,70 @@ async fn released_slots_are_reused_beside_busy_leases() {
       Some(ReadError::Ended)
     );
     drop(spare);
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_admission_returns_the_partial_refresh() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1]);
+    let r = &mut remote[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let refresh = client.refresh(&pool[0], alice_profiles(), Duration::from_secs(5));
+    let (report, ()) = tokio::join!(refresh, async {
+      r.accept().await;
+      r.send(forged_high());
+      r.send(event(OLD_41));
+      tokio::time::sleep(Duration::from_millis(1)).await;
+      client.shutdown();
+    });
+    let report = report.unwrap();
+    assert!(report.end.is_none());
+    assert!(!report.is_complete());
+    assert_eq!((report.accepted, report.invalid), (1, 1));
+    assert_eq!(task.await.unwrap().len(), 1);
+    assert!(matches!(
+      client
+        .refresh(&pool[0], alice_profiles(), Duration::from_secs(5))
+        .await,
+      Err(ReadError::Ended)
+    ));
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_after_a_dropped_page_keeps_the_cursor() {
+  bounded_trace(async {
+    let (pool, mut remote) = relays(&[R1]);
+    let r = &mut remote[0];
+    let size = Capacity::new(1).unwrap();
+    let mut store = EventStore::new().with_event_capacity(size);
+    store.insert(verified(OLD_41), None, NOW);
+    let (client, driver) = Client::open(store, size, || NOW);
+    let task = tokio::spawn(driver);
+    let _pin = client.watch_profile(ALICE).await.unwrap();
+    let mut pages = client.history(&pool[0], notes(), size);
+    let original = pages.pending().cloned().unwrap();
+    let (page, ()) = tokio::join!(pages.next_page(Duration::from_secs(5)), async {
+      r.accept().await;
+      r.send(event(fixtures::NOTE_60));
+      tokio::time::sleep(Duration::from_millis(1)).await;
+      client.shutdown();
+    });
+    let page = page.unwrap().unwrap();
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(page.report.dropped, 1);
+    assert!(page.report.end.is_none());
+    assert_eq!(json!(pages.pending()), json!(original));
+    assert!(matches!(
+      pages.next_page(Duration::from_secs(5)).await,
+      Err(ReadError::Ended)
+    ));
+    assert_eq!(json!(pages.pending()), json!(original));
+    assert_eq!(task.await.unwrap().revision(), 1);
   })
   .await
 }

@@ -82,7 +82,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub enum ReadError {
   /// Command queue or active relay read budget is full.
   Busy,
-  /// Driver stopped, or the read ended without another report.
+  /// Driver stopped before answering, or a lease has no further reports.
   Ended,
   /// A finite refresh requires a positive deadline.
   ZeroTimeout,
@@ -276,6 +276,8 @@ where
   /// Refresh from one source. Poll independent refreshes together for
   /// multiple relays. Drop to cancel. Already committed events stay visible.
   /// Inspect counts as well as EOSE, which does not guarantee local retention.
+  /// If the driver stops after admission, returns the counts so far with
+  /// `end: None`.
   pub async fn refresh(
     &self,
     relay: &PooledRelay<S>,
@@ -310,9 +312,10 @@ where
       .start(relay, filter, Box::pin(replies), ReqMode::Request)
       .await?;
     loop {
-      lease.changed().await?;
+      // After admission, keep partial counts even if the driver stops.
+      let stopped = lease.changed().await.is_err();
       let status = lease.0.borrow();
-      if status.report.end.is_some() {
+      if stopped || status.report.end.is_some() {
         return Ok(status.clone());
       }
     }

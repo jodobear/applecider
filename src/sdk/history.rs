@@ -73,6 +73,8 @@ where
   /// Request one page. Inspect progress before continuing. `None` means
   /// traversal stopped. Later writes, eviction and arbitrary omissions
   /// can all change the result. Start a new cursor to revisit an interval.
+  /// If the driver stops after admission, the page is
+  /// [`PageProgress::Interrupted`] with the counts so far.
   pub async fn next_page(
     &mut self,
     timeout: Duration,
