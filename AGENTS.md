@@ -19,3 +19,14 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 - If a proof breaks, preserve the counterexample and report the affected theorem and gap. Never weaken the claim, add assumptions or skip checks just to pass.
 
 Return result, evidence, material uncertainty. For local-only tasks, report actionable follow-ups without remote changes. Create/update issues or PRs, push, merge, publish only when authorized.
+
+## Autonomous assignments
+
+When asked to complete a plan, continue through its authorized scope. Use the plan's order, review requirements and stopping point. For the SDK read path, see [implementation order](docs/READ-EXPERIMENTS.md#implementation-order).
+
+- Resume from evidence. Check the active branch, diff, last verified commit and any open review before replaying work. Keep one writer per checkout. Leave unrelated work intact.
+- Pick the next unmet caller behavior. Preserve a failing input, fix the owner, rerun that case and its nearest positive control. Keep deterministic tests for every confirmed regression. Reuse local fixtures before spending inference on more research.
+- When available, run `dev/check profile_trace follow_advances_after_eose_and_closes_on_stop` for a focused integration example or `dev/check lib store::` for store unit tests. Empty selections fail. Run `dev/check` for native checks before handoff. Read the failing log first. Apply all additional [checks for the change](CONTRIBUTING.md#checks), including mutation, platform or performance checks where applicable.
+- Keep a compact checkpoint outside the repo. Record branch and commit, pending edits, observed failure, verification commands and counts, evidence paths, review or CI state, next unmet case. Resume from that checkpoint after interruption. Never infer completion from a clean checkout alone.
+- Use clean consumer projects for public interface changes. Test behavior against hidden examples. Track repairs, unnecessary reimplementation and inference cost. Repeat expensive trials only when the relevant contract or documentation changes.
+- Continue after routine test or review failures. Revisit the hypothesis when the same failure repeats. Pause for missing authority, a consequential change in trust or product scope, a hard resource limit, or a blocker with no productive local work left. Preserve the counterexample and state the smallest decision needed.
