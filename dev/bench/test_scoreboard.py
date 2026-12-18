@@ -81,10 +81,41 @@ class ScoreboardTests(unittest.TestCase):
         for rows in (original[:-1], original[:3], original + [original[0]],
                      [dict(original[0], mode="other")] + original[1:],
                      [dict(original[0], i=True)] + original[1:],
-                     [dict(original[0], i=3)] + original[1:], []):
+                     [dict(original[0], i=3)] + original[1:],
+                     [dict(original[0], i=-1)] + original[1:], []):
             with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "pairs|pair index|mode"):
                 self.rows = rows
                 self.report()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux address-space limits required")
+    def test_large_incomplete_pair_count_fails_with_bounded_resources(self):
+        self.environment = self.environment.replace("512 3 1000", "512 5000000 1000")
+        self.rows = [dict(self.rows[0], mode=mode, i=i)
+                     for mode in ("js", "wasm") for i in range(5)]
+        self.save()
+        # Keep a regression safe: the old completeness check allocates millions
+        # of integers. Limit only the child, including its startup and imports.
+        limited_cli = """
+import resource
+import runpy
+import sys
+resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024, 64 * 1024 * 1024))
+resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
+script, directory, *options = sys.argv[1:]
+sys.argv = [script, directory, *options]
+runpy.run_path(script, run_name="__main__")
+"""
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", limited_cli, str(SCRIPT),
+                     str(self.directory), *options],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr,
+                                 "scoreboard: samples.jsonl: incomplete js pairs, "
+                                 "expected 5000000, got 5\n")
 
     def test_incomparable_workloads(self):
         for worker in ("ts", "rust"):

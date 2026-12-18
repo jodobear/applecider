@@ -79,7 +79,8 @@ def summarize(directory):
         paired[mode][index] = row
     results = []
     for mode, rows in paired.items():
-        if set(rows) != set(range(pairs)):
+        # Indices are unique and in [0, pairs), so count proves completeness.
+        if len(rows) != pairs:
             raise ValueError(f"samples.jsonl: incomplete {mode} pairs, expected {pairs}, got {len(rows)}")
         for key in keys:
             ts = [rows[i]["ts"][key] for i in range(pairs)]
