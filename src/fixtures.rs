@@ -39,12 +39,23 @@ pub(crate) fn id(json: &str) -> String {
 
 /// Signed kind-1 note with explicit tags and a public test key.
 pub(crate) fn tagged(key: u8, second: u64, tags: &[&[&str]]) -> VerifiedEvent {
+  signed(key, 1, second, tags, "")
+}
+
+/// Signed event with a public test key.
+pub(crate) fn signed(
+  key: u8,
+  kind: u16,
+  second: u64,
+  tags: &[&[&str]],
+  content: &str,
+) -> VerifiedEvent {
   use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag};
   use nostr::key::Keys;
   use nostr::types::Timestamp;
 
   let keys = Keys::parse(&format!("{key:064x}")).unwrap();
-  let unsigned = EventBuilder::new(Kind::from_u16(1), "")
+  let unsigned = EventBuilder::new(Kind::from_u16(kind), content)
     .tags(
       tags
         .iter()

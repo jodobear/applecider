@@ -350,3 +350,164 @@ fn tag_pages_match_retained_history_before_and_after_eviction() {
     }
   }
 }
+
+/// Xorshift generator so a failing seed replays exactly.
+struct Rng(u64);
+
+impl Rng {
+  fn below(&mut self, n: u64) -> u64 {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    self.0 % n
+  }
+
+  fn chance(&mut self, n: u64) -> bool {
+    self.below(n) == 0
+  }
+
+  fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    &items[self.below(items.len() as u64) as usize]
+  }
+}
+
+const TAG_NAMES: &[&str] = &["t", "p", "T", "d", "topic", "e"];
+const TAG_VALUES: &[&str] = &["a", "b", "c", ""];
+
+/// Repeated seconds, several kinds, some long tag lists and empty values.
+fn random_events(rng: &mut Rng) -> Vec<applecider::VerifiedEvent> {
+  (0..60)
+    .map(|i| {
+      let tags: Vec<Vec<&str>> = (0..if rng.chance(4) {
+        9 + rng.below(4)
+      } else {
+        rng.below(5)
+      })
+        .map(|_| {
+          let mut tag = vec![*rng.pick(TAG_NAMES)];
+          (0..rng.below(3)).for_each(|_| tag.push(rng.pick(TAG_VALUES)));
+          tag
+        })
+        .collect();
+      let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+      let kind = *rng.pick(&[0, 1, 1, 1, 3, 30000]);
+      let key = 1 + rng.below(5) as u8;
+      fixtures::signed(key, kind, rng.below(12), &tags, &format!("c{i}"))
+    })
+    .collect()
+}
+
+fn random_filter(rng: &mut Rng, pool: &[applecider::VerifiedEvent], keys: &[String]) -> Filter {
+  let mut f = Filter::default();
+  if rng.chance(4) {
+    let mut ids: Vec<_> = (0..rng.below(5))
+      .map(|_| rng.pick(pool).as_event().id.clone())
+      .collect();
+    if rng.chance(3) {
+      ids.push("0".repeat(64));
+    }
+    f.ids = Some(ids);
+  }
+  if rng.chance(2) {
+    let mut authors: Vec<_> = (0..rng.below(5)).map(|_| rng.pick(keys).clone()).collect();
+    if rng.chance(6) {
+      authors.push("zz".into());
+    }
+    f.authors = Some(authors);
+  }
+  if rng.chance(3) {
+    f.kinds = Some(
+      (0..=rng.below(2))
+        .map(|_| *rng.pick(&[0, 1, 3, 30000]))
+        .collect(),
+    );
+  }
+  if rng.chance(3) {
+    f.since = Some(rng.below(14));
+  }
+  if rng.chance(3) {
+    f.until = Some(if rng.chance(8) {
+      u64::MAX
+    } else {
+      rng.below(14)
+    });
+  }
+  if rng.chance(4) {
+    f.limit = Some(rng.below(6) as usize);
+  }
+  for _ in 0..if rng.chance(2) { 1 } else { rng.below(3) } {
+    let op = if rng.chance(3) { "&" } else { "#" };
+    let name = if rng.chance(15) {
+      ""
+    } else {
+      rng.pick(TAG_NAMES)
+    };
+    let values = (0..if rng.chance(5) { rng.below(4) } else { 1 })
+      .map(|_| rng.pick(TAG_VALUES).to_string())
+      .collect();
+    f.tags.insert(format!("{op}{name}"), values);
+  }
+  f
+}
+
+/// Compare the indexed timeline with a sort of every retained row while
+/// watches come and go and a small store refuses or evicts events.
+fn indexed_timeline_matches_full_scan(seeds: u64) -> u64 {
+  // Five signing keys and one that never signs.
+  let keys: Vec<String> = (1..=6_u8)
+    .map(|key| {
+      let secret = format!("{key:064x}");
+      nostr::key::Keys::parse(&secret)
+        .unwrap()
+        .public_key()
+        .to_hex()
+    })
+    .collect();
+  let mut checks = 0;
+  for seed in 1..=seeds {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let pool = random_events(&mut rng);
+    let capacity = Capacity::new(2 + rng.below(20) as usize).unwrap();
+    let mut store = EventStore::new().with_event_capacity(capacity);
+    let mut watches = Vec::new();
+    for step in 0..150 {
+      if rng.chance(10) {
+        let key = &keys[rng.below(5) as usize];
+        watches.push(store.watch_profile(key).unwrap());
+      }
+      if rng.chance(15) && !watches.is_empty() {
+        drop(watches.remove(0));
+      }
+      store.insert(rng.pick(&pool).clone(), None, NOW);
+      for _ in 0..20 {
+        let filter = random_filter(&mut rng, &pool, &keys);
+        let size = 1 + rng.below(8) as usize;
+        let mut want: Vec<_> = store
+          .entries()
+          .map(|(e, _)| e.as_event())
+          .filter(|e| filter.matches(e))
+          .collect();
+        want.sort_by_key(|e| (std::cmp::Reverse(e.created_at), &e.id));
+        want.truncate(size.min(filter.limit.unwrap_or(usize::MAX)));
+        let got = ids(&store, &filter, size);
+        assert!(
+          got.iter().eq(want.iter().map(|e| &e.id)),
+          "seed {seed} step {step} size {size} {filter:?}"
+        );
+        checks += 1;
+      }
+    }
+  }
+  checks
+}
+
+#[test]
+fn indexed_timeline_matches_full_scan_on_random_stores() {
+  assert_eq!(indexed_timeline_matches_full_scan(8), 24_000);
+}
+
+#[test]
+#[ignore = "about 1.2 million comparisons; run before changing timeline selection"]
+fn indexed_timeline_matches_full_scan_on_many_random_stores() {
+  assert_eq!(indexed_timeline_matches_full_scan(400), 1_200_000);
+}
