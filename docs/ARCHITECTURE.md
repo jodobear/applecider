@@ -24,6 +24,8 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 
 Store mutations have one `&mut` owner. Published changes describe retained state, not every rank-memory change. Matching revisions and public rows cannot establish restart parity. Active watches and hidden cutoffs affect later admission. See the [Carol counterexample](LEAN.md#where-the-theorem-stops); no store or restart theorem is proved.
 
+Inactive profile-watch senders are reclaimed during valid watch registrations, plus existing profile-change/eviction cleanup. Registration sweeps preserve live siblings and compact the registry after population collapse. With `L` live authors after a sweep, the next sweep follows at most `max(L, 64)` valid registrations; registry removals shorten this delay. Dropping alone schedules no work. Active watches have no fixed limit, and this entry-count policy promises no total-byte bound. Local watches own no relay demand.
+
 ### Operation flow
 
 1. Construct spec. No activation. `.activate()` creates unpolled operation.

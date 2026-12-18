@@ -27,6 +27,9 @@ const CHANGE_CAPACITY: usize = 256;
 /// Events an [`EventStore`] holds by default.
 const EVENT_CAPACITY: usize = 65_536;
 
+/// Minimum valid watch registrations between registry sweeps.
+const WATCH_SWEEP_MIN: usize = 64;
+
 /// Seconds a profile may be dated after the caller's `now` (decision 29).
 const FUTURE_SLACK: u64 = 15 * 60;
 
@@ -56,6 +59,7 @@ pub struct EventStore {
   revision: u64,
   changes: Multicast<StoreChange>,
   profile_watches: HashMap<String, Latest<ProfileView>>,
+  watch_sweep_remaining: usize,
 }
 
 #[derive(Debug)]
@@ -210,6 +214,7 @@ impl EventStore {
       revision: 0,
       changes: Multicast::new(CHANGE_CAPACITY),
       profile_watches: HashMap::new(),
+      watch_sweep_remaining: WATCH_SWEEP_MIN,
     }
   }
 
@@ -391,13 +396,30 @@ impl EventStore {
   /// The view first yields the current profile, then a new value whenever a
   /// different event becomes current. A slow reader skips to the latest value.
   /// Each call opens an independent view; dropping one leaves the others
-  /// running. A watch whose views are all dropped is removed at that author's
-  /// next profile change.
+  /// running. Inactive senders are reclaimed on valid registrations, or at
+  /// their author's next profile change/eviction. Dropping alone runs no
+  /// cleanup callback. A sweep keeps only live authors and compacts the map.
+  /// After a sweep with `L` live authors, the next sweep follows at most
+  /// `max(L, 64)` valid registrations; at most `L + max(L, 64)` entries can
+  /// remain between sweeps. Registry removals shorten that countdown. Invalid
+  /// keys do not advance it. Active authors have no fixed limit.
   ///
   /// Returns [`PubkeyError`] for a key no verified event could carry, such as
   /// uppercase hex or `npub`.
   pub fn watch_profile(&mut self, pubkey: &str) -> Result<BoxStream<ProfileView>, PubkeyError> {
     check_pubkey(pubkey)?;
+    self.watch_sweep_remaining = self
+      .watch_sweep_remaining
+      .min(self.profile_watches.len().max(WATCH_SWEEP_MIN));
+    if self.watch_sweep_remaining == 0 {
+      self
+        .profile_watches
+        .retain(|_, watch| watch.subscriber_count() > 0);
+      // retain scans bucket capacity; release old allocations after collapse.
+      self.profile_watches.shrink_to_fit();
+      self.watch_sweep_remaining = self.profile_watches.len().max(WATCH_SWEEP_MIN);
+    }
+    self.watch_sweep_remaining -= 1;
     let (profiles, revision) = (&self.profiles, self.revision);
     let watch = self
       .profile_watches
@@ -707,6 +729,126 @@ mod tests {
     drop(late);
     store.insert(verified(BROKEN_43), None, NOW);
     assert!(store.profile_watches.is_empty());
+  }
+
+  #[test]
+  fn watch_churn_releases_absent_authors() {
+    let mut store = EventStore::new();
+    let (_, mut changes) = store.changes();
+    for n in 0..4096 {
+      drop(store.watch_profile(&format!("{n:064x}")).unwrap());
+    }
+    eprintln!(
+      "registry len={} capacity={}",
+      store.profile_watches.len(),
+      store.profile_watches.capacity()
+    );
+    assert!(store.profile_watches.len() <= 64);
+    assert_eq!((store.len(), store.revision()), (0, 0));
+    assert!(ready(&mut changes).is_none());
+  }
+
+  #[test]
+  fn watch_sweep_preserves_siblings_and_protection_until_final_drop() {
+    let mut store = bounded(1);
+    store.insert(verified(OLD_41), None, NOW);
+    let (_, mut changes) = store.changes();
+    let mut first = store.watch_profile(ALICE).unwrap();
+    let mut second = store.watch_profile(ALICE).unwrap();
+    for view in [&mut first, &mut second] {
+      assert_eq!(view_id(&ready(view).unwrap()), (1, Some(id(OLD_41))));
+    }
+    drop(first);
+    for n in 0..256 {
+      drop(store.watch_profile(&format!("{n:064x}")).unwrap());
+    }
+    let mut reopened = store.watch_profile(ALICE).unwrap();
+    assert_eq!(
+      view_id(&ready(&mut reopened).unwrap()),
+      (1, Some(id(OLD_41)))
+    );
+    assert_eq!(store.revision(), 1);
+    assert!(ready(&mut changes).is_none());
+    assert!(store.insert(verified(BOB_50), None, NOW).dropped);
+    store.insert(verified(HIGH_42), None, NOW);
+    for view in [&mut second, &mut reopened] {
+      assert_eq!(view_id(&ready(view).unwrap()), (2, Some(id(HIGH_42))));
+    }
+    drop(second);
+    assert!(store.insert(verified(NOTE_60), None, NOW).dropped);
+    drop(reopened);
+    assert!(store.insert(verified(NOTE_60), None, NOW).stored);
+    assert!(store.profile(ALICE).is_none());
+    assert!(!store.profile_watches.contains_key(ALICE));
+  }
+
+  #[test]
+  fn watch_sweep_contracts_after_live_population_collapses() {
+    let mut store = EventStore::new();
+    let mut views = Vec::new();
+    for n in 0..500 {
+      views.push(store.watch_profile(&format!("{n:064x}")).unwrap());
+    }
+    assert_eq!(store.profile_watches.len(), 500);
+    let peak = store.profile_watches.capacity();
+    let remaining = store.watch_sweep_remaining;
+    assert!(remaining > 0);
+    for _ in 0..128 {
+      assert!(store.watch_profile("invalid").is_err());
+    }
+    assert_eq!(store.watch_sweep_remaining, remaining);
+    drop(views);
+    // Reusing one key must still advance cleanup, without new registrations
+    // being mistaken for new author entries.
+    for _ in 0..=remaining {
+      drop(store.watch_profile(&format!("{:064x}", 0)).unwrap());
+    }
+    assert_eq!(store.profile_watches.len(), 1);
+    assert!(store.profile_watches.capacity() < peak);
+    assert!(store.profile_watches.capacity() <= 64);
+    assert_eq!((store.len(), store.revision()), (0, 0));
+  }
+
+  #[test]
+  fn watch_sweeps_amortize_large_live_populations() {
+    let mut store = EventStore::new();
+    let mut views: Vec<_> = (0..512)
+      .map(|n| store.watch_profile(&format!("{n:064x}")).unwrap())
+      .collect();
+    let existing = format!("{:064x}", 0);
+    // Trigger a sweep while every sender is live, then abandon one sender.
+    drop(store.watch_profile(&existing).unwrap());
+    drop(views.pop());
+    let abandoned = format!("{:064x}", 511);
+    for _ in 0..128 {
+      drop(store.watch_profile(&existing).unwrap());
+    }
+    // Early reclamation here would reveal repeated full-map scans despite
+    // the large live population, defeating amortized registration cost.
+    assert!(store.profile_watches.contains_key(&abandoned));
+    for _ in 0..384 {
+      drop(store.watch_profile(&existing).unwrap());
+    }
+    assert!(!store.profile_watches.contains_key(&abandoned));
+    assert_eq!(store.profile_watches.len(), views.len());
+    assert_eq!((store.len(), store.revision()), (0, 0));
+  }
+
+  #[test]
+  fn registry_removal_shortens_the_next_watch_sweep() {
+    let mut store = bounded(1);
+    store.insert(verified(OLD_41), None, NOW);
+    let view = store.watch_profile(ALICE).unwrap();
+    drop(view);
+    // Represent a countdown inherited from a formerly large live registry.
+    store.watch_sweep_remaining = 512;
+    store.insert(verified(NOTE_60), None, NOW);
+    assert!(store.profile_watches.is_empty());
+    for n in 0..65 {
+      drop(store.watch_profile(&format!("{n:064x}")).unwrap());
+    }
+    assert_eq!(store.profile_watches.len(), 1);
+    assert_eq!(store.revision(), 2);
   }
 
   #[test]
