@@ -1,8 +1,8 @@
 # Lean adoption plan
 
-**Proposal.** Keep Rust as the implementation. Start with explicit rules and counterexamples. Pilot Lean on profile selection. Expand when another consumer depends on the same guarantee or a mistake could grant authority, lose data or expose private state.
+The [profile pilot](#first-pilot) proves how a handwritten model selects a profile. Whether the production Rust comparator implements that model for every input remains open. Rust builds need no Lean toolchain.
 
-The library has no Lean proofs today. [Contributing](../CONTRIBUTING.md#checks) owns required checks. A proof about a selection rule cannot establish that an event passed [ID and signature verification](../src/event/verified.rs).
+[Contributing](../CONTRIBUTING.md#checks) owns required checks. A proof about a selection rule cannot establish that an event passed [ID and signature verification](../src/event/verified.rs). Consider expanding proof coverage when another consumer depends on a guarantee or a mistake could grant authority, lose data or expose private state.
 
 ## Start now
 
@@ -22,7 +22,11 @@ Kani and TLC are independent options. Neither is a prerequisite for Lean.
 
 ## First pilot
 
-Start when a maintainer can review the rule and someone can maintain its proof. Budget up to five engineering days for setup and the comparator. Check extraction on day one. Stop early if the tool needs a public API change or an assumption that already asserts the desired result.
+The [Lean model](../proofs/lean/README.md) selects the newest timestamp, then the lowest numeric ID. Equal ranks keep the incumbent. Starting empty, every finite sequence of eligible offers yields the same winning rank regardless of order or duplicates. An empty sequence leaves the slot empty.
+
+To reproduce the checks, follow the [setup instructions](../proofs/lean/README.md#run) and run `proofs/lean/check --rust-negative` from the repo root. Expect 14 audited claims, 16 signed event pairs and 367 histories. The checks compare the model and Rust on those examples. They also reverse the tie-break separately in the model and a disposable Rust copy. Both reversals must fail and the restored Rust test must pass.
+
+The [advisory workflow](../.github/workflows/lean-pilot.yml) runs on pull requests. Promotion still needs a maintainer and evidence from a real refactor. The original pilot budget was five engineering days for setup and the comparator. Stop extraction if the tool needs a public API change or an assumption that already asserts the desired result.
 
 [Client ingestion](../src/client.rs) filters and verifies candidates. [Store insertion](../src/store.rs) controls admission. [ProfileSlot::offer](../src/profile.rs) checks the slot key, then calls [candidate_wins](../src/event/mod.rs). Start at the comparator.
 
@@ -50,10 +54,12 @@ The maintainer approves the observable rule, exclusions and assumptions. The pro
 
 ### Extract production Rust
 
-[Charon](https://github.com/AeneasVerif/charon/blob/main/docs/usage.md) lowers Rust to LLBC, an intermediate representation. [Aeneas](https://github.com/AeneasVerif/aeneas/blob/main/documentation/getting-started.md) translates LLBC into Lean definitions. Aeneas supports [a subset of safe sequential Rust](https://github.com/AeneasVerif/aeneas#targeted-subset-and-current-limitations). Extraction of this crate remains untested.
+[Charon](https://github.com/AeneasVerif/charon/blob/main/docs/usage.md) lowers Rust to LLBC, an intermediate representation. [Aeneas](https://github.com/AeneasVerif/aeneas/blob/main/documentation/getting-started.md) translates LLBC into Lean definitions. Aeneas supports [a subset of safe sequential Rust](https://github.com/AeneasVerif/aeneas#targeted-subset-and-current-limitations).
+
+In the [extraction trial](../proofs/lean/extraction.md), Charon translated all three production comparator functions. Aeneas left ordering operations as external assumptions. Expanding the standard library definitions exposed mutually recursive definitions that Aeneas could not translate. The pilot excludes that generated output. Rust string ordering, its correspondence to numeric IDs and the actual `ProfileSlot::offer` implementation remain outside the proof.
 
 1. Pin Charon, its Rust nightly, Aeneas, Lean 4 and Lake dependencies separately from [stable Rust](../rust-toolchain.toml). Record target, Cargo features, lockfile and extraction roots. Check both compilers see the intended code.
-2. At pilot time, add `proofs/lean/` with one reproducible entry point. Separate generated definitions, external models, specifications and proofs. Generate from the checkout in a clean directory. Never patch output.
+2. Keep one reproducible entry point in `proofs/lean/`. Separate generated definitions, external models, specifications and proofs. Generate from the checkout in a clean directory. Never patch output.
 3. Index each claim by Rust symbol, policy link, theorem name, scope, assumptions, negative test, owner and status. Distinguish a model, an extracted function and a composed caller. State unproved links. Trust includes extraction, library models and compilation. [Lean validates the stated theorem](https://lean-lang.org/doc/reference/latest/ValidatingProofs/).
 
 ### Decide when CI should block
