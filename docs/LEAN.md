@@ -42,7 +42,7 @@ A slot theorem says nothing about which events reach the slot. At capacity one, 
 
 Both branches have identical retained rows, sightings, current profiles and published changes at revision 2. The drop publishes no change or profile notification. [Store regression](../src/store.rs) `dropped_rank_can_displace_an_evicted_rank` preserves both branches. A backend replaying published changes up to revision 2 sees identical histories. Before promising restart parity, specify which state survives.
 
-Equal remembered ranks may return after eviction; older ranks may win after their cutoff is forgotten. Current-state recovery excludes private rank memory and active watches. It cannot promise restart equivalence. Test short histories with watches, drops and evictions against an independent model after each step. Admission, future-time checks, exact-ID provenance, eviction, watch lifetime and delivery remain outside the comparator claim.
+Equal remembered ranks may return after eviction; older ranks may win after their cutoff is forgotten. The [public recovery trace](../tests/profile_trace.rs), `lag_rebuild_discovers_unknown_ids`, checks retained rows, exact-ID sightings and actual current slots after repeated lag. Current-state recovery excludes private rank memory, insertion age and active watches. It cannot promise restart equivalence. Test short histories with watches, drops and evictions against an independent model after each step. Admission, future-time checks, exact-ID provenance, eviction, watch lifetime and delivery remain outside the comparator claim.
 
 ## Proof workflow
 

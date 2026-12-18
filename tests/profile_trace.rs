@@ -846,3 +846,163 @@ async fn reconnect_retains_immediate_pool_shutdown_error() {
 
 #[path = "profile_trace/sdk.rs"]
 mod sdk;
+
+#[test]
+fn lag_rebuild_discovers_unknown_ids() {
+  use applecider::streams::Capacity;
+  use std::collections::BTreeMap;
+  type Projection = BTreeMap<String, (serde_json::Value, Vec<String>, Option<String>)>;
+
+  // No prior IDs or author list: discovery comes entirely from public rows.
+  fn recover(store: &EventStore) -> (u64, BoxStream<Result<StoreChange, StreamError>>, Projection) {
+    let (revision, changes) = store.changes();
+    let rows = store
+      .entries()
+      .map(|(event, sightings)| {
+        let raw = event.as_event();
+        let current = store
+          .profile(&raw.pubkey)
+          .and_then(|slot| slot.current())
+          .map(|current| current.as_event().id.clone());
+        (
+          raw.id.clone(),
+          (
+            serde_json::to_value(raw).unwrap(),
+            sightings
+              .iter()
+              .map(|relay| relay.as_str().to_owned())
+              .collect(),
+            current,
+          ),
+        )
+      })
+      .collect();
+    (revision, changes, rows)
+  }
+  fn expected(rows: &[(&str, &[&str], Option<&str>)]) -> Projection {
+    rows
+      .iter()
+      .map(|(json, sightings, current)| {
+        (
+          id(json),
+          (
+            serde_json::from_str(json).unwrap(),
+            sightings.iter().map(|r| (*r).to_owned()).collect(),
+            current.map(id),
+          ),
+        )
+      })
+      .collect()
+  }
+  fn change(changes: &mut BoxStream<Result<StoreChange, StreamError>>) -> StoreChange {
+    changes.next().now_or_never().unwrap().unwrap().unwrap()
+  }
+  let mut store = EventStore::new().with_event_capacity(Capacity::new(3).unwrap());
+  store.set_change_capacity(1).unwrap();
+  let (revision, mut changes, rows) = recover(&store);
+  assert_eq!(revision, 0);
+  assert!(rows.is_empty());
+  for (json, source) in [
+    (HIGH_42, Some(R1)),
+    (OLD_41, None),
+    (BOB_50, Some(R1)),
+    (fixtures::CAROL_50, Some(R2)),
+  ] {
+    store.insert(
+      verified(json),
+      source.map(|r| RelayIdentity::try_new(r).unwrap()),
+      NOW,
+    );
+  }
+  assert_eq!(
+    changes.next().now_or_never().unwrap().unwrap(),
+    Err(StreamError::Lagged { missed: 3 })
+  );
+  let (revision, mut changes, mut rows) = recover(&store);
+  assert_eq!(revision, 4);
+  assert_eq!(
+    rows,
+    expected(&[
+      (OLD_41, &[], None),
+      (BOB_50, &[R1], Some(BOB_50)),
+      (fixtures::CAROL_50, &[R2], Some(fixtures::CAROL_50))
+    ])
+  );
+  assert_eq!(
+    store
+      .profiles_of(ALICE)
+      .map(|e| e.as_event().id.clone())
+      .collect::<Vec<_>>(),
+    [id(OLD_41)]
+  );
+
+  store.insert(
+    verified(BOB_50),
+    Some(RelayIdentity::try_new(R2).unwrap()),
+    NOW,
+  );
+  let next = change(&mut changes);
+  assert_eq!(next.revision, revision + 1);
+  assert_eq!(next.id, id(BOB_50));
+  assert_eq!(next.relay.as_ref().unwrap().as_str(), R2);
+  assert!(!next.outcome.stored && next.outcome.sighted && !next.outcome.profile_changed);
+  assert!(next.evicted.is_empty());
+  rows.get_mut(&next.id).unwrap().1.push(R2.into());
+  assert_eq!(rows, recover(&store).2);
+
+  store.insert(
+    verified(LOW_42),
+    Some(RelayIdentity::try_new(R1).unwrap()),
+    NOW,
+  );
+  store.insert(
+    verified(BROKEN_43),
+    Some(RelayIdentity::try_new(R2).unwrap()),
+    NOW,
+  );
+  assert_eq!(
+    changes.next().now_or_never().unwrap().unwrap(),
+    Err(StreamError::Lagged { missed: 1 })
+  );
+  let (revision, mut changes, mut rows) = recover(&store);
+  assert_eq!(revision, 7);
+  assert_eq!(
+    rows,
+    expected(&[
+      (fixtures::CAROL_50, &[R2], Some(fixtures::CAROL_50)),
+      (LOW_42, &[R1], Some(BROKEN_43)),
+      (BROKEN_43, &[R2], Some(BROKEN_43))
+    ])
+  );
+  assert!(store.profile(ALICE).unwrap().content().unwrap().is_err());
+  assert_eq!(
+    store
+      .profiles_of(ALICE)
+      .map(|e| e.as_event().id.clone())
+      .collect::<Vec<_>>(),
+    [id(BROKEN_43), id(LOW_42)]
+  );
+
+  store.insert(
+    verified(LOW_42),
+    Some(RelayIdentity::try_new(R2).unwrap()),
+    NOW,
+  );
+  let next = change(&mut changes);
+  assert_eq!(next.revision, revision + 1);
+  assert_eq!(next.id, id(LOW_42));
+  assert_eq!(next.relay.as_ref().unwrap().as_str(), R2);
+  assert!(!next.outcome.stored && next.outcome.sighted && !next.outcome.profile_changed);
+  assert!(next.evicted.is_empty());
+  rows.get_mut(&next.id).unwrap().1.push(R2.into());
+  assert_eq!(
+    rows,
+    expected(&[
+      (fixtures::CAROL_50, &[R2], Some(fixtures::CAROL_50)),
+      (LOW_42, &[R1, R2], Some(BROKEN_43)),
+      (BROKEN_43, &[R2], Some(BROKEN_43))
+    ])
+  );
+  assert_eq!(rows, recover(&store).2);
+  assert!(changes.next().now_or_never().is_none());
+}
