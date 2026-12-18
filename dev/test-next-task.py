@@ -34,6 +34,7 @@ class Selector(unittest.TestCase):
             return json.loads(result.stdout)
         self.assertEqual(result.stdout, '')
         self.assertIn('next-task:', result.stderr)
+        return result.stderr
 
     def finish(self, owner, task):
         return self.call('complete', '--owner', owner, '--task', task,
@@ -104,16 +105,16 @@ class Selector(unittest.TestCase):
         self.call('validate', valid=False)
 
     def test_malformed_states_preserved(self):
-        claimed = {'status': 'claimed', 'owner': 'a'}
+        claimed = {'status': 'claimed', 'owner': 'a', 'definition': self.data['tasks'][0]}
         invalid = [
             '{', '{"version":1,"tasks":{},"tasks":{}}',
             '{"version":1,"tasks":{"D1":{},"D1":{}}}',
-            json.dumps({'version': 1, 'tasks': {'D1': claimed, 'D2': claimed}}),
-            json.dumps({'version': 1, 'tasks': {'E': claimed}}),
-            json.dumps({'version': 1, 'tasks': {'Z': claimed}}),
-            json.dumps({'version': 1, 'tasks': {'D1': {'status': 'pending'}}}),
-            json.dumps({'version': 1, 'tasks': {'D1': []}}),
-            json.dumps({'version': 1, 'tasks': {'D1': dict(claimed, status='done')}}),
+            json.dumps({'version': 2, 'tasks': {'D1': claimed, 'D2': claimed}}),
+            json.dumps({'version': 2, 'tasks': {'E': claimed}}),
+            json.dumps({'version': 2, 'tasks': {'Z': claimed}}),
+            json.dumps({'version': 2, 'tasks': {'D1': {'status': 'pending'}}}),
+            json.dumps({'version': 2, 'tasks': {'D1': []}}),
+            json.dumps({'version': 2, 'tasks': {'D1': dict(claimed, status='done')}}),
         ]
         for raw in invalid:
             self.state.write_text(raw)
@@ -123,9 +124,9 @@ class Selector(unittest.TestCase):
     def test_existing_conflicts_fail(self):
         self.data['tasks'][1]['owns'] = ['applecider/']
         self.write_backlog()
-        self.state.write_text(json.dumps({'version': 1, 'tasks': {
-            'D1': {'status': 'claimed', 'owner': 'a'},
-            'D2': {'status': 'claimed', 'owner': 'b'}}}))
+        self.state.write_text(json.dumps({'version': 2, 'tasks': {
+            'D1': {'status': 'claimed', 'owner': 'a', 'definition': self.data['tasks'][0]},
+            'D2': {'status': 'claimed', 'owner': 'b', 'definition': self.data['tasks'][1]}}}))
         self.call('validate', valid=False)
 
     def test_completion_requires_owner_and_evidence(self):
@@ -135,6 +136,115 @@ class Selector(unittest.TestCase):
             self.call('complete', '--owner', owner, '--task', 'D1', '--revision', revision,
                       '--check', check, '--artifact', 'review:local', valid=False)
             self.assertEqual(self.state.read_bytes(), before)
+
+    def test_invalid_scope_spellings_preserve_state(self):
+        self.call('claim', '--owner', 'a')
+        before = self.state.read_bytes()
+        original = copy.deepcopy(self.data)
+        invalid = [
+            'applecider//dev/next-task', 'applecider/dev//',
+            '/applecider/dev', '//applecider/dev', '', '/',
+            'applecider/./dev', 'applecider/../dev',
+            'applecider/dev/..', 'applecider/dev/.',
+            'applecider/dev\\next-task', 'applecider/dev/*',
+            'applecider/dev/?', 'applecider/dev/[x]',
+            ' applecider/dev', 'applecider/dev ',
+            'applecider/dev/\nnext-task', 'applecider/dev/\x00next-task',
+            'C:/applecider/dev',
+        ]
+        for scope in invalid:
+            with self.subTest(scope=scope):
+                self.data = copy.deepcopy(original)
+                self.data['tasks'][1]['owns'] = [scope]
+                self.write_backlog()
+                for existing in [True, False]:
+                    self.state = self.folder / ('state.json' if existing else 'fresh.json')
+                    self.assertIn('ownership', self.call('claim', '--owner', 'b', valid=False))
+                    if existing:
+                        self.assertEqual(self.state.read_bytes(), before)
+                    else:
+                        self.assertFalse(self.state.exists())
+
+    def test_duplicate_scope_aliases_rejected(self):
+        for owns in [
+            ['applecider/dev/next-task', 'applecider/dev/next-task'],
+            ['applecider/dev/next-task', 'applecider/dev/next-task/'],
+            ['applecider/dev/', 'applecider/dev'],
+        ]:
+            with self.subTest(owns=owns):
+                self.data['tasks'][0]['owns'] = owns
+                self.write_backlog()
+                self.assertIn('duplicate ownership', self.call('validate', valid=False))
+                self.assertFalse(self.state.exists())
+
+    def test_file_directory_aliases_conflict(self):
+        for scope in ['applecider/dev/next-task', 'applecider/dev/next-task/',
+                      'applecider/dev/', 'applecider/']:
+            with self.subTest(scope=scope):
+                self.state.unlink(missing_ok=True)
+                self.data['tasks'][1]['owns'] = [scope]
+                self.write_backlog()
+                self.call('claim', '--owner', 'a')
+                self.assertEqual(self.call('claim', '--owner', 'b')['task']['id'], 'D3')
+                state = json.loads(self.state.read_text())
+                state['tasks']['D2'] = dict(status='claimed', owner='c',
+                                          definition=self.data['tasks'][1])
+                self.state.write_text(json.dumps(state))
+                before = self.state.read_bytes()
+                self.assertIn('conflicting active ownership', self.call('validate', valid=False))
+                self.assertEqual(self.state.read_bytes(), before)
+
+    def test_sibling_prefix_does_not_conflict(self):
+        self.data['tasks'][1]['owns'] = ['applecider/dev/next-task-extra']
+        self.write_backlog()
+        self.call('claim', '--owner', 'a')
+        self.assertEqual(self.call('claim', '--owner', 'b')['task']['id'], 'D2')
+
+    def test_changed_recorded_definition_blocks_restart(self):
+        original = copy.deepcopy(self.data)
+        for done in [False, True]:
+            for field, value in [
+                ('title', 'Unrelated work'), ('owns', ['unrelated/']),
+                ('closure', ['Different acceptance']), ('depends_on', ['D2']),
+            ]:
+                with self.subTest(done=done, field=field):
+                    self.state.unlink(missing_ok=True)
+                    self.data = copy.deepcopy(original)
+                    self.write_backlog()
+                    self.call('claim', '--owner', 'a')
+                    if done:
+                        self.finish('a', 'D1')
+                    before = self.state.read_bytes()
+                    self.data['tasks'][0][field] = value
+                    self.write_backlog()
+                    for command in [('validate',), ('next',), ('claim', '--owner', 'a'),
+                                    ('complete', '--owner', 'a', '--task', 'D1',
+                                     '--revision', 'a' * 40, '--check', 'ok', '--artifact', 'review')]:
+                        self.assertIn('definition changed', self.call(*command, valid=False))
+                        self.assertEqual(self.state.read_bytes(), before)
+                    self.data = copy.deepcopy(original)
+                    self.write_backlog()
+                    self.call('validate')
+                    if not done:
+                        self.assertTrue(self.call('claim', '--owner', 'a')['resumed'])
+
+    def test_unrecorded_task_updates_and_reorder_allowed(self):
+        self.call('claim', '--owner', 'a')
+        before = self.state.read_bytes()
+        self.data['tasks'][1]['title'] = 'Updated pending work'
+        self.data['tasks'].reverse()
+        self.write_backlog()
+        self.assertTrue(self.call('claim', '--owner', 'a')['resumed'])
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_legacy_state_requires_reconciliation(self):
+        for records in [{}, {'D1': {'status': 'claimed', 'owner': 'a'}},
+                        {'D1': dict(status='done', owner='a', revision='a' * 40,
+                                    checks=['ok'], artifacts=['review'])}]:
+            raw = json.dumps(dict(version=1, tasks=records))
+            self.state.write_text(raw)
+            self.assertIn('ROADMAP.md', self.call('claim', '--owner', 'a', valid=False))
+            self.assertEqual(self.state.read_text(), raw)
 
     def test_state_inside_checkout_rejected(self):
         self.state = ROOT / 'selector-state-must-not-exist.json'

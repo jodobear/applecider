@@ -60,10 +60,12 @@ def backlog(path):
         require(len(deps) == len(set(deps)), f'duplicate dependencies: {ident}')
         require(strings(task['owns']) and strings(task['closure']), f'missing ownership/closure: {ident}')
         for scope in task['owns']:
-            require(not scope.startswith('/') and
-                    all(p not in ('.', '..') for p in scope.rstrip('/').split('/')) and
-                    not any(c in scope for c in '*?[]\\'), f'invalid ownership: {scope}')
-        require(len(set(task['owns'])) == len(task['owns']), f'duplicate ownership: {ident}')
+            # One optional directory marker; no empty or aliased components.
+            parts = scope.removesuffix('/').split('/')
+            require(all(p not in ('.', '..') and re.fullmatch(r'[A-Za-z0-9_.-]+', p)
+                        for p in parts), f'invalid ownership: {scope}')
+        scopes = [scope.removesuffix('/') for scope in task['owns']]
+        require(len(set(scopes)) == len(scopes), f'duplicate ownership: {ident}')
         tasks[ident] = task
     visited, visiting = set(), set()
 
@@ -92,7 +94,8 @@ def overlap(left, right):
 
 def validate_state(state, tasks):
     fields(state, ('version', 'tasks'), 'state')
-    require(type(state['version']) is int and state['version'] == 1, 'unsupported state version')
+    require(type(state['version']) is int and state['version'] == 2,
+            'unsupported state version; stop workers and reconcile using docs/ROADMAP.md')
     require(type(state['tasks']) is dict, 'state tasks must be object')
     records = state['tasks']
     require(all(type(r) is dict for r in records.values()), 'state records must be objects')
@@ -101,8 +104,10 @@ def validate_state(state, tasks):
         require(ident in tasks, f'unknown state task: {ident}')
         status = record.get('status')
         require(status in ('claimed', 'done'), f'invalid status: {ident}')
-        fields(record, ('status', 'owner') if status == 'claimed' else
-               ('status', 'owner', 'revision', 'checks', 'artifacts'), 'record')
+        fields(record, ('status', 'owner', 'definition') if status == 'claimed' else
+               ('status', 'owner', 'definition', 'revision', 'checks', 'artifacts'), 'record')
+        require(record['definition'] == tasks[ident],
+                f'task definition changed: {ident}; restore backlog or reconcile using docs/ROADMAP.md')
         require(text(record['owner']), f'invalid owner: {ident}')
         for dep in tasks[ident]['depends_on']:
             require(records.get(dep, {}).get('status') == 'done', f'incomplete dependency: {ident}/{dep}')
@@ -161,7 +166,7 @@ def run(args):
     state_path = args.state.resolve()
     require(not state_path.is_relative_to(ROOT), 'state must be outside source checkout')
     with locked(state_path):
-        state = load(state_path) if state_path.exists() else {'version': 1, 'tasks': {}}
+        state = load(state_path) if state_path.exists() else {'version': 2, 'tasks': {}}
         validate_state(state, tasks)
         ready = eligible(tasks, state)
         if args.command == 'validate':
@@ -176,12 +181,14 @@ def run(args):
             if not ready:
                 return {'task': None, 'resumed': False}
             task = ready[0]
-            state['tasks'][task['id']] = {'status': 'claimed', 'owner': args.owner}
+            state['tasks'][task['id']] = {'status': 'claimed', 'owner': args.owner, 'definition': task}
             save(state_path, state)
             return {'task': task, 'resumed': False}
         record = state['tasks'].get(args.task)
-        require(record == {'status': 'claimed', 'owner': args.owner}, 'task must be claimed by this owner')
-        state['tasks'][args.task] = dict(status='done', owner=args.owner, revision=args.revision,
+        require(record is not None and record['status'] == 'claimed' and record['owner'] == args.owner,
+                'task must be claimed by this owner')
+        state['tasks'][args.task] = dict(status='done', owner=args.owner, definition=record['definition'],
+                                        revision=args.revision,
                                         checks=args.check, artifacts=args.artifact)
         validate_state(state, tasks)
         save(state_path, state)
