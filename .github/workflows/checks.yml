@@ -26,6 +26,15 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --all-targets
+      - name: Profile CLI process tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          PROFILE_EXAMPLE=$(cargo build --locked --example profile --message-format=json | python3 -c 'import json,sys
+          [exe] = [a["executable"] for a in map(json.loads,sys.stdin) if a.get("executable") and a["target"]["name"] == "profile"]
+          print(exe)')
+          test -x "$PROFILE_EXAMPLE"
+          PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --ignored
       - name: Doctests
         run: cargo test --locked --doc
       - name: Rustdoc

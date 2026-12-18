@@ -70,6 +70,23 @@ The bounded-store model uses admission-ordered rows, FIFO cutoff memory and dire
 4. Use toxiproxy for network failures that a scripted socket cannot fake well, such as a TCP connection that stops answering without closing.
 5. Use public relays only for manual checks and surveys. Their contents and availability change, so no test depends on them.
 
+## Profile CLI processes
+
+Build example outside Cargo test, then pass executable through `PROFILE_EXAMPLE`:
+
+```bash
+set -eo pipefail
+PROFILE_EXAMPLE=$(cargo build --locked --example profile --message-format=json | python3 -c 'import json,sys
+[exe] = [a["executable"] for a in map(json.loads,sys.stdin) if a.get("executable") and a["target"]["name"] == "profile"]
+print(exe)')
+test -x "$PROFILE_EXAMPLE"
+PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --ignored
+```
+
+`tests/profile_cli.rs` runs actual child processes against owned loopback WebSocket peers. Cases cover file import, fetch, partial timeout, follow updates after EOSE, repeated URLs, rejected credentials and closed stdout. Unix also runs real SIGINT through external `kill`; the portable example unit test `shutdown_waits_through_second_interrupt` covers repeated interrupts during joined shutdown. Current Unix runner selects eight tests, other platforms seven. Cases are ignored by default. Missing `PROFILE_EXAMPLE` fails when explicitly selected.
+
+Readers drain stdout/stderr concurrently. REQ, output and reader-completion barriers coordinate peers; wall-clock deadlines bound process cases. Child guards kill and reap on failure. Tests observe socket closure/EOF and process exit. Application CLOSE remains best-effort during whole-pool shutdown; these tests do not require every queued CLOSE to flush. No public relay or nested Cargo build.
+
 ## Relay comparisons
 
 Both optimizations remain deferred. The [benchmark target](../tests/relay_benchmarks/main.rs) keeps the alternatives outside the library. Ordinary tests check agreement and delivery without timing thresholds. Run both timing tests serially with
