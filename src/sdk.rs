@@ -164,9 +164,10 @@ where
   /// Returns a handle and a driver that owns the store. Poll the driver
   /// alongside calls, then await it to recover the store. The driver stops
   /// on shutdown or when all clients and local timeline streams are gone.
-  /// Keep a client alive while using a live lease. `max_reads` bounds reads
-  /// that still have a lease. Further starts fail with [`ReadError::Busy`].
-  /// Up to 32 commands may wait for admission.
+  /// Keep a client alive while using a live lease. `max_reads` limits active
+  /// relay reads. A slot frees when the read ends or its last lease drops.
+  /// Further starts at capacity fail with [`ReadError::Busy`]. Up to 32
+  /// commands may wait for admission.
   pub fn open(
     store: EventStore,
     max_reads: Capacity,
@@ -237,8 +238,8 @@ where
   /// First snapshot on first poll, then a fresh snapshot when the store
   /// revision advances. A slow reader skips intermediate states. Unrelated
   /// changes can yield the same rows at a newer revision. No network demand.
-  /// A full command queue delays a snapshot rather than ending the stream.
-  /// Ends with [`ReadError::Ended`] or `None` once the driver stops.
+  /// A full command queue delays the snapshot. Shutdown ends the stream
+  /// with [`ReadError::Ended`] during a snapshot or `None` between snapshots.
   pub fn observe(&self, filter: Filter, size: Capacity) -> BoxStream<Result<Timeline, ReadError>> {
     let client = self.clone();
     let mut revisions = self.revision.clone();
@@ -250,8 +251,14 @@ where
         let position = page.revision;
         yield page;
         // Recheck the current revision even if a write raced snapshot delivery.
-        if revisions.wait_for(|r| *r > position).await.is_err() {
-          break;
+        tokio::select! {
+          biased;
+          _ = client.stop.cancelled() => break,
+          result = revisions.wait_for(|r| *r > position) => {
+            if result.is_err() {
+              break;
+            }
+          }
         }
       }
     })

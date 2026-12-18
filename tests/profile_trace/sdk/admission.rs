@@ -67,6 +67,26 @@ async fn observe_waits_out_a_full_queue_and_stops_on_shutdown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_ends_an_observer_waiting_for_a_revision() {
+  bounded_trace(async {
+    let size = Capacity::new(1).unwrap();
+    let (client, driver) = Client::<ManualSocket>::open(EventStore::new(), size, || NOW);
+    tokio::pin!(driver);
+    let mut feed = client.observe(notes(), size);
+    tokio::select! {
+      page = feed.next() => assert_eq!(page.unwrap().unwrap().revision, 0),
+      _ = &mut driver => panic!("driver ended before the first snapshot"),
+    }
+    assert!(feed.next().now_or_never().is_none());
+    client.shutdown();
+    // The observer can stop before the host polls the driver again.
+    assert!(feed.next().await.is_none());
+    assert_eq!(driver.await.revision(), 0);
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn dropping_the_last_lease_frees_its_slot_for_the_next_follow() {
   bounded_trace(async {
     let (pool, _remote) = relays(&[R1]);
