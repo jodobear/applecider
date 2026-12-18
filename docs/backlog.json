@@ -6,6 +6,7 @@
       "title": "Roadmap and deterministic local selector",
       "depends_on": [],
       "owns": [
+        "applecider/docs/README.md",
         "applecider/docs/ROADMAP.md",
         "applecider/docs/backlog.json",
         "applecider/dev/next-task",

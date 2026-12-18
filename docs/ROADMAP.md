@@ -38,10 +38,10 @@ STATE="$HOME/.local/state/applecider/tasks.json"
 dev/next-task --state "$STATE" claim --owner timeline-worker
 # Restart with the same owner ID. Existing claim returns resumed=true.
 dev/next-task --state "$STATE" claim --owner timeline-worker
-# Only after task-specific evidence and review are complete:
+# Set REVIEWED_REVISION and EVIDENCE_REFERENCE after task checks/review:
 dev/next-task --state "$STATE" complete --owner timeline-worker --task D1 \
-  --revision <40-character-reviewed-commit> --check 'selector tests passed' \
-  --artifact <review-and-test-evidence-reference>
+  --revision "$REVIEWED_REVISION" --check 'selector tests passed' \
+  --artifact "$EVIDENCE_REFERENCE"
 python3 dev/test-next-task.py
 ```
 
