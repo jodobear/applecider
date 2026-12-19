@@ -9,9 +9,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+mod delivery;
 
 /// Host execution and timers for shared sources. Native callers can keep
 /// [`Shared::new`], which uses Tokio. Browser hosts supply local scheduling and
@@ -159,7 +157,7 @@ impl ShareConfig {
 
 #[derive(Clone)]
 enum Terminal<E> {
-  Error(E),
+  Error(delivery::Value<E>),
   Complete,
   Aborted,
 }
@@ -222,8 +220,8 @@ struct Generation<T, E> {
   idle_task: Option<HostTask>,
   terminal_task: Option<HostTask>,
   /// Dropped when the source ends, so views drain buffered values, then stop.
-  sender: Option<broadcast::Sender<T>>,
-  latest: Option<T>,
+  sender: Option<Arc<delivery::Sender<T>>>,
+  latest: Option<delivery::Value<T>>,
   terminal: TerminalCell<E>,
 }
 
@@ -340,12 +338,16 @@ where
 enum ViewState<T, E> {
   Cold,
   Observing {
-    sender: broadcast::WeakSender<T>,
+    sender: std::sync::Weak<delivery::Sender<T>>,
     terminal: TerminalCell<E>,
   },
   Live {
-    receiver: Option<BroadcastStream<T>>,
-    pending_replay: Option<T>,
+    receiver: Option<delivery::Receiver<T>>,
+    pending_value: Option<delivery::Pending<T>>,
+    terminal: TerminalCell<E>,
+  },
+  Error {
+    pending: delivery::Pending<E>,
     terminal: TerminalCell<E>,
   },
   Done,
@@ -474,7 +476,7 @@ impl SourceStatus for (Arc<dyn SourceStatus>, Arc<dyn SourceStatus>) {
 // lease. The weak sender distinguishes an early signal from a closed source.
 pub(super) struct Observation<T, E> {
   view: ViewState<Step<T>, E>,
-  sender: broadcast::WeakSender<Step<T>>,
+  sender: std::sync::Weak<delivery::Sender<Step<T>>>,
   task: Arc<ObservationTask>,
   cancel: AbortHandle,
 }
@@ -485,7 +487,7 @@ impl<T, E> Drop for Observation<T, E> {
   }
 }
 
-impl<T: Clone + Send + 'static, E: Clone> Observation<T, E> {
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Observation<T, E> {
   pub(super) async fn next(&mut self) -> Option<Result<Step<T>, ShareError<E>>> {
     std::future::poll_fn(|cx| self.view.poll_next(cx)).await
   }
@@ -512,17 +514,18 @@ where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
 {
-  let (sender, receiver) = broadcast::channel(64);
+  let sender = delivery::Sender::new(64);
+  let receiver = sender.subscribe();
   let terminal = TerminalCell::default();
-  let weak = sender.downgrade();
+  let weak = Arc::downgrade(&sender);
   // Let the condition subscribe before spawning. A late poll gets no replay.
   let completion = condition(SharedView(View::Observer(ViewState::Observing {
     sender: weak.clone(),
     terminal: Arc::clone(&terminal),
   })));
   let view = ViewState::Live {
-    receiver: Some(BroadcastStream::new(receiver)),
-    pending_replay: None,
+    receiver: Some(receiver),
+    pending_value: None,
     terminal: Arc::clone(&terminal),
   };
   // Check cancellation before each source poll, even across ready items.
@@ -533,12 +536,12 @@ where
     while let Some(item) = source.next().await {
       match item {
         Ok(value) => {
-          if sender.send(value).is_err() {
-            return;
-          }
+          drop(sender.push(delivery::value(value)));
+          sender.wake();
         }
         Err(error) => {
-          *terminal.lock().expect("share terminal poisoned") = Some(Terminal::Error(error));
+          *terminal.lock().expect("share terminal poisoned") =
+            Some(Terminal::Error(delivery::value(error)));
           return;
         }
       }
@@ -563,7 +566,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> SharedView<T, E> {
     dependency: Option<Arc<dyn SourceStatus>>,
   ) -> Arc<dyn SourceStatus> {
     let View::Direct(Subscription {
-      state: ViewState::Live { terminal, .. },
+      state: ViewState::Live { terminal, .. } | ViewState::Error { terminal, .. },
       ..
     }) = &self.0
     else {
@@ -611,13 +614,13 @@ where
         Some(Terminal::Error(_) | Terminal::Aborted)
       );
       self.state = ViewState::Live {
-        receiver: generation
-          .sender
+        receiver: generation.sender.as_ref().map(|sender| sender.subscribe()),
+        pending_value: generation
+          .latest
           .as_ref()
-          .map(|sender| BroadcastStream::new(sender.subscribe())),
-        pending_replay: (self.inner.config.replay_latest && !failed)
-          .then(|| generation.latest.clone())
-          .flatten(),
+          .filter(|_| !failed)
+          .cloned()
+          .map(delivery::Pending::Value),
         terminal: Arc::clone(&generation.terminal),
       };
       self.lease_generation = Some(generation.id);
@@ -628,11 +631,11 @@ where
 
     state.next_id = state.next_id.wrapping_add(1);
     let id = state.next_id;
-    let (sender, _) = broadcast::channel(self.inner.config.capacity.get());
+    let sender = delivery::Sender::new(self.inner.config.capacity.get());
     let terminal = TerminalCell::default();
     self.state = ViewState::Live {
-      receiver: Some(BroadcastStream::new(sender.subscribe())),
-      pending_replay: None,
+      receiver: Some(sender.subscribe()),
+      pending_value: None,
       terminal: Arc::clone(&terminal),
     };
     self.lease_generation = Some(id);
@@ -668,45 +671,61 @@ where
   }
 }
 
-impl<T: Clone + Send + 'static, E: Clone> ViewState<T, E> {
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> ViewState<T, E> {
   fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, ShareError<E>>>> {
-    if let Self::Observing { sender, terminal } = self {
-      *self = Self::Live {
-        receiver: sender
-          .upgrade()
-          .map(|tx| BroadcastStream::new(tx.subscribe())),
-        pending_replay: None,
-        terminal: Arc::clone(terminal),
-      };
-    }
-    let Self::Live {
-      receiver,
-      pending_replay,
-      terminal,
-    } = self
-    else {
-      return Poll::Ready(None);
-    };
-    if let Some(value) = pending_replay.take() {
-      return Poll::Ready(Some(Ok(value)));
-    }
-    if let Some(receiver) = receiver {
-      match Pin::new(receiver).poll_next(cx) {
-        Poll::Ready(Some(Ok(value))) => return Poll::Ready(Some(Ok(value))),
-        Poll::Ready(Some(Err(BroadcastStreamRecvError::Lagged(missed)))) => {
-          return Poll::Ready(Some(Err(ShareError::Lagged { missed })));
+    loop {
+      match self {
+        Self::Cold | Self::Done => return Poll::Ready(None),
+        Self::Observing { sender, terminal } => {
+          *self = Self::Live {
+            receiver: sender.upgrade().map(|tx| tx.subscribe()),
+            pending_value: None,
+            terminal: terminal.clone(),
+          };
         }
-        Poll::Pending => return Poll::Pending,
-        // The source ended and every buffered value has been read.
-        Poll::Ready(None) => {}
+        Self::Error { pending, .. } => {
+          let error = std::task::ready!(pending.poll_clone(cx));
+          *self = Self::Done;
+          return Poll::Ready(Some(Err(ShareError::Source(error))));
+        }
+        Self::Live {
+          receiver,
+          pending_value,
+          terminal,
+        } => {
+          if let Some(value) = pending_value {
+            let value = std::task::ready!(value.poll_clone(cx));
+            *pending_value = None;
+            return Poll::Ready(Some(Ok(value)));
+          }
+          if let Some(receiver) = receiver {
+            match receiver.read() {
+              Err(missed) => return Poll::Ready(Some(Err(ShareError::Lagged { missed }))),
+              Ok(Some(value)) => {
+                *pending_value = Some(delivery::Pending::Value(value));
+                continue;
+              }
+              Ok(None) => {}
+            }
+            if std::task::ready!(Pin::new(&mut receiver.changed).poll_next(cx)).is_some() {
+              continue;
+            }
+          }
+          let result = terminal.lock().expect("share terminal poisoned").clone();
+          if let Some(Terminal::Error(error)) = result {
+            *self = Self::Error {
+              pending: delivery::Pending::Value(error),
+              terminal: terminal.clone(),
+            };
+            continue;
+          }
+          *self = Self::Done;
+          if matches!(result, Some(Terminal::Aborted)) {
+            source_aborted()
+          }
+          return Poll::Ready(None);
+        }
       }
-    }
-    let terminal = terminal.lock().expect("share terminal poisoned").clone();
-    *self = Self::Done;
-    match terminal {
-      Some(Terminal::Error(error)) => Poll::Ready(Some(Err(ShareError::Source(error)))),
-      Some(Terminal::Complete) | None => Poll::Ready(None),
-      Some(Terminal::Aborted) => source_aborted(),
     }
   }
 }
@@ -732,7 +751,7 @@ where
       id,
       dispatching: false,
     };
-    let mut source = (inner.factory)();
+    let source = (inner.factory)();
     unwinding.dispatching = true;
     // Capture the guard before handing the future to the host. The host
     // can discard it without polling even once.
@@ -740,17 +759,23 @@ where
       inner: Arc::clone(inner),
       id,
     };
-    let task = inner.host.spawn(async move {
+    // Check cancellation on each source poll, including a run of ready items.
+    let (cancel, registration) = AbortHandle::new_pair();
+    let task = HostTask(cancel);
+    let mut source = Abortable::new(source, registration);
+    (inner.host.spawn)(Box::pin(async move {
       let terminal = loop {
         match source.next().await {
           Some(Ok(value)) => Inner::fanout_item(&guard.inner, id, value),
-          Some(Err(error)) => break Terminal::Error(error),
+          Some(Err(error)) => break Terminal::Error(delivery::value(error)),
+          // A host may poll again synchronously while dispatch unwinds.
+          None if source.is_aborted() => return,
           None => break Terminal::Complete,
         }
       };
       drop(source);
       guard.finish(terminal);
-    });
+    }));
     std::mem::forget(unwinding);
     let mut state = inner.state.lock().expect("share state poisoned");
     if let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) {
@@ -759,17 +784,20 @@ where
   }
 
   fn fanout_item(inner: &Arc<Self>, id: u64, value: T) {
-    let latest = inner.config.replay_latest.then(|| value.clone());
+    let value = delivery::value(value);
     let mut state = inner.state.lock().expect("share state poisoned");
-    let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
+    let Some(generation) = state.generation.as_mut().filter(|g| g.id == id) else {
       return;
     };
-    let previous = std::mem::replace(&mut generation.latest, latest);
-    if let Some(sender) = &generation.sender {
-      let _ = sender.send(value);
-    }
+    let sender = generation.sender.as_ref().expect("live source").clone();
+    let previous = inner
+      .config
+      .replay_latest
+      .then(|| generation.latest.replace(value.clone()));
+    let evicted = sender.push(value);
     drop(state);
-    drop(previous);
+    sender.wake();
+    drop((previous, evicted));
   }
 
   fn release(inner: &Arc<Self>, id: u64) {
@@ -935,6 +963,226 @@ mod tests {
   use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[test]
+  fn views_preserve_send_and_sync_bounds() {
+    fn send<T: Send>() {}
+    fn sync<T: Sync>() {}
+    send::<super::SharedView<std::cell::Cell<u8>, std::cell::Cell<u8>>>();
+    sync::<super::SharedView<u8, ()>>();
+  }
+
+  #[cfg(not(target_family = "wasm"))]
+  #[tokio::test]
+  async fn membership_status_survives_a_pending_error_clone() {
+    let source = Shared::new(
+      || Box::pin(stream::iter([Err::<u8, _>(7)])),
+      ShareConfig::new(1).with_error_reset(ResetPolicy::Never),
+    )
+    .unwrap();
+    let mut view = source.events();
+    assert!(view.next().now_or_never().is_none());
+    assert_eq!(
+      source.events().next().await,
+      Some(Err(ShareError::Source(7)))
+    );
+    let cell = source
+      .inner
+      .state
+      .lock()
+      .unwrap()
+      .generation
+      .as_ref()
+      .unwrap()
+      .terminal
+      .clone();
+    let Some(super::Terminal::Error(value)) = cell.lock().unwrap().clone() else {
+      panic!("missing error")
+    };
+    let cloning = value.try_lock().unwrap();
+    assert!(view.next().now_or_never().is_none());
+    view.source_status(None).check();
+    drop(cloning);
+    assert_eq!(view.next().await, Some(Err(ShareError::Source(7))));
+    assert_eq!(view.next().await, None);
+  }
+
+  #[test]
+  fn item_callbacks_can_release_a_reader_of_the_same_slot() {
+    use std::sync::Mutex;
+    struct Item {
+      sibling: Arc<Mutex<Option<super::SharedView<Item, ()>>>>,
+      on_drop: bool,
+    }
+    impl Clone for Item {
+      fn clone(&self) -> Self {
+        if !self.on_drop {
+          let view = self.sibling.lock().unwrap().take();
+          drop(view);
+        }
+        Self {
+          sibling: self.sibling.clone(),
+          on_drop: self.on_drop,
+        }
+      }
+    }
+    impl Drop for Item {
+      fn drop(&mut self) {
+        if self.on_drop {
+          let view = self.sibling.lock().unwrap().take();
+          drop(view);
+        }
+      }
+    }
+    for on_drop in [false, true] {
+      let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+      let host = super::ShareHost::new(move |task| tx.send(task).unwrap(), |_| unreachable!());
+      let sibling = Arc::new(Mutex::new(None));
+      let held = sibling.clone();
+      let shared = Shared::with_host(
+        move || {
+          let held = held.clone();
+          Box::pin(stream::iter(0..=usize::from(on_drop)).map(move |_| {
+            Ok(Item {
+              sibling: held.clone(),
+              on_drop,
+            })
+          }))
+        },
+        ShareConfig::new(1),
+        host,
+      )
+      .unwrap();
+      let mut first = shared.events();
+      let mut second = shared.events();
+      assert!(first.next().now_or_never().is_none());
+      assert!(second.next().now_or_never().is_none());
+      *sibling.lock().unwrap() = Some(second);
+      assert_eq!(tasks.try_recv().unwrap().now_or_never(), Some(()));
+      if on_drop {
+        assert!(sibling.lock().unwrap().is_none());
+        assert!(matches!(
+          first.next().now_or_never(),
+          Some(Some(Err(ShareError::Lagged { missed: 1 })))
+        ));
+      } else {
+        assert!(sibling.lock().unwrap().is_some());
+      }
+      assert!(matches!(first.next().now_or_never(), Some(Some(Ok(_)))));
+      assert!(sibling.lock().unwrap().is_none());
+      assert!(matches!(first.next().now_or_never(), Some(None)));
+    }
+  }
+
+  #[test]
+  fn wake_can_retire_a_sibling_and_join_during_replay() {
+    use std::sync::Mutex;
+    use std::task::{Context, Wake, Waker};
+    struct Join {
+      shared: Shared<usize, ()>,
+      sibling: Mutex<Option<super::SharedView<usize, ()>>>,
+      joined: Mutex<Option<super::SharedView<usize, ()>>>,
+    }
+    impl Wake for Join {
+      fn wake(self: Arc<Self>) {
+        // Check before reentry so a regression fails instead of hanging the test.
+        if self.shared.inner.state.try_lock().is_err() {
+          return;
+        }
+        drop(self.sibling.lock().unwrap().take());
+        let mut view = self.shared.events();
+        assert_eq!(view.next().now_or_never(), Some(Some(Ok(1))));
+        *self.joined.lock().unwrap() = Some(view);
+      }
+    }
+    let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let host = super::ShareHost::new(move |task| tx.send(task).unwrap(), |_| unreachable!());
+    let shared = Shared::with_host(
+      || Box::pin(stream::iter((1..=5).map(Ok))),
+      ShareConfig::new(2)
+        .with_replay_latest()
+        .with_ref_count_reset(ResetPolicy::Immediate),
+      host,
+    )
+    .unwrap();
+    let mut first = shared.events();
+    let mut sibling = shared.events();
+    assert!(sibling.next().now_or_never().is_none());
+    let join = Arc::new(Join {
+      shared,
+      sibling: Mutex::new(Some(sibling)),
+      joined: Mutex::new(None),
+    });
+    let waker = Waker::from(join.clone());
+    assert!(
+      std::future::Future::poll(
+        std::pin::pin!(first.next()),
+        &mut Context::from_waker(&waker)
+      )
+      .is_pending()
+    );
+    assert_eq!(tasks.try_recv().unwrap().now_or_never(), Some(()));
+    let mut joined = join
+      .joined
+      .lock()
+      .unwrap()
+      .take()
+      .expect("wake must run outside generation lock");
+    for (view, missed) in [(&mut first, 3), (&mut joined, 2)] {
+      assert_eq!(
+        view.next().now_or_never(),
+        Some(Some(Err(ShareError::Lagged { missed })))
+      );
+      assert_eq!(view.next().now_or_never(), Some(Some(Ok(4))));
+      assert_eq!(view.next().now_or_never(), Some(Some(Ok(5))));
+      assert_eq!(view.next().now_or_never(), Some(None));
+    }
+  }
+
+  #[test]
+  fn ready_source_stops_only_when_its_generation_is_discarded() {
+    for (policy, sibling, expected) in [
+      (ResetPolicy::Immediate, false, 1),
+      (ResetPolicy::Immediate, true, 8),
+      (ResetPolicy::Never, false, 8),
+    ] {
+      let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+      let host = super::ShareHost::new(move |task| tx.send(task).unwrap(), |_| unreachable!());
+      let final_view = Arc::new(std::sync::Mutex::new(None));
+      let polls = Arc::new(AtomicUsize::new(0));
+      let active = final_view.clone();
+      let calls = polls.clone();
+      let shared = Shared::<usize, ()>::with_host(
+        move || {
+          let active = active.clone();
+          let calls = calls.clone();
+          Box::pin(stream::iter(0..8).map(move |item| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            drop(active.lock().unwrap().take());
+            Ok(item)
+          }))
+        },
+        ShareConfig::new(8).with_ref_count_reset(policy),
+        host,
+      )
+      .unwrap();
+      let mut view = shared.events();
+      assert!(view.next().now_or_never().is_none());
+      let mut kept = shared.events();
+      if sibling {
+        assert!(kept.next().now_or_never().is_none());
+      }
+      *final_view.lock().unwrap() = Some(view);
+      assert_eq!(tasks.try_recv().unwrap().now_or_never(), Some(()));
+      assert_eq!(polls.load(Ordering::SeqCst), expected);
+      if sibling {
+        assert_eq!(
+          kept.collect::<Vec<_>>().now_or_never(),
+          Some((0..8).map(Ok).collect())
+        );
+      }
+    }
+  }
 
   #[tokio::test]
   async fn observation_failure_remains_visible_during_outer_unwind() {
@@ -1288,6 +1536,59 @@ mod tests {
     assert!(cancel.retained.load(Ordering::SeqCst) > 0);
     assert_eq!(cancel.replay.strong_count(), 0);
     assert!(task.now_or_never().is_some());
+  }
+
+  #[test]
+  fn dispatch_panic_cannot_become_eof_during_synchronous_abort() {
+    use std::sync::{Mutex, OnceLock};
+    use std::task::{Context, Wake, Waker};
+    struct Repoll(Mutex<Option<super::BoxFuture<'static, ()>>>);
+    impl Wake for Repoll {
+      fn wake(self: Arc<Self>) {
+        let task = self.0.lock().unwrap().take().unwrap();
+        assert!(task.now_or_never().is_some());
+      }
+    }
+    let shared = Arc::new(OnceLock::<Shared<u8, ()>>::new());
+    let hook = Arc::downgrade(&shared);
+    let (tx, mut joined) = tokio::sync::mpsc::unbounded_channel();
+    let host = super::ShareHost::new(
+      move |mut task| {
+        let mut other = hook.upgrade().unwrap().get().unwrap().events();
+        assert!(other.next().now_or_never().is_none());
+        tx.send(other).unwrap();
+        let repoll = Arc::new(Repoll(Mutex::new(None)));
+        let waker = Waker::from(repoll.clone());
+        assert!(
+          task
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+        );
+        *repoll.0.lock().unwrap() = Some(task);
+        panic!("dispatch rejected");
+      },
+      |_| unreachable!(),
+    );
+    let source = shared.get_or_init(|| {
+      Shared::with_host(
+        || Box::pin(stream::pending()),
+        ShareConfig::new(1).with_complete_reset(ResetPolicy::Never),
+        host,
+      )
+      .unwrap()
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      source.events().next().now_or_never()
+    }));
+    assert_eq!(
+      result.unwrap_err().downcast_ref::<&str>(),
+      Some(&"dispatch rejected")
+    );
+    let mut view = joined.try_recv().unwrap();
+    let result =
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.next().now_or_never()));
+    assert!(result.is_err(), "cancelled source reported completion");
   }
 
   #[test]
