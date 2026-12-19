@@ -26,7 +26,7 @@ async fn reduced_cap_flags_a_gap_and_still_reaches_older_notes() {
   for first in [2, 5] {
     bounded_trace(async {
       let rows = notes();
-      let (pool, mut remote) = relays(&[R1, R2]);
+      let (pool, mut remote, _driver) = relays(&[R1, R2]);
       let r = &mut remote[0];
       let size = Capacity::new(7).unwrap();
       let (client, driver) = Client::open(EventStore::new(), size, || NOW);
@@ -115,7 +115,7 @@ async fn reduced_cap_flags_a_gap_and_still_reaches_older_notes() {
 #[tokio::test(start_paused = true)]
 async fn timeout_forgery_and_cancellation_preserve_the_request() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let r = &mut remote[0];
     let size = Capacity::new(2).unwrap();
     let (client, driver) = Client::open(EventStore::new(), size, || NOW);
@@ -152,7 +152,7 @@ async fn timeout_forgery_and_cancellation_preserve_the_request() {
 #[tokio::test(start_paused = true)]
 async fn zero_limit_skips_contact_and_full_store_blocks_progress() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let size = Capacity::new(1).unwrap();
     let mut store = EventStore::new().with_event_capacity(size);
     store.insert(verified(OLD_41), None, NOW);

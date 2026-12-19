@@ -2,7 +2,7 @@
 
 use applecider::relay::{
   DynamicRelayGroup, GroupConfig, GroupOperationError, GroupRelayError, GroupRequestCondition,
-  GroupRequestOptions, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayGroup,
+  GroupRequestOptions, PoolDriver, Relay, RelayCapabilities, RelayEvent, RelayFactory, RelayGroup,
   RelayIdentity, RelayMessage, RelayPool, ReqAdmissionError, ReqMode, RequestEvent,
   TypedRelaySocket, all_conditions,
 };
@@ -23,7 +23,7 @@ fn fixed_group_default_error_implements_error() {
   fn fixed_error<T, L>(_: OperationSpec<T, GroupOperationError<Infallible>, L>) {}
 
   assert_error::<GroupOperationError>();
-  let (pool, _, _) = pool(None);
+  let (pool, _, _, _driver) = pool(None);
   let group = RelayGroup::new(pool, []).unwrap();
   fixed_error(group.subscribe(vec![Filter::default()]));
   fixed_error(group.request(vec![Filter::default()]));
@@ -305,7 +305,12 @@ impl RelayFactory for TestFactory {
 
 fn pool(
   fail: Option<RelayIdentity>,
-) -> (RelayPool<TestFactory>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+) -> (
+  RelayPool<TestFactory>,
+  Arc<AtomicUsize>,
+  Arc<AtomicUsize>,
+  PoolDriver<TestSocket>,
+) {
   let creates = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
   let closes = Arc::new(AtomicUsize::new(0));
@@ -321,7 +326,7 @@ fn pool(
     Default::default(),
   )
   .unwrap();
-  (pool, creates, requests)
+  (pool, creates, requests, _driver)
 }
 
 #[test]
@@ -347,7 +352,7 @@ fn pool_defaults_remain_immutable_across_independent_overrides() {
 #[tokio::test]
 async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
   let defaults = applecider::relay::PoolConfig::default().with_operation_capacity(1);
-  let (pool, _) = RelayPool::new(BurstFactory { event_count: 4 }, defaults.clone()).unwrap();
+  let (pool, _driver) = RelayPool::new(BurstFactory { event_count: 4 }, defaults.clone()).unwrap();
   let pooled = pool.relay("wss://relay.example").unwrap();
   let overridden = pooled.clone().with_operation_capacity(8).unwrap();
 
@@ -542,7 +547,7 @@ async fn lagged_member_cannot_trigger_completion() {
             .zip(sockets.iter().cloned())
             .collect(),
         );
-        let (pool, _) = RelayPool::new(
+        let (pool, _driver) = RelayPool::new(
           factory,
           applecider::relay::PoolConfig::default().with_operation_capacity(if socket_loss {
             16
@@ -655,7 +660,7 @@ async fn later_lag_retracts_only_its_own_eose_grace_contribution() {
       let sockets: Vec<_> = (0..2)
         .map(|_| LossSocket::new(if socket_loss { 1 } else { 16 }))
         .collect();
-      let (pool, _) = RelayPool::new(
+      let (pool, _driver) = RelayPool::new(
         LossFactory(
           members
             .iter()
@@ -755,7 +760,7 @@ async fn configured_group_retry_keeps_lag_visible_and_retries_nonlag_failure() {
       failing.retry_eose = true;
       failing.fail_first = !loss;
       let silent = LossSocket::new(1);
-      let (pool, _) = RelayPool::new(
+      let (pool, _driver) = RelayPool::new(
         LossFactory([(a.clone(), failing.clone()), (b.clone(), silent)].into()),
         applecider::relay::PoolConfig::default().with_retry_attempts(1),
       )
@@ -823,12 +828,17 @@ fn timed_group(
   condition: GroupRequestCondition,
   timeout: Duration,
   grace: Duration,
-) -> (BoxStream<LossItem>, Vec<LossSocket>, MembershipSender) {
+) -> (
+  BoxStream<LossItem>,
+  Vec<LossSocket>,
+  MembershipSender,
+  PoolDriver<LossSocket>,
+) {
   let members: Vec<_> = ["a", "b", "c"]
     .map(|name| RelayIdentity::try_new(format!("wss://{name}.example")).unwrap())
     .into();
   let sockets: Vec<_> = (0..3).map(|_| LossSocket::new(16)).collect();
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     LossFactory(
       members
         .iter()
@@ -860,7 +870,7 @@ fn timed_group(
         .map(|item| item.map_err(loss_group_error)),
     )
   };
-  (op, sockets, tx)
+  (op, sockets, tx, _driver)
 }
 
 async fn ends_now(op: &mut BoxStream<LossItem>) {
@@ -896,7 +906,7 @@ async fn nested_any_finishes_on_predicate_and_keeps_queued_trigger() {
           if reverse {
             branches.reverse();
           }
-          let (mut op, sockets, _membership) = timed_group(
+          let (mut op, sockets, _membership, _driver) = timed_group(
             dynamic,
             GroupRequestCondition::Any(branches),
             Duration::from_secs(10),
@@ -997,7 +1007,7 @@ async fn nested_all_uses_eose_deadline_without_restarting_on_predicate() {
           } else {
             all
           };
-          let (mut op, sockets, _membership) = timed_group(
+          let (mut op, sockets, _membership, _driver) = timed_group(
             dynamic,
             condition,
             Duration::from_secs(10),
@@ -1037,7 +1047,7 @@ async fn nested_all_uses_eose_deadline_without_restarting_on_predicate() {
 #[tokio::test(start_paused = true)]
 async fn hard_timeout_wins_when_eose_grace_is_ready_at_same_instant() {
   for dynamic in [false, true] {
-    let (mut op, sockets, _membership) = timed_group(
+    let (mut op, sockets, _membership, _driver) = timed_group(
       dynamic,
       GroupRequestCondition::FirstEose,
       Duration::from_secs(1),
@@ -1060,7 +1070,7 @@ async fn hard_timeout_wins_when_eose_grace_is_ready_at_same_instant() {
 #[tokio::test(start_paused = true)]
 async fn extreme_eose_grace_remains_bounded_by_outer_timeout() {
   for dynamic in [false, true] {
-    let (mut op, sockets, _membership) = timed_group(
+    let (mut op, sockets, _membership, _driver) = timed_group(
       dynamic,
       GroupRequestCondition::FirstEose,
       Duration::from_secs(1),
@@ -1125,7 +1135,7 @@ async fn membership_overflow_is_not_zero_loss_lag_and_starts_no_excess_children(
       let publications = Arc::new(AtomicUsize::new(0));
       let closes = Arc::new(AtomicUsize::new(0));
       let drops = Arc::new(AtomicUsize::new(0));
-      let (pool, _) = RelayPool::new(
+      let (pool, _driver) = RelayPool::new(
         TestFactory {
           publications: publications.clone(),
           creates: creates.clone(),
@@ -1231,7 +1241,7 @@ async fn membership_overflow_is_not_zero_loss_lag_and_starts_no_excess_children(
 #[tokio::test(start_paused = true)]
 async fn actual_membership_source_loss_keeps_its_nonzero_lag_count() {
   for mode in ["subscribe", "request", "publish"] {
-    let (pool, creates, _) = pool(None);
+    let (pool, creates, _, _driver) = pool(None);
     let relay = RelayIdentity::try_new("wss://a.example/").unwrap();
     let membership: OperationSpec<Vec<RelayIdentity>, MembershipError, ()> =
       OperationSpec::new(move || {
@@ -1280,7 +1290,7 @@ async fn late_member_cannot_settle_silent_original() {
     let creates = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let closes = Arc::new(AtomicUsize::new(0));
-    let (pool, _) = RelayPool::new(
+    let (pool, _driver) = RelayPool::new(
       TestFactory {
         publications: Arc::default(),
         creates: creates.clone(),
@@ -1379,7 +1389,7 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
   for (delayed, lookup_failure) in [(false, false), (false, true), (true, false), (true, true)] {
     let relay = RelayIdentity::try_new("wss://failed.example").unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
-    let (pool, _) = RelayPool::new(
+    let (pool, _driver) = RelayPool::new(
       TestFactory {
         publications: Arc::default(),
         creates: Arc::default(),
@@ -1449,7 +1459,7 @@ async fn dynamic_grace_forwards_later_items_and_source_exhaustion_can_finish_soo
   for source_ends in [false, true] {
     let a = RelayIdentity::try_new("wss://a.example").unwrap();
     let b = RelayIdentity::try_new("wss://b.example").unwrap();
-    let (pool, _, requests) = pool(None);
+    let (pool, _, requests, _driver) = pool(None);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let config =
       GroupConfig::try_new(64, 4096, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
@@ -1496,7 +1506,7 @@ async fn dynamic_grace_forwards_later_items_and_source_exhaustion_can_finish_soo
 async fn rapid_membership_snapshots_use_the_child_owners_activation_set() {
   let a = RelayIdentity::try_new("wss://a.example").unwrap();
   let b = RelayIdentity::try_new("wss://b.example").unwrap();
-  let (pool, _, requests) = pool(None);
+  let (pool, _, requests, _driver) = pool(None);
   let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> =
     OperationSpec::new(move || {
       Ok((
@@ -1532,7 +1542,8 @@ async fn rapid_membership_snapshots_use_the_child_owners_activation_set() {
 async fn dynamic_request_options_deduplicate_before_composite_completion() {
   let first = RelayIdentity::try_new("wss://dynamic-one.example").unwrap();
   let second = RelayIdentity::try_new("wss://dynamic-two.example").unwrap();
-  let (pool, _) = RelayPool::new(BurstFactory { event_count: 1 }, Default::default()).unwrap();
+  let (pool, _driver) =
+    RelayPool::new(BurstFactory { event_count: 1 }, Default::default()).unwrap();
   let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> = OperationSpec::new({
     let first = first.clone();
     let second = second.clone();
@@ -1582,7 +1593,7 @@ async fn group_requests_preserve_eose_before_outer_timeout() {
   let relay = RelayIdentity::try_new("wss://complete.example").unwrap();
   let config =
     GroupConfig::try_new(64, 4096, Duration::from_secs(1), Duration::from_secs(10)).unwrap();
-  let (pool, _, _) = pool(None);
+  let (pool, _, _, _driver) = pool(None);
   let fixed = RelayGroup::try_new(pool.clone(), [relay.clone()], config.clone()).unwrap();
   let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> = OperationSpec::new({
     let relay = relay.clone();
@@ -1616,7 +1627,7 @@ async fn group_requests_preserve_eose_before_outer_timeout() {
 async fn group_all_condition_is_activation_local_across_separate_events() {
   let first = RelayIdentity::try_new("wss://first-latch.example").unwrap();
   let second = RelayIdentity::try_new("wss://second-latch.example").unwrap();
-  let (pool, _, _) = pool(None);
+  let (pool, _, _, _driver) = pool(None);
   let config =
     GroupConfig::try_new(64, 4096, Duration::from_millis(1), Duration::from_secs(1)).unwrap();
   let group = RelayGroup::try_new(pool, [first.clone(), second.clone()], config.clone()).unwrap();
@@ -1693,7 +1704,7 @@ async fn group_deduplication_keeps_first_provenance_and_reemits_after_bounded_ev
 #[tokio::test]
 async fn fixed_group_is_cold_deduplicates_members_and_activations_stay_independent() {
   let relay = RelayIdentity::try_new("wss://relay.example").unwrap();
-  let (pool, creates, requests) = pool(None);
+  let (pool, creates, requests, _driver) = pool(None);
   let group = RelayGroup::new(pool, [relay.clone(), relay]).unwrap();
   let spec = group.request(vec![Filter::default()]);
   assert_eq!(
@@ -1730,7 +1741,7 @@ async fn fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace
   let silent = RelayIdentity::try_new("wss://silent.example").unwrap();
   let creates = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     TestFactory {
       publications: Arc::default(),
       creates,
@@ -1772,7 +1783,7 @@ async fn fixed_request_keeps_partial_failure_provenance_and_finishes_after_grace
 #[tokio::test]
 async fn dynamic_open_empty_membership_waits_then_starts_exactly_one_child() {
   let relay = RelayIdentity::try_new("wss://later.example").unwrap();
-  let (pool, creates, requests) = pool(None);
+  let (pool, creates, requests, _driver) = pool(None);
   let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
   let receiver = Arc::new(std::sync::Mutex::new(Some(rx)));
   let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> =
@@ -1815,7 +1826,7 @@ async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
   let creates = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
   let closes = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     TestFactory {
       publications: Arc::default(),
       creates: Arc::clone(&creates),
@@ -1866,7 +1877,7 @@ async fn dynamic_membership_removal_cancels_only_the_removed_live_child() {
 
 #[tokio::test(start_paused = true)]
 async fn dynamic_request_timeout_is_one_group_terminal_outcome() {
-  let (pool, _, _) = pool(None);
+  let (pool, _, _, _driver) = pool(None);
   let membership: OperationSpec<Vec<RelayIdentity>, Infallible, ()> =
     OperationSpec::new(|| Ok(((), Box::pin(futures_util::stream::pending()))));
   let config =
@@ -1891,7 +1902,7 @@ async fn dynamic_all_silent_request_times_out_at_group_boundary_and_tears_down_o
   let creates = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
   let closes = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     SilentFactory {
       creates: Arc::clone(&creates),
       requests: Arc::clone(&requests),
@@ -1968,7 +1979,7 @@ async fn dynamic_request_competing_terminal_schedules_fuse_one_outcome_and_clean
     let relay = RelayIdentity::try_new("wss://race.example").unwrap();
     let closes = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
-    let (pool, _) = RelayPool::new(
+    let (pool, _driver) = RelayPool::new(
       SilentFactory {
         creates: Arc::new(AtomicUsize::new(0)),
         requests: Arc::clone(&requests),
@@ -2050,7 +2061,7 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
   // Membership completion while empty: normal EOF is the sole terminal path.
   let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
   let drops = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     SilentFactory {
       creates: Arc::new(AtomicUsize::new(0)),
       requests: Arc::new(AtomicUsize::new(0)),
@@ -2079,7 +2090,7 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
   let closes = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
   let drops = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     SilentFactory {
       creates: Arc::new(AtomicUsize::new(0)),
       requests: Arc::clone(&requests),
@@ -2118,7 +2129,7 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
   let relay = RelayIdentity::try_new("wss://terminal-child.example").unwrap();
   let closes = Arc::new(AtomicUsize::new(0));
   let drops = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     SilentFactory {
       creates: Arc::new(AtomicUsize::new(0)),
       requests: Arc::new(AtomicUsize::new(0)),
@@ -2153,7 +2164,7 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
   let closes = Arc::new(AtomicUsize::new(0));
   let requests = Arc::new(AtomicUsize::new(0));
   let drops = Arc::new(AtomicUsize::new(0));
-  let (pool, _) = RelayPool::new(
+  let (pool, _driver) = RelayPool::new(
     SilentFactory {
       creates: Arc::new(AtomicUsize::new(0)),
       requests: Arc::clone(&requests),
@@ -2191,7 +2202,7 @@ async fn dynamic_request_completion_membership_change_child_terminal_and_drop_ar
 #[tokio::test]
 #[ignore = "manual release benchmark"]
 async fn bench_relay_membership() {
-  let (pool, creates, requests) = pool(None);
+  let (pool, creates, requests, _driver) = pool(None);
   let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
   let membership = tracked_membership(rx, Arc::new(AtomicUsize::new(0)));
   let group = DynamicRelayGroup::new(pool, membership, GroupConfig::default());
@@ -2231,7 +2242,7 @@ async fn completion_group(dynamic: bool, predicate: bool, delayed: bool) {
   } else {
     applecider::relay::all_current_relays_settled()
   };
-  let (mut op, sockets, _membership) = timed_group(
+  let (mut op, sockets, _membership, _driver) = timed_group(
     dynamic,
     condition,
     Duration::from_secs(2),
@@ -2336,7 +2347,7 @@ async fn held_request_releases_reply_view_on_eose_or_closed() {
 #[tokio::test(start_paused = true)]
 async fn held_predicate_result_releases_all_children_and_membership() {
   for dynamic in [false, true] {
-    let (mut op, sockets, membership) = timed_group(
+    let (mut op, sockets, membership, _driver) = timed_group(
       dynamic,
       marker_condition(),
       Duration::from_secs(10),
@@ -2436,7 +2447,7 @@ async fn group_sleep_across_deadlines_uses_observed_eligibility() {
         false,
       ),
     ] {
-      let (mut op, sockets, _membership) = timed_group(
+      let (mut op, sockets, _membership, _driver) = timed_group(
         dynamic,
         condition,
         Duration::from_secs(hard),
@@ -2478,7 +2489,7 @@ async fn unobserved_group_reply_cannot_beat_timeout() {
         } else {
           marker_condition()
         };
-        let (mut op, sockets, _membership) =
+        let (mut op, sockets, _membership, _driver) =
           timed_group(dynamic, condition, hard, Duration::from_secs(1));
         pending_loss(&mut op).await;
         if grace {
@@ -2522,7 +2533,7 @@ async fn unobserved_group_reply_cannot_beat_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn membership_failure_ends_request_before_deadline() {
-  let (pool, _, _) = pool(None);
+  let (pool, _, _, _driver) = pool(None);
   let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
   let config = GroupConfig::default();
   let span = config.request_timeout();
@@ -2543,7 +2554,7 @@ async fn membership_failure_ends_request_before_deadline() {
 #[tokio::test(start_paused = true)]
 async fn fixed_child_failure_does_not_settle_all_originals() {
   let failed = RelayIdentity::try_new("wss://failed.example").unwrap();
-  let (pool, _, _) = pool(Some(failed.clone()));
+  let (pool, _, _, _driver) = pool(Some(failed.clone()));
   let config = GroupConfig::default();
   let span = config.request_timeout();
   let options = GroupRequestOptions::from_config(&config)

@@ -15,13 +15,12 @@ use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::Future;
 use futures_util::stream::{FuturesUnordered, Stream};
-use futures_util::task::AtomicWaker;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::Notify;
 
 /// Immutable defaults used to construct each relay admitted to a pool.
@@ -310,19 +309,16 @@ impl EntryTermination {
     }
   }
 
-  fn terminate(&self, reason: PoolTermination) {
+  fn mark(&self, reason: PoolTermination) -> bool {
     let encoded = match reason {
       PoolTermination::Removed => 1,
       PoolTermination::PoolShutdown => 2,
       PoolTermination::DriverStopped => 3,
     };
-    if self
+    self
       .state
       .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
       .is_ok()
-    {
-      self.changed.notify_waiters();
-    }
   }
 
   async fn cancelled(&self) -> PoolTermination {
@@ -356,7 +352,7 @@ struct PoolState<S: TypedRelaySocket> {
   drivers: HashMap<u64, RegisteredDriver<S>>,
   shutdown: bool,
   next_generation: u64,
-  driver_waker: AtomicWaker,
+  driver_waker: Option<Waker>,
 }
 
 /// Cloneable lookup handle for a homogeneous set of canonical relays.
@@ -388,7 +384,7 @@ impl<F: RelayFactory> RelayPool<F> {
       drivers: HashMap::new(),
       shutdown: false,
       next_generation: 1,
-      driver_waker: AtomicWaker::new(),
+      driver_waker: None,
     }));
     Ok((
       Self {
@@ -482,13 +478,20 @@ impl<F: RelayFactory> RelayPool<F> {
       },
     );
     drop(state);
-    self.state.lock().unwrap().driver_waker.wake();
+    self.wake_driver();
     Ok(PooledRelay {
       identity,
       entry,
       operation_capacity: config.operation_capacity,
       retry_attempts: config.retry_attempts,
     })
+  }
+
+  fn wake_driver(&self) {
+    let waker = self.state.lock().unwrap().driver_waker.take();
+    if let Some(waker) = waker {
+      waker.wake();
+    }
   }
 
   /// Removes one identity and synchronously signals its relay to terminate.
@@ -503,13 +506,14 @@ impl<F: RelayFactory> RelayPool<F> {
       let mut state = self.state.lock().unwrap();
       let entry = state.entries.remove(identity);
       if let Some(entry) = &entry {
-        entry.termination.terminate(PoolTermination::Removed);
+        entry.termination.mark(PoolTermination::Removed);
       }
       entry
     };
     if let Some(entry) = entry {
+      entry.termination.changed.notify_waiters();
       entry.relay.shutdown();
-      self.state.lock().unwrap().driver_waker.wake();
+      self.wake_driver();
       PoolRemoval::Removed
     } else {
       PoolRemoval::NotPresent
@@ -520,28 +524,40 @@ impl<F: RelayFactory> RelayPool<F> {
   ///
   /// Returns true only for the call that performed the permanent transition.
   pub fn shutdown(&self) -> bool {
-    let entries = {
-      let mut state = self.state.lock().unwrap();
-      if state.shutdown {
-        return false;
-      }
-      state.shutdown = true;
-      let entries = state
-        .entries
-        .drain()
-        .map(|(_, entry)| entry)
-        .collect::<Vec<_>>();
-      for entry in &entries {
-        entry.termination.terminate(PoolTermination::PoolShutdown);
-      }
-      entries
-    };
-    for entry in entries {
-      entry.relay.shutdown();
-    }
-    self.state.lock().unwrap().driver_waker.wake();
-    true
+    shutdown_pool(&self.state)
   }
+}
+
+fn shutdown_pool<S: TypedRelaySocket>(pool: &Mutex<PoolState<S>>) -> bool {
+  let (entries, waker) = {
+    // A factory can panic during admission. Cleanup must still release
+    // existing children when the driver drops during unwinding.
+    let mut state = pool
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.shutdown {
+      return false;
+    }
+    state.shutdown = true;
+    for entry in state.entries.values() {
+      entry.termination.mark(PoolTermination::PoolShutdown);
+    }
+    (
+      std::mem::take(&mut state.entries),
+      state.driver_waker.take(),
+    )
+  };
+  // Termination can wake callers that immediately try to use the pool again.
+  for entry in entries.values() {
+    entry.termination.changed.notify_waiters();
+  }
+  for entry in entries.into_values() {
+    entry.relay.shutdown();
+  }
+  if let Some(waker) = waker {
+    waker.wake();
+  }
+  true
 }
 
 /// An activation-safe handle to one concrete relay generation in a pool.
@@ -731,6 +747,7 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
           let cancelled = termination.cancelled();
           tokio::pin!(cancelled);
           tokio::select! {
+            biased;
             reason = &mut cancelled => {
               yield Err(PooledRelayError::from_termination(reason));
               return;
@@ -817,6 +834,10 @@ impl std::error::Error for PoolDriverError {
 }
 
 /// Explicit aggregate owner for every driver admitted to a [`RelayPool`].
+///
+/// Keeping the driver alive without polling suspends I/O. Dropping it, even
+/// before its first poll, permanently shuts down the pool and cancels children.
+/// For graceful cleanup, call [`RelayPool::shutdown`] and await this driver.
 #[must_use = "the pool does not run child drivers until PoolDriver is spawned or awaited"]
 pub struct PoolDriver<S: TypedRelaySocket> {
   state: Arc<Mutex<PoolState<S>>>,
@@ -861,6 +882,21 @@ impl<S: TypedRelaySocket> PoolDriver<S> {
   }
 }
 
+impl<S: TypedRelaySocket> Drop for PoolDriver<S> {
+  fn drop(&mut self) {
+    shutdown_pool(&self.state);
+    // Unpolled drivers still live in the registry. Drop them outside the lock.
+    let mut state = self
+      .state
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending = std::mem::take(&mut state.drivers);
+    let waker = state.driver_waker.take();
+    drop(state);
+    drop((pending, waker));
+  }
+}
+
 impl<S: TypedRelaySocket> Future for PoolDriver<S> {
   type Output = Result<(), PoolDriverError>;
 
@@ -871,11 +907,11 @@ impl<S: TypedRelaySocket> Future for PoolDriver<S> {
         Poll::Ready(Some((generation, entry, result))) => {
           let mut state = self.state.lock().unwrap();
           state.drivers.remove(&generation);
-          if !state.shutdown {
-            entry.termination.terminate(PoolTermination::DriverStopped);
-          }
-          state.driver_waker.wake();
+          let notify = !state.shutdown && entry.termination.mark(PoolTermination::DriverStopped);
           drop(state);
+          if notify {
+            entry.termination.changed.notify_waiters();
+          }
           if let Err(error) = result {
             self
               .first_error
@@ -891,7 +927,9 @@ impl<S: TypedRelaySocket> Future for PoolDriver<S> {
           }
           // Register before rechecking. Child futures wake this driver
           // directly; map transitions wake this explicit aggregate waker.
-          self.state.lock().unwrap().driver_waker.register(cx.waker());
+          let waker = cx.waker().clone();
+          let previous = self.state.lock().unwrap().driver_waker.replace(waker);
+          drop(previous);
           let child_count = self.children.len();
           self.take_pending();
           if self.children.len() > child_count {
@@ -1234,6 +1272,89 @@ mod tests {
 
     let recreated = pool.relay("wss://relay.example").unwrap();
     assert_ne!(first.generation(), recreated.generation());
+  }
+
+  #[test]
+  fn driver_drop_releases_children_after_factory_panic() {
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let factory = FakeFactory {
+      calls: Arc::default(),
+      drivers: Arc::default(),
+      shutdowns: shutdowns.clone(),
+      cleanups: Arc::default(),
+    };
+    let (pool, driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+    pool.relay("wss://one.example").unwrap();
+    // Simulate a factory panicking during a second admission.
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _admission = pool.state.lock().unwrap();
+      panic!("factory panic");
+    }));
+    assert!(failure.is_err());
+    drop(driver);
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn abandoning_driver_closes_admission_and_live_operations() {
+    use futures_util::FutureExt;
+    for poll_first in [false, true] {
+      let shutdowns = Arc::new(AtomicUsize::new(0));
+      let factory = FakeFactory {
+        calls: Arc::default(),
+        drivers: Arc::default(),
+        shutdowns: shutdowns.clone(),
+        cleanups: Arc::default(),
+      };
+      let (pool, mut driver) = RelayPool::new(factory, PoolConfig::default()).unwrap();
+      let handle = pool.relay("wss://one.example").unwrap();
+      if poll_first {
+        assert!((&mut driver).now_or_never().is_none());
+      }
+      let late = Arc::new(Notify::new());
+      let signal = late.clone();
+      let mut live = handle
+        .guard(crate::streams::OperationSpec::new(move || {
+          let signal = signal.clone();
+          Ok((
+            (),
+            Box::pin(futures_util::stream::once(async move {
+              signal.notified().await;
+              Ok::<_, ()>(())
+            })),
+          ))
+        }))
+        .activate();
+      assert!(
+        timeout(Duration::from_secs(120), live.next())
+          .await
+          .is_err()
+      );
+      let pending = pool.relay("wss://two.example").unwrap();
+      drop(driver);
+      // Both branches are ready on the next pump poll. Shutdown wins.
+      late.notify_one();
+      assert!(matches!(
+        pool.relay("wss://three.example"),
+        Err(RelayPoolError::Shutdown)
+      ));
+      assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
+      assert!(!pool.shutdown());
+      assert!(matches!(
+        pending
+          .subscribe(vec![Filter::default()])
+          .activate()
+          .next()
+          .await,
+        Some(Err(PooledRelayError::PoolShutdown))
+      ));
+
+      assert!(matches!(
+        timeout(Duration::from_secs(1), live.next()).await,
+        Ok(Some(Err(PooledRelayError::PoolShutdown)))
+      ));
+      assert!(live.next().await.is_none());
+    }
   }
 
   #[tokio::test]

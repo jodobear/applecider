@@ -2,7 +2,7 @@
 
 ## Available now
 
-Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver owns one store. Use `WebSocketClient` for the built-in WebSocket pool. The host runs and shuts down the pool driver separately. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
+Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver owns one store. Use `WebSocketClient` for the built-in WebSocket pool. The host owns the pool driver separately. Bind both return values from `RelayPool::new`. Discarding the driver with `_` shuts down the pool immediately. Run the driver during I/O, then call `pool.shutdown()` and await it. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
 
 | Caller action | Behavior |
 |---|---|

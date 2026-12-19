@@ -26,7 +26,7 @@ fn fill_queue(client: &Client<ManualSocket>) -> usize {
 #[tokio::test(start_paused = true)]
 async fn observe_waits_out_a_full_queue_and_stops_on_shutdown() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let r = &mut remote[0];
     let size = Capacity::new(1).unwrap();
     let (client, driver) = Client::open(EventStore::new(), size, || NOW);
@@ -89,7 +89,7 @@ async fn shutdown_ends_an_observer_waiting_for_a_revision() {
 #[tokio::test(start_paused = true)]
 async fn dropping_the_last_lease_frees_its_slot_for_the_next_follow() {
   bounded_trace(async {
-    let (pool, _remote) = relays(&[R1]);
+    let (pool, _remote, _driver) = relays(&[R1]);
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
     let task = tokio::spawn(driver);
     let mut lease = client.follow(&pool[0], notes()).await.unwrap();
@@ -119,7 +119,7 @@ async fn dropping_the_last_lease_frees_its_slot_for_the_next_follow() {
 #[tokio::test(start_paused = true)]
 async fn released_slots_are_reused_beside_busy_leases() {
   bounded_trace(async {
-    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 1024);
+    let (pool, mut remote, _driver) = buffered_relays(&[R1], PoolConfig::default(), 1024);
     let r = &mut remote[0];
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(3).unwrap(), || NOW);
     let task = tokio::spawn(driver);
@@ -163,7 +163,7 @@ async fn released_slots_are_reused_beside_busy_leases() {
 #[tokio::test(start_paused = true)]
 async fn shutdown_after_admission_returns_the_partial_refresh() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let r = &mut remote[0];
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
     let task = tokio::spawn(driver);
@@ -193,7 +193,7 @@ async fn shutdown_after_admission_returns_the_partial_refresh() {
 #[tokio::test(start_paused = true)]
 async fn shutdown_after_a_dropped_page_keeps_the_cursor() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let r = &mut remote[0];
     let size = Capacity::new(1).unwrap();
     let mut store = EventStore::new().with_event_capacity(size);
