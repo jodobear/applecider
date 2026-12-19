@@ -51,12 +51,22 @@ impl ShareHost {
     )
   }
 
-  fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> AbortHandle {
+  fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> HostTask {
     let (handle, registration) = AbortHandle::new_pair();
+    let task = HostTask(handle);
     (self.spawn)(Box::pin(async move {
       let _ = Abortable::new(future, registration).await;
     }));
-    handle
+    task
+  }
+}
+
+// Own cancellation before dispatch. The host can queue a task and then panic.
+struct HostTask(AbortHandle);
+
+impl Drop for HostTask {
+  fn drop(&mut self) {
+    self.0.abort();
   }
 }
 
@@ -211,9 +221,9 @@ struct Generation<T, E> {
   sender: Option<broadcast::Sender<T>>,
   latest: Option<T>,
   terminal: TerminalCell<E>,
-  source_task: Option<AbortHandle>,
-  idle_task: Option<AbortHandle>,
-  terminal_task: Option<AbortHandle>,
+  source_task: Option<HostTask>,
+  idle_task: Option<HostTask>,
+  terminal_task: Option<HostTask>,
 }
 
 struct State<T, E> {
@@ -530,9 +540,7 @@ where
       };
       self.lease_generation = Some(generation.id);
       drop(state);
-      if let Some(task) = reset {
-        task.abort();
-      }
+      drop(reset);
       return;
     }
 
@@ -658,13 +666,8 @@ where
     });
     std::mem::forget(unwinding);
     let mut state = inner.state.lock().expect("share state poisoned");
-    match state.generation.as_mut().filter(|value| value.id == id) {
-      Some(generation) => generation.source_task = Some(task),
-      // The generation already ended and was reset; nothing may run for it.
-      None => {
-        drop(state);
-        task.abort();
-      }
+    if let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) {
+      generation.source_task = Some(task);
     }
   }
 
@@ -731,9 +734,6 @@ where
         Reset::Idle(_) => generation.idle_task = Some(task),
         Reset::Terminal => generation.terminal_task = Some(task),
       }
-    } else {
-      drop(state);
-      task.abort();
     }
   }
 
@@ -746,18 +746,8 @@ where
         .is_some_and(|g| cause.applies(g, id));
       matches.then(|| state.generation.take()).flatten()
     };
-    if let Some(generation) = removed {
-      for task in [
-        generation.source_task,
-        generation.idle_task,
-        generation.terminal_task,
-      ]
-      .into_iter()
-      .flatten()
-      {
-        task.abort();
-      }
-    }
+    // Cancellation can wake a task that needs the same lock.
+    drop(removed);
   }
 }
 
@@ -838,7 +828,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for Unstarted<'_
       let current = state.generation.as_ref()?.id == self.id;
       current.then(|| state.generation.take()).flatten()
     });
-    // Dropping the sender outside the lock ends the joined views.
+    // Release joined views and cancel any tasks installed during startup.
     drop(removed);
   }
 }
@@ -1129,6 +1119,55 @@ mod tests {
   }
 
   #[test]
+  fn rejected_startup_releases_source_and_reset_tasks() {
+    for queued in [false, true] {
+      let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+      let spawns = AtomicUsize::new(0);
+      let host = super::ShareHost::new(
+        move |task| {
+          let reject = spawns.fetch_add(1, Ordering::SeqCst) == 0;
+          if !reject || queued {
+            tx.send(task).unwrap();
+          }
+          assert!(!reject, "source rejected");
+        },
+        |_| Box::pin(std::future::pending()),
+      );
+      let capture = Arc::new(());
+      let retained = Arc::downgrade(&capture);
+      let shared = Shared::with_host(
+        move || {
+          let _ = &capture;
+          Box::pin(stream::pending::<Result<u8, ()>>())
+        },
+        ShareConfig::new(1)
+          .with_error_reset(ResetPolicy::Delayed(std::time::Duration::from_secs(60)))
+          .with_ref_count_reset(ResetPolicy::Immediate),
+        host,
+      )
+      .unwrap();
+      let mut first = shared.events();
+      let failure =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| first.next().now_or_never()));
+      assert_eq!(
+        failure.unwrap_err().downcast_ref::<&str>(),
+        Some(&"source rejected")
+      );
+      drop(first);
+      let stale = tasks.try_recv().unwrap();
+      let mut fresh = shared.events();
+      assert!(fresh.next().now_or_never().is_none());
+      let mut source = tasks.try_recv().unwrap();
+      assert!(stale.now_or_never().is_some(), "queued={queued}");
+      assert!(source.as_mut().now_or_never().is_none());
+      drop(fresh);
+      drop(shared);
+      assert!(source.now_or_never().is_some());
+      assert!(retained.upgrade().is_none());
+    }
+  }
+
+  #[test]
   fn spawn_panic_with_unavailable_timer_leaves_share_restartable() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -1201,7 +1240,7 @@ mod tests {
     }
   }
 
-  #[tokio::test]
+  #[tokio::test(start_paused = true)]
   async fn factory_panic_leaves_the_share_restartable() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
@@ -1219,7 +1258,10 @@ mod tests {
     }));
     assert!(unwound.is_err());
     drop(starter);
-    assert_eq!(shared.events().next().await, Some(Ok(1u8)));
+    let restarted = tokio::time::timeout(std::time::Duration::from_secs(1), shared.events().next())
+      .await
+      .expect("fresh view stalled after factory panic");
+    assert_eq!(restarted, Some(Ok(1u8)));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
   }
 
