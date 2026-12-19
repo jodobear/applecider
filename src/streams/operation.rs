@@ -18,6 +18,11 @@ use crate::streams::share::SourceStatus;
 pub(super) struct DeadlineWatch(Mutex<Option<Arc<dyn SourceStatus>>>);
 
 impl DeadlineWatch {
+  pub(super) fn clear(&self) {
+    let previous = self.0.lock().unwrap().take();
+    drop(previous);
+  }
+
   pub(super) fn observe(&self, status: Arc<dyn SourceStatus>) {
     let previous = self.0.lock().unwrap().replace(status);
     drop(previous);

@@ -12,6 +12,7 @@
 //! shared source means *someone* has to poll it — and this crate never decides
 //! that for you.
 
+use super::operation::DeadlineWatch;
 use super::share::SourceStatus;
 use super::{
   BoxStream, Capacity, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig,
@@ -24,6 +25,7 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio_stream::StreamMap;
@@ -290,6 +292,44 @@ where
   })
 }
 
+// An outer deadline can still hold the last delivery while the next
+// attempt is pending. Retire its dependency only on an actual restart.
+// Unwinding must leave the failure visible to enclosing observers.
+#[derive(Default)]
+struct Attempt(Option<Arc<AtomicBool>>);
+
+struct AttemptStatus {
+  retired: Arc<AtomicBool>,
+  source: Arc<dyn SourceStatus>,
+}
+
+impl SourceStatus for AttemptStatus {
+  fn check(&self) {
+    if !self.retired.load(Ordering::Acquire) {
+      self.source.check();
+    }
+  }
+}
+
+impl Attempt {
+  fn track<T>(&mut self, step: Step<T>) -> Step<T> {
+    let Step::Watching(value, source) = step else {
+      return step;
+    };
+    let retired = self.0.get_or_insert_with(Arc::default).clone();
+    Step::Watching(value, Arc::new(AttemptStatus { retired, source }))
+  }
+
+  fn retire(self, watch: &Option<Arc<DeadlineWatch>>) {
+    if let Some(retired) = self.0 {
+      retired.store(true, Ordering::Release);
+    }
+    if let Some(watch) = watch {
+      watch.clear();
+    }
+  }
+}
+
 /// Retries selected failures by activating wholly fresh child executions.
 pub fn factory_retry<T, E, L, P>(
   factory: OperationSpec<T, E, L>,
@@ -310,15 +350,18 @@ where
       let mut remaining = retries;
       'attempt: loop {
         let mut child = factory.activate_under(watch.clone());
+        let mut attempt = Attempt::default();
         while let Some(item) = child.next().await {
           if let Err(error) = &item {
             child.stop_on_error();
             if remaining > 0 && retryable(error) {
               remaining -= 1;
+              attempt.retire(&watch);
               continue 'attempt;
             }
           }
-          yield child.forward_step(item);
+          let step = child.forward_step(item);
+          yield if remaining > 0 { attempt.track(step) } else { step };
         }
         return;
       }
@@ -343,20 +386,22 @@ where
       let mut remaining = repeats;
       loop {
         let mut child = factory.activate_under(watch.clone());
+        let mut attempt = Attempt::default();
         while let Some(item) = child.next().await {
           if item.is_err() {
             child.stop_on_error();
             remaining = 0;
           }
-          if remaining == 0 || !child.has_final_item() {
+          if remaining == 0 {
             yield child.forward_step(item);
           } else {
-            yield child.more_step(item);
+            yield attempt.track(child.more_step(item));
           }
         }
         if remaining == 0 {
           return;
         }
+        attempt.retire(&watch);
         remaining -= 1;
       }
     };
@@ -1580,6 +1625,84 @@ mod tests {
       repeated.activate().collect::<Vec<_>>().await,
       vec![Ok(7usize), Ok(7usize)]
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn retry_retires_the_worker_before_constructing_the_next_observer() {
+    use super::{DeadlineWatch, SourceStatus};
+    use crate::streams::{OperationSpec, ShareError};
+    let watch = Arc::new(DeadlineWatch::default());
+    let deadline = watch.clone();
+    let mut op = OperationSpec::new(|| Ok(((), Box::pin(iter([Err::<(), _>("retry")])))))
+      .tap(|_| {}, || {}, || panic!("retired worker cleanup"))
+      .complete_when(move |_| {
+        // An enclosing deadline can check the slot while this constructor
+        // runs, before complete_when can register the replacement task.
+        deadline.check();
+        futures_util::stream::pending::<Result<(), _>>()
+      })
+      .retry(1, |_| true)
+      .activate_under(Some(watch));
+    assert_eq!(op.next().await, Some(Err(ShareError::Source("retry"))));
+    assert_eq!(op.next().await, None);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn retry_and_repeat_retire_the_previous_delivery_before_replacement() {
+    use crate::streams::{BoxStream, OperationSpec, ShareError};
+    for retry in [false, true] {
+      for panic_on_cancel in [false, true] {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let attempts = starts.clone();
+        let cancellations = Arc::new(AtomicUsize::new(0));
+        let cancelled = cancellations.clone();
+        let source = OperationSpec::<u8, &str, ()>::new(move || {
+          let first = (attempts.fetch_add(1, Ordering::SeqCst) == 0).then_some(Ok(1));
+          Ok((
+            (),
+            Box::pin(iter(first).chain(futures_util::stream::pending())),
+          ))
+        })
+        .tap(
+          |_| {},
+          || {},
+          move || {
+            if cancelled.fetch_add(1, Ordering::SeqCst) == 0 && panic_on_cancel {
+              panic!("retired worker cleanup");
+            }
+          },
+        )
+        .complete_when(move |view| -> BoxStream<_> {
+          Box::pin(view.map(move |_| {
+            if retry {
+              Err(ShareError::Source("retry"))
+            } else {
+              Ok(())
+            }
+          }))
+        });
+        let repeated = if retry {
+          source.retry(1, |error| matches!(error, ShareError::Source("retry")))
+        } else {
+          source.repeat(1)
+        };
+        let mut op = repeated
+          .timeout(Duration::from_secs(5), ShareError::Source("expired"))
+          .activate();
+        assert_eq!(op.next().await, Some(Ok(1)));
+        // The condition retires the first worker. Its cancellation runs
+        // after replacement, while the new worker still has no value.
+        assert!(op.next().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(cancellations.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(op.next().await, Some(Err(ShareError::Source("expired"))));
+        assert_eq!(op.next().await, None);
+        tokio::task::yield_now().await;
+        assert_eq!(cancellations.load(Ordering::SeqCst), 2);
+      }
+    }
   }
 
   #[tokio::test(start_paused = true)]
