@@ -1,10 +1,10 @@
 //! In-memory store of verified events, their relay sightings and current
 //! profiles.
 //!
-//! [`EventStore`] does no I/O and has one owner: callers insert through
-//! `&mut`. Each insert commits the event, its sighting and any profile change
-//! together. Only [`VerifiedEvent`]s enter, so an event that fails verification
-//! can neither be stored nor credit a relay.
+//! [`EventStore`] has one owner: callers insert through `&mut`. Inserts and
+//! reads are in-memory. Each insert commits the event, its sighting and any
+//! profile change together. Only [`VerifiedEvent`]s enter, so an event that
+//! fails verification can neither be stored nor credit a relay.
 //!
 //! Local observation starts no relay work. [`EventStore::watch_profile`]
 //! coalesces to an author's current profile. [`EventStore::changes`] delivers
@@ -13,6 +13,12 @@
 //! that feed and traverse [`EventStore::entries`] under one uninterrupted store
 //! borrow to capture a matching retained-state snapshot without a gap.
 //! Inserts publish without blocking or calling back into caller code.
+
+#[cfg(unix)]
+#[path = "store/checkpoint.rs"]
+mod checkpoint;
+#[cfg(unix)]
+pub use checkpoint::CheckpointError;
 
 #[path = "store/timeline.rs"]
 mod timeline;
@@ -449,8 +455,8 @@ impl EventStore {
   /// [`profile`](Self::profile) under one uninterrupted store borrow. With an
   /// external mutex, keep the same guard throughout registration and traversal;
   /// copy the snapshot if needed, then release the guard before awaiting.
-  /// Repeat recovery on renewed lag. This rebuilds retained state, not private
-  /// rank memory, insertion age or active interests needed for restart parity.
+  /// Repeat recovery on renewed lag. This rebuilds retained state. Restart
+  /// also needs private rank memory and insertion age.
   pub fn changes(&self) -> (u64, BoxStream<Result<StoreChange, StreamError>>) {
     (self.revision, self.changes.subscribe())
   }

@@ -23,7 +23,7 @@ dev/behavior/check --json
 
 `--case` selects one exact ID. Blank or unknown IDs fail. Omit it for the full selection. `--list` and `--gaps` run no tests. Both accept `--case`. The gaps filter includes Rust gaps, pending requirements, external cases and exclusions. Other known IDs yield an empty list and exit zero.
 
-- `dev/behavior/requirements.json` names exact native Cargo tests and gives replay guidance for other cases. Native replay uses Cargo and skips Node and reference validation. Most [profile process cases](#profile-cli-processes) need loopback access. `app-ctrl-c` also requires Unix and an external `kill`.
+- `dev/behavior/requirements.json` names exact native Cargo tests and gives replay guidance for other cases. Native replay uses Cargo and skips Node and reference validation. Most [profile process cases](#profile-cli-processes) need loopback access. `app-ctrl-c` also requires Unix and an external `kill`. `required-persistent-store` exercises a [local Unix checkpoint](ARCHITECTURE.md#local-restart-checkpoints) on a filesystem with hard links and directory sync.
 - `external` means the owning application runs the acceptance test. Follow its `next` guidance and record the exact client and SDK revisions with the result. Individual replay of external, pending or excluded IDs exits 1 without launching tests. The SDK runner never launches those clients or imports their results.
 - `dev/behavior/reference/cases.json` holds literal `ts` expectations and, for parity and deviation, `rust` expectations. Selecting one reference result runs the entire TS reference suite. Parity and deviation also run every paired Rust case through Cargo. Another case can therefore fail the replay. A gap can exit zero with TS evidence alone.
 

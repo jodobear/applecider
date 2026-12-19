@@ -26,6 +26,14 @@ Store mutations have one `&mut` owner. Published changes describe retained state
 
 Inactive profile-watch senders are reclaimed during valid watch registrations, plus existing profile-change/eviction cleanup. Registration sweeps preserve live siblings and compact the registry after population collapse. With `L` live authors after a sweep, the next sweep follows at most `max(L, 64)` valid registrations; registry removals shorten this delay. Dropping alone schedules no work. Active watches have no fixed limit, and this entry-count policy promises no total-byte bound. Local watches own no relay demand.
 
+### Local restart checkpoints
+
+On Unix, [`EventStore::save_checkpoint`](../src/store/checkpoint.rs) saves a store with closed readers to a fresh path. [`EventStore::load_checkpoint`](../src/store/checkpoint.rs) re-verifies retained events and restores admission order, event capacity, revision, exact-ID sightings, current slots and cutoff order. Restore rebuilds query indexes and starts with fresh readers and the default change buffer. The [restart tests](../tests/store_checkpoint.rs) include the two Carol histories at the same public revision.
+
+Both calls take an encoded byte limit. Use a private, trusted directory on a local filesystem that supports file and directory sync and hard links. The writer syncs the complete staging file, links it to the new destination and syncs the directory. Success covers the saved state. After interruption, a staging file may remain. After a finalization error, the new destination may be visible with durability unconfirmed. Keep the previous successful generation until the next save succeeds.
+
+Use only files produced by the checkpoint writer. The encoding is private. Restore checks structural invariants and uses the normal event decoder, which ignores unknown event extensions. It cannot establish that every combination of metadata arose from a real insertion history. The file contains event bodies and sightings. Nostr signatures verify event fields. Trust in sightings and admission metadata comes from the local writer and directory. The checkpoint grants no relay or signing authority and starts no requests.
+
 ### Operation flow
 
 1. Construct spec. No activation. `.activate()` creates unpolled operation.

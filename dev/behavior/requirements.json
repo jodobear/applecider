@@ -235,8 +235,9 @@
   {
     "id": "required-persistent-store",
     "phase": "later",
-    "behavior": "Persistent store preserves retained events and rank memory across restart.",
-    "kind": "pending",
-    "next": "Choose a persistence contract. Replay the same next insert after restart and compare admission, winner, revision and retained rows, including hidden rank cutoffs."
+    "behavior": "A Unix checkpoint preserves retained events and hidden rank changes across restart, even when the public revision stayed fixed.",
+    "kind": "native",
+    "suite": "store_checkpoint",
+    "test": "restart_preserves_rank_changes_without_a_revision"
   }
 ]
