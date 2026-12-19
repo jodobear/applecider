@@ -91,6 +91,8 @@ Before merging a relevant SDK change, run the affected application's committed t
 
 Use the application's documented checks and `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA`. Verify Cargo selected the candidate, keep the app pin intact and fail empty selections. Record both revisions, counts, failures and skipped cases. Publish only non-sensitive summaries. A missing run stays unverified. For a planned break, preserve the before result and replay the reviewed caller migration against the candidate.
 
+For a separate host or terminal driver, bind the executable to the tested source and SDK revision. Record which checks used each binary. A backend replay alone cannot establish window contents, keyboard interaction or process cleanup on a desktop.
+
 ## Concurrent reads
 
 Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
