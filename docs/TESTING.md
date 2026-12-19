@@ -23,7 +23,7 @@ dev/behavior/check --json
 
 `--case` selects one exact ID. Blank or unknown IDs fail. Omit it for the full selection. `--list` and `--gaps` run no tests. Both accept `--case`. The gaps filter includes Rust gaps, pending requirements and exclusions. Other known IDs yield an empty list and exit zero.
 
-- `dev/behavior/requirements.json` names exact native Cargo tests and gives next steps for pending and out-of-scope cases. Native replay needs a Rust toolchain with Cargo. It skips reference validation and runs without Node. Pending and excluded IDs fail individual replay without launching tests.
+- `dev/behavior/requirements.json` names exact native Cargo tests and gives next steps for pending and out-of-scope cases. Native replay uses Cargo and skips Node and reference validation. Most [profile process cases](#profile-cli-processes) need loopback access. `app-ctrl-c` also requires Unix and an external `kill`. Pending and excluded IDs fail individual replay without launching tests.
 - `dev/behavior/reference/cases.json` holds literal `ts` expectations and, for parity and deviation, `rust` expectations. Selecting one reference result runs the entire TS reference suite. Parity and deviation also run every paired Rust case through Cargo. Another case can therefore fail the replay. A gap can exit zero with TS evidence alone.
 
 TS execution needs Bash, Node 26, npm, tar and sha256sum. For the source archive, use curl or set `APPLESAUCE_ARCHIVE` to an absolute cached path. The runner checks the pinned digest and installs locked npm dependencies with install scripts disabled. A populated npm cache supports `npm_config_offline=true`.
