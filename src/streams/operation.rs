@@ -24,15 +24,19 @@ pub(crate) enum Step<T> {
   Watching(T, Arc<dyn SourceStatus>),
   Last(T),
   // No further items, but a tap still needs to distinguish EOF from drop.
-  Finishing(T),
+  Finishing(T, Option<Arc<dyn SourceStatus>>),
 }
 
 impl<T> Step<T> {
   pub(super) fn into_value(self) -> T {
+    self.into_parts().0
+  }
+
+  pub(crate) fn into_parts(self) -> (T, Option<Arc<dyn SourceStatus>>) {
     match self {
-      Self::More(value) | Self::Watching(value, _) | Self::Last(value) | Self::Finishing(value) => {
-        value
-      }
+      Self::More(value) | Self::Last(value) => (value, None),
+      Self::Watching(value, source) => (value, Some(source)),
+      Self::Finishing(value, source) => (value, source),
     }
   }
 }
@@ -321,8 +325,15 @@ impl<T, E, L> Operation<T, E, L> {
     if self.is_terminated() {
       Step::Last(item)
     } else if self.has_final_item() {
-      Step::Finishing(item)
-    } else if let Some(source) = self.source_status() {
+      Step::Finishing(item, self.source_status().cloned())
+    } else {
+      self.more_step(item)
+    }
+  }
+
+  // Repeat changes whether this delivery ends demand, never its dependencies.
+  pub(super) fn more_step<U>(&self, item: U) -> Step<U> {
+    if let Some(source) = self.source_status() {
       Step::Watching(item, Arc::clone(source))
     } else {
       Step::More(item)
@@ -361,7 +372,8 @@ impl<T, E, L> Stream for Operation<T, E, L> {
           source,
           ..
         } => match stream.poll_next(cx) {
-          Poll::Ready(Some(Step::Finishing(item))) => {
+          Poll::Ready(Some(Step::Finishing(item, status))) => {
+            *source = status;
             *finishing = true;
             return Poll::Ready(Some(item));
           }

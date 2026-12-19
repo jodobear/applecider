@@ -93,11 +93,11 @@ where
           Left(None) => completion_open = false,
           Right(Some(Ok(Step::More(value)))) => {
             downstream_has_progressed = true;
-            yield Step::More(Ok(value));
+            yield Step::Watching(Ok(value), downstream.status(None));
           }
           Right(Some(Ok(Step::Watching(value, status)))) => {
             downstream_has_progressed = true;
-            yield Step::Watching(Ok(value), status);
+            yield Step::Watching(Ok(value), downstream.status(Some(status)));
           }
           Right(last) => break last,
         }
@@ -112,7 +112,10 @@ where
         None if !closed => return,
         // Deliver the final value now. A tap can still panic in its EOF
         // callback, so check the task before repeat can restart.
-        Some(Ok(step)) => yield Step::Finishing(Ok(step.into_value())),
+        Some(Ok(step)) => {
+          let (value, source) = step.into_parts();
+          yield Step::Finishing(Ok(value), Some(downstream.status(source)));
+        }
         None => {}
       }
       downstream.join().await;
@@ -341,7 +344,7 @@ where
           if remaining == 0 || !child.has_final_item() {
             yield child.forward_step(item);
           } else {
-            yield Step::More(item);
+            yield child.more_step(item);
           }
         }
         if remaining == 0 {
@@ -385,7 +388,7 @@ where
     let values = stream! {
       while let Some(value) = tapped.next().await {
         if tapped.source.has_final_item() {
-          yield Step::Finishing(value);
+          yield Step::Finishing(value, tapped.source.source_status().cloned());
         } else {
           yield tapped.source.forward_step(value);
         }

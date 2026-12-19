@@ -909,7 +909,7 @@ pub type WebSocketRelayGroup = RelayGroup<WebSocketRelayFactory>;
 /// pool without sharing request, subscription, or publish demand.
 pub struct DynamicRelayGroup<F: RelayFactory, M> {
   pool: RelayPool<F>,
-  membership: Shared<Vec<RelayIdentity>, M>,
+  membership: Shared<Step<Vec<RelayIdentity>>, M>,
   config: GroupConfig,
 }
 
@@ -945,7 +945,13 @@ where
   {
     let source = membership.clone();
     let shared = Shared::new(
-      move || Box::pin(source.activate()),
+      move || {
+        Box::pin(
+          source
+            .activate()
+            .deliveries(|child, item| item.map(|value| child.forward_step(value))),
+        )
+      },
       ShareConfig::new(config.membership_capacity.get())
         .with_replay_latest()
         .with_error_reset(ResetPolicy::Immediate)
@@ -1120,6 +1126,7 @@ where
         let mut merged = TaggedMerge::new();
         let mut current = BTreeSet::new();
         let mut membership_open = true;
+        let mut dependency = None;
         loop {
           if !membership_open {
             while let Some(item) = next_relay(&mut merged).await {
@@ -1137,7 +1144,7 @@ where
               member = membership.next() => member,
               item = next_relay(&mut merged) => {
                 if let Some(item) = item {
-                  yield Step::Watching(Ok(GroupItem::Relay(item)), membership.source_status());
+                  yield Step::Watching(Ok(GroupItem::Relay(item)), membership.source_status(dependency.clone()));
                 }
                 continue;
               }
@@ -1145,6 +1152,9 @@ where
           };
           match update {
             Some(Ok(next)) => {
+              // The membership task may still be unwinding a failed observer.
+              let (next, source) = next.into_parts();
+              dependency = source;
               let next = next.into_iter().collect::<BTreeSet<_>>();
               if next.len() > capacity.get() {
                 yield Step::Last(Err(GroupOperationError::TooManyMembers { capacity: capacity.get(), actual: next.len() }));

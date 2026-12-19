@@ -2263,12 +2263,102 @@ fn members(closed: bool) -> applecider::streams::OperationSpec<Vec<RelayIdentity
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeat_checks_observer_failure_after_ack() {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+  for fail in [false, true] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (socket, driver) = managed_socket_with_connector(
+        "wss://example.test",
+        ConnectionConfig::default(),
+        Arc::new(Script {
+          delay: Duration::ZERO,
+          reply: Reply::AcceptedPublish,
+          commands: Some(commands.clone()),
+        }),
+      )
+      .unwrap();
+      let driver = tokio::spawn(driver);
+      let relay = Relay::new(Nip01Codec::new(socket.clone()));
+      let calls = Arc::new(AtomicUsize::new(0));
+      let retries = calls.clone();
+      let done = Arc::new(AtomicUsize::new(0));
+      let hits = done.clone();
+      let mut op = relay
+        .publish_attempt(event())
+        .tap(
+          |_| {},
+          move || {
+            if hits.fetch_add(1, SeqCst) == 0 && fail {
+              panic!("first EOF");
+            }
+          },
+          || {},
+        )
+        .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+        .repeat(1)
+        .timeout(
+          LIMIT,
+          ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+        )
+        .retry(1, move |error| {
+          calls.fetch_add(1, SeqCst);
+          matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+        })
+        .activate();
+      assert!(
+        timeout(LIMIT, op.next())
+          .await
+          .unwrap()
+          .unwrap()
+          .unwrap()
+          .accepted
+      );
+      assert_eq!(done.load(SeqCst), 1);
+
+      let result = timeout(
+        3 * LIMIT,
+        tokio::spawn(async move { resume.next(&mut op).await }),
+      )
+      .await
+      .unwrap();
+      socket.shutdown();
+      driver.await.unwrap().unwrap();
+      let count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c[0] == "EVENT")
+        .count();
+      let observed = (count, retries.load(SeqCst));
+      if fail {
+        assert_eq!(observed, (1, 0), "{resume:?} {result:?}");
+        assert_eq!(
+          result.unwrap_err().into_panic().downcast_ref::<&str>(),
+          Some(&"first EOF")
+        );
+        assert_eq!(done.load(SeqCst), 1);
+      } else {
+        // A healthy repeat is unfinished. Only a real deadline may invoke retry.
+        assert_eq!(
+          observed,
+          (2, usize::from(!matches!(resume, Resume::Immediate))),
+          "{resume:?}"
+        );
+        assert!(result.unwrap().unwrap().unwrap().accepted);
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn membership_task_failure_after_ack_cannot_republish() {
   use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError};
   use applecider::streams::OperationSpec;
   use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-  for observed in [false, true] {
+  for (observed, fail_publication) in [(false, false), (true, false), (true, true)] {
     for resume in Resume::ALL {
       let commands = Arc::new(Mutex::new(Vec::new()));
       let (pool, driver) = RelayPool::new(
@@ -2292,17 +2382,36 @@ async fn membership_task_failure_after_ack_cannot_republish() {
           }),
         ))
       })
-      .tap(|_| {}, || panic!("membership EOF panic"), || {})
+      .tap(
+        |_| {},
+        move || {
+          if !fail_publication {
+            panic!("membership EOF panic")
+          }
+        },
+        || {},
+      )
       .complete_when(|_| futures_util::stream::pending::<Result<(), _>>());
       let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
       let calls = Arc::new(AtomicUsize::new(0));
       let retries = calls.clone();
       let publication = group.publish(event());
+      let ended = Arc::new(tokio::sync::Notify::new());
+      let signal = ended.clone();
       let mut op: applecider::streams::BoxStream<bool> = if observed {
         use applecider::streams::ShareError;
         Box::pin(
           publication
-            .tap(|_| {}, || {}, || {})
+            .tap(
+              |_| {},
+              move || {
+                if fail_publication {
+                  signal.notify_one();
+                  panic!("publication EOF panic")
+                }
+              },
+              || {},
+            )
             .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
             .timeout(
               LIMIT,
@@ -2332,8 +2441,12 @@ async fn membership_task_failure_after_ack_cannot_republish() {
       };
       assert_eq!(op.next().await, Some(true));
       finish.notify_one();
-      // Let both source tasks exit before crossing the deadline.
-      tokio::time::sleep(Duration::from_millis(1)).await;
+      if fail_publication {
+        timeout(LIMIT, ended.notified()).await.unwrap();
+      } else {
+        // Drain both source tasks before crossing the deadline.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+      }
       let result = timeout(
         3 * LIMIT,
         tokio::spawn(async move { resume.next(&mut op).await }),
@@ -2351,14 +2464,114 @@ async fn membership_task_failure_after_ack_cannot_republish() {
       assert_eq!(
         (writes, calls.load(SeqCst)),
         (1, 0),
-        "observed={observed} {resume:?} {result:?}"
+        "observed={observed} fail_publication={fail_publication} {resume:?} {result:?}"
       );
       assert_eq!(
         result.unwrap_err().into_panic().downcast_ref::<&str>(),
-        Some(&"shared source task exited without a terminal result")
+        Some(if fail_publication {
+          &"publication EOF panic"
+        } else {
+          &"shared source task exited without a terminal result"
+        })
       );
     }
   }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ack_deadline_during_membership_unwind_cannot_retry() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError};
+  use applecider::streams::OperationSpec;
+  use std::sync::{
+    atomic::{AtomicUsize, Ordering::SeqCst},
+    mpsc,
+  };
+
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (pool, driver) = RelayPool::new(
+    CountingFactory {
+      reply: Reply::AcceptedPublish,
+      commands: commands.clone(),
+    },
+    PoolConfig::default().with_operation_capacity(1),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let finish = Arc::new(tokio::sync::Notify::new());
+  let release = finish.clone();
+  let (entered, unwinding) = mpsc::channel();
+  let (resume, wait) = mpsc::channel();
+  let wait = Mutex::new(wait);
+  let membership = OperationSpec::<_, (), ()>::new(move || {
+    let end = release.clone();
+    Ok((
+      (),
+      Box::pin(async_stream::stream! {
+        yield Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()]);
+        end.notified().await;
+      }),
+    ))
+  })
+  .tap(|_| {}, || panic!("membership EOF panic"), || {})
+  .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+  .tap(
+    |_| {},
+    || {},
+    move || {
+      // Freeze the shared task between joining the failed observer and recording
+      // its own failure. Never panic in this callback during unwinding.
+      if std::thread::panicking() {
+        let _ = entered.send(());
+        let _ = wait.lock().unwrap().recv_timeout(4 * LIMIT);
+      }
+    },
+  );
+  let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let mut op = group
+    .publish(event())
+    .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+    .retry(1, move |_| {
+      retries.fetch_add(1, SeqCst);
+      true
+    })
+    .activate();
+  assert!(
+    timeout(LIMIT, op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap()
+      .outcome
+      .unwrap()
+      .accepted
+  );
+  finish.notify_one();
+  unwinding.recv_timeout(LIMIT).unwrap();
+  // The test thread owns downstream. Cross the deadline with the worker gated.
+  std::thread::sleep(LIMIT);
+  let result = std::panic::AssertUnwindSafe(op.next())
+    .catch_unwind()
+    .now_or_never();
+  resume.send(()).unwrap();
+  drop(op);
+  pool.shutdown();
+  timeout(LIMIT, driver).await.unwrap().unwrap().unwrap();
+  assert_eq!(calls.load(SeqCst), 0);
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|cmd| cmd[0] == "EVENT")
+      .count(),
+    1
+  );
+  assert_eq!(
+    result.unwrap().unwrap_err().downcast_ref::<&str>(),
+    Some(&"shared source task exited without a terminal result")
+  );
 }
 
 #[tokio::test(start_paused = true)]

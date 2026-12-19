@@ -2,7 +2,7 @@
 
 use super::{BoxStream, Capacity, CapacityError, Source, Step};
 use futures_util::future::{AbortHandle, Abortable, BoxFuture};
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -393,12 +393,89 @@ enum View<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   Observer(ViewState<Step<T>, E>),
 }
 
+// The downstream join and a deadline further out can observe the same exit.
+// Take the result once, releasing the lock before resuming a user panic.
+struct ObservationTask(Mutex<ObservationState>);
+
+enum ObservationState {
+  Running(tokio::task::JoinHandle<()>),
+  Complete,
+  Failed,
+}
+
+impl ObservationTask {
+  fn is_finished(&self) -> bool {
+    match &*self.0.lock().expect("observation poisoned") {
+      ObservationState::Running(task) => task.is_finished(),
+      _ => true,
+    }
+  }
+
+  fn poll_join(&self, cx: &mut Context<'_>) -> Poll<()> {
+    let result = {
+      let mut state = self.0.lock().expect("observation poisoned");
+      match &mut *state {
+        ObservationState::Complete => return Poll::Ready(()),
+        ObservationState::Failed => {
+          drop(state);
+          source_aborted()
+        }
+        ObservationState::Running(task) => {
+          let result = std::task::ready!(Pin::new(task).poll(cx));
+          // An outer deadline may check again while the first observer unwinds.
+          *state = if result.is_ok() {
+            ObservationState::Complete
+          } else {
+            ObservationState::Failed
+          };
+          result
+        }
+      }
+    };
+    if let Err(error) = result {
+      if error.is_panic() {
+        std::panic::resume_unwind(error.into_panic());
+      }
+      panic!("complete_when source runtime shut down");
+    }
+    Poll::Ready(())
+  }
+}
+
+impl SourceStatus for ObservationTask {
+  fn check(&self) {
+    if self.is_finished() {
+      // A depleted cooperative budget must not hide a completed join.
+      tokio::task::unconstrained(std::future::poll_fn(|cx| self.poll_join(cx)))
+        .now_or_never()
+        .expect("finished observation must be ready");
+    }
+  }
+}
+
+fn with_dependency(
+  status: Arc<dyn SourceStatus>,
+  dependency: Option<Arc<dyn SourceStatus>>,
+) -> Arc<dyn SourceStatus> {
+  match dependency {
+    Some(inner) => Arc::new((status, inner)),
+    None => status,
+  }
+}
+
+impl SourceStatus for (Arc<dyn SourceStatus>, Arc<dyn SourceStatus>) {
+  fn check(&self) {
+    self.0.check();
+    self.1.check();
+  }
+}
+
 // Only downstream owns the task. Even an escaped observer has no factory or
 // lease. The weak sender distinguishes an early signal from a closed source.
 pub(super) struct Observation<T, E> {
   view: ViewState<Step<T>, E>,
   sender: broadcast::WeakSender<Step<T>>,
-  task: tokio::task::JoinHandle<()>,
+  task: Arc<ObservationTask>,
   cancel: AbortHandle,
 }
 
@@ -418,13 +495,12 @@ impl<T: Clone + Send + 'static, E: Clone> Observation<T, E> {
     self.sender.strong_count() == 0 || self.task.is_finished()
   }
 
-  pub(super) async fn join(mut self) {
-    if let Err(error) = (&mut self.task).await {
-      if error.is_panic() {
-        std::panic::resume_unwind(error.into_panic());
-      }
-      panic!("complete_when source runtime shut down");
-    }
+  pub(super) fn status(&self, source: Option<Arc<dyn SourceStatus>>) -> Arc<dyn SourceStatus> {
+    with_dependency(self.task.clone(), source)
+  }
+
+  pub(super) async fn join(self) {
+    std::future::poll_fn(|cx| self.task.poll_join(cx)).await
   }
 }
 
@@ -472,7 +548,7 @@ where
     Observation {
       view,
       sender: weak,
-      task,
+      task: Arc::new(ObservationTask(Mutex::new(ObservationState::Running(task)))),
       cancel,
     },
     completion,
@@ -482,7 +558,10 @@ where
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> SharedView<T, E> {
   // Only native relay groups consume this status.
   #[cfg(not(target_family = "wasm"))]
-  pub(crate) fn source_status(&self) -> Arc<dyn SourceStatus> {
+  pub(crate) fn source_status(
+    &self,
+    dependency: Option<Arc<dyn SourceStatus>>,
+  ) -> Arc<dyn SourceStatus> {
     let View::Direct(Subscription {
       state: ViewState::Live { terminal, .. },
       ..
@@ -490,7 +569,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> SharedView<T, E> {
     else {
       panic!("only an attached shared view has a source task");
     };
-    terminal.clone()
+    with_dependency(terminal.clone(), dependency)
   }
 }
 
@@ -856,6 +935,33 @@ mod tests {
   use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[tokio::test]
+  async fn observation_failure_remains_visible_during_outer_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for check_first in [false, true] {
+      let source = stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<super::Step<u8>, ()>>> { panic!("inner source") },
+      );
+      let (downstream, _) = super::observe(source, |_| ());
+      let status = downstream.status(None);
+      tokio::task::yield_now().await;
+      assert!(downstream.is_ending());
+      let check = || catch_unwind(AssertUnwindSafe(|| status.check())).unwrap_err();
+      if check_first {
+        assert_eq!(check().downcast_ref::<&str>(), Some(&"inner source"));
+      }
+      let panic = AssertUnwindSafe(downstream.join())
+        .catch_unwind()
+        .await
+        .unwrap_err();
+      if !check_first {
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"inner source"));
+      }
+      // The outer task may still be dropping user callbacks after this join.
+      check();
+    }
+  }
 
   #[tokio::test]
   async fn complete_when_subscribing_observer_cannot_mask_task_exit() {
