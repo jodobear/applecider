@@ -1329,6 +1329,68 @@ fn request_cleanup<S: TypedRelaySocket>(socket: S, id: String) -> SendCleanup {
   })
 }
 
+// Compile as downstream callers. One forbidden use per example so a missing
+// name cannot hide another that became public.
+#[cfg(doctest)]
+mod session_api {
+  //! Pool generations identify entries. Socket operations own their sessions.
+  //!
+  //! ```
+  //! use applecider::relay::{ParentSignal, PooledRelay, RawRelaySocket, TypedRelaySocket};
+  //! use applecider::transport::{ConnectionState, connection};
+  //!
+  //! fn check<P: ParentSignal, R: RawRelaySocket, T: TypedRelaySocket>(
+  //!     parent: &P, relay: &PooledRelay<T>,
+  //! ) {
+  //!     let _: bool = parent.disconnected();
+  //!     let _: u64 = relay.generation();
+  //!     let _ = (R::send_frame, T::send_req, T::send_event);
+  //! }
+  //! let state: connection::ConnectionState = ConnectionState::Open;
+  //! assert!(state.is_open());
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<P: applecider::relay::ParentSignal>() { let _ = P::open_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<P: applecider::relay::ParentSignal>() { let _ = P::disconnected_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<R: applecider::relay::RawRelaySocket>() { let _ = R::events_with_open_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<R: applecider::relay::RawRelaySocket>() { let _ = R::send_at_epoch; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<T: applecider::relay::TypedRelaySocket>() { let _ = T::relay_events_with_open_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<T: applecider::relay::TypedRelaySocket>() { let _ = T::send_req_for_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! fn check<T: applecider::relay::TypedRelaySocket>() { let _ = T::send_event_for_generation; }
+  //! ```
+  //!
+  //! ```compile_fail
+  //! let _ = applecider::transport::ConnectionState::Open.session_id();
+  //! ```
+  //!
+  //! ```compile_fail
+  //! type Id = applecider::transport::connection::SessionId;
+  //! ```
+  //!
+  //! ```compile_fail
+  //! type Id = applecider::transport::SessionId;
+  //! ```
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -2862,32 +2924,16 @@ mod tests {
   }
 
   #[test]
-  fn production_public_surface_has_no_lifecycle_correlation_identifiers() {
+  fn core_tests_have_no_always_false_cfg_gates() {
     for (name, source) in [
       ("relay", include_str!("protocol.rs")),
       ("transport", include_str!("../transport/connection.rs")),
       ("exports", include_str!("../transport/mod.rs")),
     ] {
-      let production = source.split("#[cfg(test)]").next().unwrap();
       assert!(
         !source.contains(&["#[cfg(", "any())]"].concat()),
         "always-false core test gate remains in {name}"
       );
-      for forbidden in [
-        &["Session", "Id"].concat(),
-        &["session", "_id"].concat(),
-        &["ep", "och"].concat(),
-        &["gener", "ation"].concat(),
-        &["send", "_at_"].concat(),
-        &["send_req", "_for_"].concat(),
-        &["send_event", "_for_"].concat(),
-        &["events_with", "_open_"].concat(),
-      ] {
-        assert!(
-          !production.contains(forbidden.as_str()),
-          "legacy lifecycle API remains in {name}: {forbidden}"
-        );
-      }
     }
   }
 }
