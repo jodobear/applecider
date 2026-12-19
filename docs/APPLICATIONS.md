@@ -1,27 +1,12 @@
 # Application architecture
 
-**Proposal.** Keep the verification, store and relay code. Replace how the client coordinates them. Start with two simultaneous profile views. They expose a problem that also affects a timeline loading history and two napplets sharing a host. For current guarantees see [Architecture](ARCHITECTURE.md). For product boundaries see [Product](PRODUCT.md).
-
-For the next implementation, see [concurrent reads](CONCURRENT-READS.md) and [what the experiments established](READ-EXPERIMENTS.md).
+Use [concurrent reads](CONCURRENT-READS.md#available-now) for current SDK operations. [Architecture](ARCHITECTURE.md) covers guarantees and [Product](PRODUCT.md) defines ownership.
 
 ## What broke in a second view
 
-The [profile CLI](../examples/profile/main.rs) registers a local watch before calling [`follow_into`](../src/client.rs). The watch keeps reading. Open another watch *after* the follow starts and Rust rejects the second mutable borrow (E0499). The pending future owns `&mut EventStore` even when the network is idle. A mutex held for the same duration would make the second caller wait for the first view to close.
+The [profile CLI](../examples/profile/main.rs) can open a local watch before calling [`follow_into`](../src/client.rs). During the follow, another call borrowing the same store fails with E0499. The pending future owns `&mut EventStore` even when the network is idle. Holding a mutex across that wait would block the second view.
 
-In a scratch copy, both relay loops called a synchronous insert function after matching and verification. The function borrowed one store only during insertion. The direct helpers still took `&mut EventStore`. A single-threaded test used `RefCell` to check when the borrow ended. Keep this mechanism private. The SDK should own the store and expose operations with these lifetimes.
-
-| Application call | Lifetime and effects |
-|---|---|
-| Read or observe local data | Return current value or a view with an initial value. No socket demand. |
-| Refresh | Finite operation. Return a report per requested relay. Cancellation keeps committed evidence. |
-| Follow | Hold demand until release or termination. Report relay status even while the view stays open. |
-| Close host | Stop admission, cancel owned operations, release subscriptions, await driver shutdown. |
-
-Have one driver poll independent operations. Commit each verified result, its source, index changes and revision together. Count acceptance from the insert outcome. Keep storage access synchronous between waits. Bound work per turn so a busy relay cannot starve local reads, deadlines or cancellation. Preserve [registration before send](../tests/relay_replies.rs). Keep direct library access for offline jobs.
-
-**First public test.** Reuse the [scripted profile relay](../tests/profile_trace.rs). Follow Alice on R1. After the first value, observe Bob locally and assert no new request. Refresh Bob on R1 and R2. R1 returns Bob and EOSE. R2 stays silent. During the refresh send a forged Alice followed by a valid one. Keep Bob's value and R1 sighting alongside R2's timeout. Drop Bob. Deliver another Alice at the same second with a lower ID. Alice must advance. Stop the follow.
-
-The scratch replay passed. Next run it through public handles. Add cancellation *during* Bob's refresh, two simultaneous readers of Alice, shutdown under continuous input and a slow reader. Count requests and CLOSEs. Only the last compatible reader can release shared demand. Defer sharing until separate requests pass these tests.
+The first two-view experiment borrowed the store only during verified insertion. Both relay loops could then progress while local readers stayed open. The [SDK driver](../src/sdk.rs) owns the store. Callers open local views, refresh or follow through cloned handles. The [public tests](../tests/profile_trace/sdk.rs) exercise a shared follow during partial refresh, cancellation with late frames and shutdown under load. See the [experiments](READ-EXPERIMENTS.md) for the original design tradeoffs.
 
 ## Timeline needs three answers
 
@@ -39,11 +24,11 @@ Compare Applesauce's [timeline model](https://github.com/hzrd149/applesauce/blob
 
 ## Resource limits
 
-[Profile watches](../src/store.rs) lose eviction protection when the last reader leaves. Their channels can stay in the map until that author changes again. An event limit alone cannot bound scrolling through unknown authors.
+[Profile watches](../src/store.rs) lose eviction protection when the last reader leaves. Dropping a reader runs no cleanup callback. A change to that profile, eviction or a sweep on valid registration reclaims idle channels. The [store tests](../src/store.rs) cover churn and surviving siblings.
 
-Open and immediately drop one watch for each of 10,000 distinct lowercase hex keys without inserting events. Baseline retained 10,000 entries with zero receivers. In a scratch variant, opening a watch at the sweep threshold first removed idle entries. The next threshold was `max(64, 2 × remaining entries)`. The same trace ended with 16 entries. All 20 existing store tests and this probe passed.
+In an early experiment, opening and dropping 10,000 watches left 10,000 idle entries before sweeping and 16 with a prototype sweep. The [current store](../src/store.rs) bases the next sweep on live authors and valid registrations.
 
-This experiment leaves a large map after a burst of simultaneous readers and can pause admission for a scan. Before shipping, bound active views separately, report saturation, and test reopening an author with a surviving reader. Measure tail latency and retained bytes after a burst. Compare incremental cleanup if scans delay delivery. Keep watched winners protected.
+An event limit cannot bound active views. Hosts still need to limit concurrent readers and measure registration latency and retained bytes after a burst.
 
 ## Two more application tests
 

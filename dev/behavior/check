@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PIN = '6642bf3925e5cfdfd4e17174c094609c3f6d2517'
 PACKAGES = ('core', 'common', 'content', 'relay', 'loaders', 'signers', 'accounts',
             'actions', 'react', 'sqlite', 'wallet', 'wallet-connect', 'extra')
+DISCOVERY_ONLY = ('pending', 'external', 'out-of-scope')
 PHASES = ('D', 'E', 'F', 'G', 'H', 'I', 'later')
 ID = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z')
 SUMMARY = re.compile(r'^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;.*$', re.M)
@@ -97,7 +98,7 @@ def requirements(root):
     for row in rows:
         require(type(row) is dict, 'requirement must be an object')
         validate_identity(row, seen)
-        require(row.get('kind') in ('native', 'pending', 'out-of-scope'), f'invalid requirement kind: {row["id"]}')
+        require(row.get('kind') in ('native', *DISCOVERY_ONLY), f'invalid requirement kind: {row["id"]}')
         keys = {'id', 'phase', 'behavior', 'kind'}
         if row['kind'] == 'native':
             keys |= {'suite', 'test'}
@@ -232,7 +233,7 @@ def report(root, args):
     if args.list or args.gaps:
         result['cases'] = [dict(r, status='not-run' if r['kind'] in ('native', 'parity', 'deviation')
                                      else 'rust-gap' if r['kind'] == 'gap' else r['kind'])
-                           for r in selected if not args.gaps or r['kind'] in ('gap', 'pending', 'out-of-scope')]
+                           for r in selected if not args.gaps or r['kind'] in ('gap', *DISCOVERY_ONLY)]
     else:
         executor = Executor(root)
         try:
@@ -248,7 +249,7 @@ def report(root, args):
                 try:
                     if row['kind'] == 'native':
                         item = executor.native(row)
-                    elif row['kind'] in ('pending', 'out-of-scope'):
+                    elif row['kind'] in DISCOVERY_ONLY:
                         item = dict(row, status=row['kind'], observation='no-evidence')
                     else:
                         item = compare(row, ts[row['id']], rust.get(row['id']))
@@ -283,8 +284,8 @@ def focus_scope(rows=None):
         yield 'parity/deviation run all TS cases and all paired Rust cases for one result.'
     if kinds is None or 'gap' in kinds:
         yield 'gap runs all TS cases only. Exit 0 still means no Rust evidence.'
-    if kinds is None or kinds & {'pending', 'out-of-scope'}:
-        yield 'pending/out-of-scope have no executable test. Selecting either exits 1.'
+    if kinds is None or kinds.intersection(DISCOVERY_ONLY):
+        yield 'pending/external/out-of-scope have no executable test here. Selecting one exits 1.'
 
 
 def main():
@@ -294,7 +295,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--list', action='store_true', help='list named cases without running tests')
-    mode.add_argument('--gaps', action='store_true', help='list Rust gaps, pending and excluded cases without running tests')
+    mode.add_argument('--gaps', action='store_true', help='list Rust gaps, pending, external and excluded cases without running tests')
     parser.add_argument('--case', metavar='ID', help='select one exact ID before listing, filtering gaps or reporting results')
     parser.add_argument('--json', action='store_true', help='emit one JSON report')
     args = parser.parse_args()

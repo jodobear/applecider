@@ -244,7 +244,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(next(r for r in result['cases'] if r['id'] == 'open')['status'], 'rust-gap')
 
     def test_focused_unexecutable_case_retains_guidance_but_exits_nonzero(self):
-        for kind in ('pending', 'out-of-scope'):
+        for kind in ('pending', 'external', 'out-of-scope'):
             with self.subTest(kind=kind):
                 row = dict(id='unimplemented', phase='G', behavior='Required caller behavior.',
                            kind=kind, next='Add executable caller regression.')
@@ -321,7 +321,8 @@ class RunnerTests(unittest.TestCase):
         pending = dict(id='durable-write', phase='G', behavior='Durable authorization.',
                        kind='pending', next='Add crash regression.')
         excluded = dict(pending, id='rendering-hooks', kind='out-of-scope')
-        self.write_requirements([self.native, pending, excluded])
+        external = dict(pending, id='client-replay', kind='external', next='Run client checks.')
+        self.write_requirements([self.native, pending, external, excluded])
         result = self.run_report(self.args(), {
             'ts': '{"shared-case":{"value":1},"ts-only":{"value":1}}',
             'rust': 'test public_observations_match_checked_expectations ... '
@@ -330,7 +331,10 @@ class RunnerTests(unittest.TestCase):
             'native-case': 'test exact_name ... ok\n'
                            'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s'})
         self.assertTrue(result['ok'])
-        self.assertEqual(result['counts'], {'passed': 2, 'rust-gap': 1, 'pending': 1, 'out-of-scope': 1})
+        self.assertEqual(result['counts'], {'passed': 2, 'rust-gap': 1, 'pending': 1,
+                                             'external': 1, 'out-of-scope': 1})
+        self.assertEqual(result['next_gaps'], ['ts-only', 'durable-write'])
+        self.assertEqual(len(result['commands']), 3)
         self.assertEqual(result['packages']['core']['exercised'], ['shared-case', 'ts-only'])
         self.assertNotIn('rust', next(r for r in result['cases'] if r['id'] == 'ts-only')['actual'])
 

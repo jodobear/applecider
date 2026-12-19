@@ -21,14 +21,15 @@ dev/behavior/check --case request-deadline
 dev/behavior/check --json
 ```
 
-`--case` selects one exact ID. Blank or unknown IDs fail. Omit it for the full selection. `--list` and `--gaps` run no tests. Both accept `--case`. The gaps filter includes Rust gaps, pending requirements and exclusions. Other known IDs yield an empty list and exit zero.
+`--case` selects one exact ID. Blank or unknown IDs fail. Omit it for the full selection. `--list` and `--gaps` run no tests. Both accept `--case`. The gaps filter includes Rust gaps, pending requirements, external cases and exclusions. Other known IDs yield an empty list and exit zero.
 
-- `dev/behavior/requirements.json` names exact native Cargo tests and gives next steps for pending and out-of-scope cases. Native replay uses Cargo and skips Node and reference validation. Most [profile process cases](#profile-cli-processes) need loopback access. `app-ctrl-c` also requires Unix and an external `kill`. Pending and excluded IDs fail individual replay without launching tests.
+- `dev/behavior/requirements.json` names exact native Cargo tests and gives replay guidance for other cases. Native replay uses Cargo and skips Node and reference validation. Most [profile process cases](#profile-cli-processes) need loopback access. `app-ctrl-c` also requires Unix and an external `kill`.
+- `external` means the owning application runs the acceptance test. Follow its `next` guidance and record the exact client and SDK revisions with the result. Individual replay of external, pending or excluded IDs exits 1 without launching tests. The SDK runner never launches those clients or imports their results.
 - `dev/behavior/reference/cases.json` holds literal `ts` expectations and, for parity and deviation, `rust` expectations. Selecting one reference result runs the entire TS reference suite. Parity and deviation also run every paired Rust case through Cargo. Another case can therefore fail the replay. A gap can exit zero with TS evidence alone.
 
 TS execution needs Bash, Node 26, npm, tar and sha256sum. For the source archive, use curl or set `APPLESAUCE_ARCHIVE` to an absolute cached path. The runner checks the pinned digest and installs locked npm dependencies with install scripts disabled. A populated npm cache supports `npm_config_offline=true`.
 
-Add `--json` to any mode. `commands` records attempts and log paths. Package counts compare reported TS observations with named cases in the loaded catalogue. When `reference_loaded` is false, package lists are empty and `next_gaps` covers requirements only. A successful full run can include Rust gaps, pending requirements and exclusions. Only `passed` rows count as passes. Check [downstream replay](#downstream-replay) for application acceptance.
+Add `--json` to any mode. `commands` records attempts and log paths. Package counts compare reported TS observations with named cases in the loaded catalogue. `next_gaps` lists Rust gaps and pending requirements. When `reference_loaded` is false, package lists are empty and only requirements contribute to `next_gaps`. Only `passed` rows count as passes. Check [downstream replay](#downstream-replay) for application acceptance.
 
 Optional `dev/behavior/reference/run --upstream-core` runs pinned upstream core self-tests only, without Rust parity evidence. [upstream-core.mjs](../dev/behavior/reference/upstream-core.mjs) owns the six observer-spy dependency exclusions and exact source/selection/result checks.
 
