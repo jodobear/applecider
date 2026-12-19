@@ -41,16 +41,7 @@ async fn invalid_subscription_ids_never_reach_managed_transport() {
 
   timeout(LIMIT, async {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply: Reply::Eose,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
     let driver = tokio::spawn(driver);
     let codec = Nip01Codec::new(socket.clone());
     for id in [String::new(), "🦀".repeat(65)] {
@@ -282,13 +273,21 @@ fn socket(delay: Duration) -> (ManagedSocket, SocketDriver) {
 }
 
 fn socket_with_reply(delay: Duration, reply: Reply) -> (ManagedSocket, SocketDriver) {
+  scripted_socket(delay, reply, None)
+}
+
+fn scripted_socket(
+  delay: Duration,
+  reply: Reply,
+  commands: Option<Arc<Mutex<Vec<Value>>>>,
+) -> (ManagedSocket, SocketDriver) {
   managed_socket_with_connector(
     "wss://example.test",
     ConnectionConfig::default(),
     Arc::new(Script {
       delay,
       reply,
-      commands: None,
+      commands,
     }),
   )
   .unwrap()
@@ -506,16 +505,7 @@ async fn codec_validates_selectors_before_send_and_preserves_compatible_wire_fil
     streams::SendCleanup,
   };
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let mut observer = socket.subscribe();
   observer.wait_open().await.unwrap();
@@ -992,16 +982,7 @@ async fn pooled_terminal_reply(reply: Reply) {
 async fn drop_after_peer_reply_closes_only_own_request() {
   for mode in 0..3 {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply: Reply::Eose,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
     let driver = tokio::spawn(driver);
     let mut observer = socket.subscribe();
     observer.wait_open().await.unwrap();
@@ -1068,16 +1049,7 @@ async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_sile
   use applecider::transport::ConnectionState;
 
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, mut driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: 2 * LIMIT,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, mut driver) = scripted_socket(2 * LIMIT, Reply::Eose, Some(commands.clone()));
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let unpolled = relay.request(vec![Filter::default()]).activate();
   assert!((&mut driver).now_or_never().is_none());
@@ -1216,16 +1188,7 @@ async fn pooled_cancellation_closes_only_cancelled_subscription() {
 #[tokio::test(start_paused = true)]
 async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let mut observer = socket.subscribe();
   observer.wait_open().await.unwrap();
@@ -1264,16 +1227,7 @@ async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
 #[tokio::test(start_paused = true)]
 async fn failed_flush_after_event_is_indeterminate() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::FailFlush,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::FailFlush, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let result = relay.publish_attempt(event()).activate().next().await;
@@ -1297,16 +1251,7 @@ async fn failed_flush_after_event_is_indeterminate() {
 #[tokio::test(start_paused = true)]
 async fn readiness_failure_before_event_is_admission() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::FailReady,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::FailReady, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let result = relay.publish_attempt(event()).activate().next().await;
@@ -1465,16 +1410,7 @@ async fn completion_reply(reply: Reply, delayed: bool, path: Path) {
     pool.shutdown();
     driver.await.unwrap().unwrap();
   } else {
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
     let driver = tokio::spawn(driver);
     let lease = socket.lease();
     lease.wait_open().await.unwrap();
@@ -1684,16 +1620,7 @@ async fn completion_unfinished_event_still_times_out() {
 #[tokio::test(start_paused = true)]
 async fn completion_genuine_timeout_retry_sends_two_events() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: 2 * LIMIT,
-      reply: Reply::AcceptedPublish,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(2 * LIMIT, Reply::AcceptedPublish, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let lease = socket.lease();
   lease.wait_open().await.unwrap();
@@ -1758,16 +1685,11 @@ async fn completion_terminal_error_delayed_eof() {
 #[tokio::test(start_paused = true)]
 async fn explicit_retry_after_silence_accepts_second_ack_once() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::AckSecondPublish,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(
+    Duration::ZERO,
+    Reply::AckSecondPublish,
+    Some(commands.clone()),
+  );
   let driver = tokio::spawn(driver);
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let mut op = relay
@@ -1823,16 +1745,7 @@ async fn wrapped_ack_cannot_trigger_timeout_retry() {
       "drop",
     ] {
       let commands = Arc::new(Mutex::new(Vec::new()));
-      let (socket, driver) = managed_socket_with_connector(
-        "wss://example.test",
-        ConnectionConfig::default(),
-        Arc::new(Script {
-          delay: Duration::ZERO,
-          reply,
-          commands: Some(commands.clone()),
-        }),
-      )
-      .unwrap();
+      let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
       let driver = tokio::spawn(driver);
       let relay = Relay::new(Nip01Codec::new(socket.clone()));
       let callbacks = Arc::new(Mutex::new(Vec::new()));
@@ -2015,16 +1928,7 @@ async fn retained_condition_cannot_publish_after_ack_or_cancellation() {
     for cancel in [false, true] {
       for attach_early in [false, true] {
         let commands = Arc::new(Mutex::new(Vec::new()));
-        let (socket, driver) = managed_socket_with_connector(
-          "wss://example.test",
-          ConnectionConfig::default(),
-          Arc::new(Script {
-            delay: Duration::ZERO,
-            reply,
-            commands: Some(commands.clone()),
-          }),
-        )
-        .unwrap();
+        let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
         let driver = tokio::spawn(driver);
         let relay = Relay::new(Nip01Codec::new(socket.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2081,16 +1985,11 @@ async fn observed_publication_repeats_only_after_successful_callbacks() {
 
   for fail in ["never", "ack", "complete"] {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply: Reply::AcceptedPublish,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(
+      Duration::ZERO,
+      Reply::AcceptedPublish,
+      Some(commands.clone()),
+    );
     let driver = tokio::spawn(driver);
     let relay = Relay::new(Nip01Codec::new(socket.clone()));
     let starts = Arc::new(AtomicUsize::new(0));
@@ -2159,16 +2058,7 @@ async fn observed_publication_never_retries_after_last_ack() {
     for condition in ["empty", "pending", "observe", "signal", "unfinished"] {
       for resume in Resume::ALL {
         let commands = Arc::new(Mutex::new(Vec::new()));
-        let (socket, driver) = managed_socket_with_connector(
-          "wss://example.test",
-          ConnectionConfig::default(),
-          Arc::new(Script {
-            delay: Duration::ZERO,
-            reply,
-            commands: Some(commands.clone()),
-          }),
-        )
-        .unwrap();
+        let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
         let driver = tokio::spawn(driver);
         let relay = Relay::new(Nip01Codec::new(socket.clone()));
         let attempt = relay.publish_attempt(event());
@@ -2269,16 +2159,11 @@ async fn repeat_checks_observer_failure_after_ack() {
   for fail in [false, true] {
     for resume in Resume::ALL {
       let commands = Arc::new(Mutex::new(Vec::new()));
-      let (socket, driver) = managed_socket_with_connector(
-        "wss://example.test",
-        ConnectionConfig::default(),
-        Arc::new(Script {
-          delay: Duration::ZERO,
-          reply: Reply::AcceptedPublish,
-          commands: Some(commands.clone()),
-        }),
-      )
-      .unwrap();
+      let (socket, driver) = scripted_socket(
+        Duration::ZERO,
+        Reply::AcceptedPublish,
+        Some(commands.clone()),
+      );
       let driver = tokio::spawn(driver);
       let relay = Relay::new(Nip01Codec::new(socket.clone()));
       let calls = Arc::new(AtomicUsize::new(0));

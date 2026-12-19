@@ -549,27 +549,13 @@ fn request_child<S: TypedRelaySocket>(
 ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
   // Observe loss before any configured retry can hide it. Preserve the caller's
   // retry budget and the pool's existing policy for other relay failures.
-  let request = relay
+  relay
     .clone()
     .with_retry_attempts(0)
     .request(filters)
     .retry(relay.retry_attempts(), |error| {
       matches!(error, PooledRelayError::Relay(_)) && !pooled_request_error_is_lag(error)
-    });
-  OperationSpec::new(move || {
-    let mut values = Box::pin(request.clone().activate());
-    let output = stream! {
-      while let Some(item) = values.next().await {
-        if item.as_ref().err().is_some_and(pooled_request_error_is_lag) {
-          drop(values);
-          yield item;
-          return;
-        }
-        yield item;
-      }
-    };
-    Ok(((), Box::pin(output)))
-  })
+    })
 }
 
 /// Returns the default condition: first EOSE followed by the configured grace.
