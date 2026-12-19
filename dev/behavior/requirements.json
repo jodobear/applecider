@@ -187,8 +187,8 @@
     "id": "required-live-feed-scale",
     "phase": "E",
     "behavior": "Comparable live feed latency, queue delay, memory and verification cost at all roadmap scales.",
-    "kind": "pending",
-    "next": "Use the dense and sparse runs at 512, 8192 and 65536 as baselines. Pair queue delay and verified events per second with p95, peak bytes, requests and verification counts on matching deliveries in both TS modes."
+    "kind": "external",
+    "next": "Follow Timeline docs/live-cost-replay.md. Check diagnostic coverage for all 12 combinations of dense or sparse, 512, 8192 or 65536, and JS or full WASM. Match deliveries, visible p95, offer-to-verifier delay, verified events per second, peak bytes, requests and verification counts. Preserve timing exclusions. Paced rates do not measure capacity."
   },
   {
     "id": "required-external-cli",
@@ -201,8 +201,8 @@
     "id": "required-durable-publication",
     "phase": "G",
     "behavior": "Durable authorized scheduled publication survives crashes without unauthorized retry.",
-    "kind": "pending",
-    "next": "Replay crash and mixed-outcome cases with independent host permission checks across restart. Revoke permission and verify no signer request, relay contact or automatic retry."
+    "kind": "external",
+    "next": "On Linux run dev/check-g4-suite and CLI_UNDER_TEST=/absolute/path/to/applecider-cli python3 -B dev/test-schedule-host.py. Check permission before dispatch and signed reply, no signing or relay contact after preflight denial, and no automatic resend after uncertain delivery."
   },
   {
     "id": "required-grant-isolation",
@@ -215,8 +215,8 @@
     "id": "required-host-lifecycle",
     "phase": "I",
     "behavior": "Closing a TUI thread preserves the feed. Native host handles suspend, reconnect and close within grant boundaries.",
-    "kind": "pending",
-    "next": "Exercise live thread close and reconnect in Ghostty. On Debian/KDE verify suspend retires the grant, reconnect requires fresh approval and close leaves no stale delivery. Record target builds and runtime results."
+    "kind": "external",
+    "next": "Run the terminal and reconnect PTY suites. In Ghostty check thread close, feed continuity, reconnect and terminal restoration. Run the seven Qt host trials on isolated Debian/KDE with the paired backend. Check grant suspension, fresh approval, sibling progress and clean shutdown. OS sleep remains untested."
   },
   {
     "id": "excluded-react-hooks",

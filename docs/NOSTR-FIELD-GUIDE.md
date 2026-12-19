@@ -41,7 +41,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | signers and accounts, active signer and multiple identities | Deferred | Establish grant and persistence rules first. See lessons 34 and 35. |
 | actions, follow, mute and bookmark writes | Deferred | Need an authorized signer and per-destination outcomes. |
 | react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#which-product-owns-a-feature). |
-| sqlite, persistent event store | Deferred | [Rank memory](ARCHITECTURE.md#store-rank-memory) needs restart cases. |
+| sqlite, persistent event store | Partial | [Unix checkpoints](ARCHITECTURE.md#local-restart-checkpoints) restore retained events and rank history from a trusted local file. SQLite and automatic persistence remain deferred. |
 | wallet and wallet-connect, payments | Deferred | Outside first applications. See lesson 46. |
 | extra, messaging and napplet hosting | Deferred | Require private delivery and [grant isolation](APPLICATIONS.md#headless-uzel). |
 | extra, spam filters and external services | Unassessed | No selected application policy. |
