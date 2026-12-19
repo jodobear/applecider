@@ -307,14 +307,9 @@ where
       .clone()
       .with_retry_attempts(0)
       .request_with_timeout(vec![filter.clone()], timeout);
-    let replies = op.activate().map(|item| {
-      item.map(|event| match event {
-        RequestEvent::Event(e) => SubscriptionEvent::Event(e),
-        RequestEvent::Eose => SubscriptionEvent::Eose,
-        RequestEvent::Closed { message } => SubscriptionEvent::Closed { message },
-        RequestEvent::UndecodableEvent(e) => SubscriptionEvent::UndecodableEvent(e),
-      })
-    });
+    let replies = op
+      .activate()
+      .map(|item| item.map(RequestEvent::into_subscription));
     let mut lease = self
       .start(relay, filter, Box::pin(replies), ReqMode::Request)
       .await?;

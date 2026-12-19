@@ -235,6 +235,38 @@ pub enum RequestEvent {
   UndecodableEvent(Nip01DecodeError),
 }
 
+impl RequestEvent {
+  pub(crate) fn into_subscription(self) -> SubscriptionEvent {
+    match self {
+      Self::Event(event) => SubscriptionEvent::Event(event),
+      Self::Eose => SubscriptionEvent::Eose,
+      Self::Closed { message } => SubscriptionEvent::Closed { message },
+      Self::UndecodableEvent(error) => SubscriptionEvent::UndecodableEvent(error),
+    }
+  }
+}
+
+trait ReqOutput: Send + 'static {
+  const MODE: ReqMode;
+  fn from_reply(reply: RequestEvent) -> Self;
+}
+
+impl ReqOutput for RequestEvent {
+  const MODE: ReqMode = ReqMode::Request;
+
+  fn from_reply(reply: RequestEvent) -> Self {
+    reply
+  }
+}
+
+impl ReqOutput for SubscriptionEvent {
+  const MODE: ReqMode = ReqMode::Subscribe;
+
+  fn from_reply(reply: RequestEvent) -> Self {
+    reply.into_subscription()
+  }
+}
+
 /// The relay's acknowledgement for one immutable event identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishAck {
@@ -869,89 +901,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     &self,
     filters: Vec<Filter>,
   ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, ()> {
-    let socket = self.socket.clone();
-    OperationSpec::from_steps(move || {
-      validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
-      let capabilities = socket.capabilities();
-      if filters.len() > 1 && !capabilities.multiple_filters {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::MultipleFilters,
-        ));
-      }
-      if !capabilities.eose {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::Eose,
-        ));
-      }
-      if !capabilities.closed_reason {
-        return Err(RelayOperationError::CapabilityMissing(
-          RelayCapability::ClosedReason,
-        ));
-      }
-
-      let id = format!(
-        "rust-streams:{}",
-        NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
-      );
-      let socket = socket.operation_socket();
-      let mut events = socket.relay_events();
-      let cleanup = request_cleanup(socket.clone(), id.clone());
-      let operation_socket = socket.clone();
-      let operation_filters = filters.clone();
-      let operation_id = id.clone();
-      let values = stream! {
-        let mut cleanup = operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Subscribe, cleanup)
-          .await
-          .map_err(|error| match error {
-            ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
-            ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
-          })?;
-
-        while let Some(incoming) = events.next().await {
-          match incoming {
-            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
-              let missed = match parent.stream_error() {
-                Some(StreamError::Lagged { missed }) => missed,
-                None => unreachable!("guard established a stream error"),
-              };
-              yield Err(RelayOperationError::Lagged { missed });
-              return;
-            }
-            RelayEvent::Parent(parent) if parent.terminal() || parent.operation_finished(&operation_id) => {
-              cleanup.disarm();
-              yield Err(RelayOperationError::Transport(parent));
-              return;
-            }
-            RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
-              yield Ok(SubscriptionEvent::Event(event));
-            }
-            RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
-              yield Ok(SubscriptionEvent::Eose);
-            }
-            RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
-              cleanup.disarm();
-              yield Ok(SubscriptionEvent::Closed { message });
-              return;
-            }
-            RelayEvent::DecodeError(error) if undecodable_event_for(&error, &operation_id) => {
-              yield Ok(SubscriptionEvent::UndecodableEvent(error));
-            }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
-          }
-        }
-        yield Err(RelayOperationError::ReplyViewExhausted);
-      };
-      let steps = values.map(|item| match item {
-        Ok(SubscriptionEvent::Closed { .. }) | Err(_) => Step::Last(item),
-        Ok(
-          SubscriptionEvent::Event(_)
-          | SubscriptionEvent::Eose
-          | SubscriptionEvent::UndecodableEvent(_),
-        ) => Step::More(item),
-      });
-      Ok(((), Box::pin(steps)))
-    })
+    self.request_attempt(filters)
   }
 
   /// Opens a live subscription stream.
@@ -986,10 +936,10 @@ impl<S: TypedRelaySocket> Relay<S> {
       .timeout(timeout, RelayOperationError::Timeout { duration: timeout })
   }
 
-  fn request_attempt(
+  fn request_attempt<T: ReqOutput>(
     &self,
     filters: Vec<Filter>,
-  ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
+  ) -> OperationSpec<T, RelayOperationError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
     OperationSpec::from_steps(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
@@ -1009,67 +959,75 @@ impl<S: TypedRelaySocket> Relay<S> {
           RelayCapability::ClosedReason,
         ));
       }
-      let id = format!(
+
+      let operation_id = format!(
         "rust-streams:{}",
         NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed)
       );
       let socket = socket.operation_socket();
+      // A backend can reply synchronously inside send_req.
       let mut events = socket.relay_events();
-      let cleanup = request_cleanup(socket.clone(), id.clone());
-      let operation_socket = socket.clone();
-      let operation_filters = filters.clone();
-      let operation_id = id.clone();
-      let values = stream! {
-        let mut cleanup = operation_socket
-          .send_req(operation_id.clone(), operation_filters, ReqMode::Request, cleanup)
-          .await
-          .map_err(|error| match error {
-            ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
-            ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
-          })?;
-        while let Some(incoming) = events.next().await {
-          match incoming {
-            RelayEvent::Parent(parent) if parent.stream_error().is_some() => {
-              let missed = match parent.stream_error() {
-                Some(StreamError::Lagged { missed }) => missed,
-                None => unreachable!("guard established a stream error"),
-              };
-              yield Err(RelayOperationError::Lagged { missed });
-              return;
+      let cleanup = request_cleanup(socket.clone(), operation_id.clone());
+      let filters = filters.clone();
+      let steps = stream! {
+        let admission = socket.send_req(operation_id.clone(), filters, T::MODE, cleanup);
+        let mut cleanup = match admission.await {
+          Ok(cleanup) => cleanup,
+          Err(error) => {
+            let error = match error {
+              ReqAdmissionError::InvalidInput(error) => RelayOperationError::InvalidInput(error),
+              ReqAdmissionError::Transport(error) => RelayOperationError::Admission(error),
+            };
+            yield Step::Last(Err(error));
+            return;
+          }
+        };
+
+        let last = loop {
+          let Some(incoming) = events.next().await else {
+            if T::MODE == ReqMode::Request {
+              cleanup.attempt();
             }
-            RelayEvent::Parent(parent)
-              if parent.terminal() || parent.operation_finished(&operation_id) =>
-            {
-              cleanup.disarm();
-              yield Err(RelayOperationError::Transport(parent));
-              return;
+            break Err(RelayOperationError::ReplyViewExhausted);
+          };
+          let reply = match incoming {
+            RelayEvent::Parent(parent) => {
+              if let Some(error) = parent.stream_error() {
+                let StreamError::Lagged { missed } = error;
+                break Err(RelayOperationError::Lagged { missed });
+              }
+              if parent.terminal() || parent.operation_finished(&operation_id) {
+                cleanup.disarm();
+                break Err(RelayOperationError::Transport(parent));
+              }
+              continue;
             }
             RelayEvent::Message(RelayMessage::Event { id, event }) if id == operation_id => {
-              yield Ok(RequestEvent::Event(event));
+              RequestEvent::Event(event)
             }
             RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
-              cleanup.attempt();
-              yield Ok(RequestEvent::Eose);
-              return;
+              match T::MODE {
+                ReqMode::Request => {
+                  cleanup.attempt();
+                  break Ok(RequestEvent::Eose);
+                }
+                ReqMode::Subscribe => RequestEvent::Eose,
+              }
             }
             RelayEvent::Message(RelayMessage::Closed { id, message }) if id == operation_id => {
               cleanup.disarm();
-              yield Ok(RequestEvent::Closed { message });
-              return;
+              break Ok(RequestEvent::Closed { message });
             }
             RelayEvent::DecodeError(error) if undecodable_event_for(&error, &operation_id) => {
-              yield Ok(RequestEvent::UndecodableEvent(error));
+              RequestEvent::UndecodableEvent(error)
             }
-            RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
-          }
-        }
-        cleanup.attempt();
-        yield Err(RelayOperationError::ReplyViewExhausted);
+            RelayEvent::DecodeError(_) | RelayEvent::Message(_) => continue,
+          };
+          yield Step::More(Ok(T::from_reply(reply)));
+        };
+        // Last drops the armed guard on lag or live exhaustion before delivery.
+        yield Step::Last(last.map(T::from_reply));
       };
-      let steps = values.map(|item| match item {
-        Ok(RequestEvent::Event(_) | RequestEvent::UndecodableEvent(_)) => Step::More(item),
-        Ok(RequestEvent::Eose | RequestEvent::Closed { .. }) | Err(_) => Step::Last(item),
-      });
       Ok(((), Box::pin(steps)))
     })
   }
