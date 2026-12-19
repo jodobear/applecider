@@ -383,8 +383,12 @@
     "behavior": "Target readonly signer returns public key and rejects signing",
     "source": "packages/signers/src/signers/readonly-signer.ts",
     "phase": "H",
-    "kind": "gap",
+    "kind": "parity",
     "ts": {
+      "key": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
+      "rejected": true
+    },
+    "rust": {
       "key": "385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd",
       "rejected": true
     }

@@ -73,6 +73,21 @@ fn observe(id: &str) -> Value {
   }
   let mut store = EventStore::new();
   match id {
+    "readonly-signer" => {
+      use applecider::event::{ReadOnlySigner, SigningDenied};
+      use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, SignEvent};
+      use nostr::key::{GetPublicKey, PublicKey};
+
+      let key = PublicKey::from_hex(&raw("LOW_42").pubkey).unwrap();
+      let signer = ReadOnlySigner(key);
+      let draft = EventBuilder::new(Kind::TextNote, "draft");
+      assert!(draft.clone().finalize(&signer).is_err());
+      let result = signer.sign_event(draft.finalize_unsigned(key));
+      json!({
+        "key": signer.get_public_key().unwrap().to_hex(),
+        "rejected": matches!(result, Err(SigningDenied))
+      })
+    }
     "replacement-invalid-source" => {
       store.insert(
         verified("LOW_42"),
