@@ -1065,8 +1065,10 @@ async fn drop_after_peer_reply_closes_only_own_request() {
 
 #[tokio::test(start_paused = true)]
 async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_silent() {
+  use applecider::transport::ConnectionState;
+
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
+  let (socket, mut driver) = managed_socket_with_connector(
     "wss://example.test",
     ConnectionConfig::default(),
     Arc::new(Script {
@@ -1076,10 +1078,19 @@ async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_sile
     }),
   )
   .unwrap();
-  let driver = tokio::spawn(driver);
-  let lease = socket.lease();
-  lease.wait_open().await.unwrap();
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let unpolled = relay.request(vec![Filter::default()]).activate();
+  assert!((&mut driver).now_or_never().is_none());
+  assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+  assert!(commands.lock().unwrap().is_empty());
+  drop(unpolled);
+
+  // The same driver poll opens the scripted connection with real demand.
+  let lease = socket.lease();
+  assert!((&mut driver).now_or_never().is_none());
+  assert!(matches!(socket.current_state(), ConnectionState::Open));
+  let driver = tokio::spawn(driver);
+  lease.wait_open().await.unwrap();
   drop(relay.subscribe(vec![Filter::default()]).activate());
   let mut rejected = relay.request(Vec::new()).activate();
   assert!(matches!(rejected.next().await, Some(Err(_))));
