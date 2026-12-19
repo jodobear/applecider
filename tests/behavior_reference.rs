@@ -1,4 +1,7 @@
 //! Public Rust observations paired with independently specified upstream cases.
+#[path = "behavior_reference/core.rs"]
+mod core_reference;
+
 use applecider::profile::ProfileContent;
 use applecider::relay::RelayIdentity;
 use applecider::store::EventStore;
@@ -159,6 +162,9 @@ fn observe(id: &str) -> Value {
     | "relay-count-invalid"
     | "relay-abort-lifecycle"
     | "relay-abort-unsubscribe" => relay::observe(id),
+    "store-callback-stop" | "profile-derived-model" | "profile-factory" => {
+      core_reference::observe(id)
+    }
     _ => panic!("No public adapter for {id}"),
   }
 }

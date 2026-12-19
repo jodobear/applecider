@@ -7,17 +7,19 @@
 //! [`ProfileError`] rather than a verification failure.
 
 use crate::event::{ReplaceKey, VerifiedEvent, candidate_wins, is_lower_hex};
+use nostr::event::{EventBuilder, Kind};
+use nostr::types::Timestamp;
 use serde_json::{Map, Value};
 use std::fmt;
 
-/// Metadata fields parsed from a kind-0 event's content.
+/// Metadata fields for a kind-0 event. The default has no fields.
 ///
 /// Every field is kept, including unknown ones. Accessors return `None` for a
 /// field that is absent or not a string. They read one field and its
 /// deprecated alias only; falling back from `display_name` to `name` is the
 /// caller's presentation choice. Names are the author's own claims: a display
 /// name grants no authority.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProfileContent {
   fields: Map<String, Value>,
 }
@@ -60,7 +62,43 @@ impl ProfileContent {
     self.string("picture").or_else(|| self.string("image"))
   }
 
-  /// Returns every parsed field, including unknown ones.
+  /// Sets the NIP-01 `name` field, preserving other fields.
+  #[must_use]
+  pub fn with_name(mut self, name: impl Into<String>) -> Self {
+    self
+      .fields
+      .insert("name".into(), Value::String(name.into()));
+    self
+  }
+
+  /// Sets the NIP-01 `about` field, preserving other fields.
+  #[must_use]
+  pub fn with_about(mut self, about: impl Into<String>) -> Self {
+    self
+      .fields
+      .insert("about".into(), Value::String(about.into()));
+    self
+  }
+
+  /// Creates an unsigned kind-0 draft with no tags and an explicit Unix
+  /// timestamp in seconds. The caller supplies the author and signer.
+  ///
+  /// ```
+  /// use applecider::profile::ProfileContent;
+  ///
+  /// let draft = ProfileContent::default()
+  ///   .with_name("Alice")
+  ///   .with_about("hi")
+  ///   .into_draft(123);
+  /// assert_eq!(draft.created_at.unwrap().as_secs(), 123);
+  /// ```
+  #[must_use]
+  pub fn into_draft(self, created_at: u64) -> EventBuilder {
+    EventBuilder::new(Kind::Metadata, Value::Object(self.fields).to_string())
+      .custom_created_at(Timestamp::from_secs(created_at))
+  }
+
+  /// Returns every field, including unknown ones.
   ///
   /// The map is `serde_json`'s type, so `serde_json` features enabled anywhere
   /// in the build, such as `preserve_order`, change its iteration order.

@@ -9,11 +9,15 @@ Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver 
 | `Client::open(store, max_reads, now)` | Returns a cloneable handle and a driver. Run both concurrently. Supply Unix seconds for profile admission. |
 | `client.timeline(&filter, size)` | Reads one bounded local snapshot and its store revision. No network. |
 | `client.observe(filter, size)` | Poll for the initial snapshot, then for updates on revision changes. Each snapshot waits for queue space. Slow readers skip intermediate revisions. |
-| `client.watch_profile(pubkey)` | Opens a local profile watch. Its lifetime follows the store. No network. |
+| `client.watch_profile(pubkey)` | Opens a raw local profile watch. Its lifetime follows the store. No network. |
+| `client.watch_profile_content(pubkey)` | Opens a local watch that yields readable profile content. Absent or unreadable current data produces no item. Use the raw watch if the caller needs to detect either state. |
+| `client.watch_inserts()` | Watches new retained IDs in commit order. Sighting-only changes produce no item. Slow readers get a lag error. The stream follows the store, and dropping it stops that reader. |
 | `client.follow(&relay, filter)` | Admit one live request. Clone the returned lease to share demand. Separate calls create separate subscriptions. Inspect `report()` and await `changed()` for coalesced updates. |
 | `client.refresh(&relay, filter, timeout)` | Request one finite history page. Poll independent futures concurrently for separate sources. Inspect the end reason and counts, including drops. |
 | `client.history(&relay, filter, size)` | Create a [per-source history cursor](../src/sdk/history.rs). Each `next_page(timeout)` makes at most one request. |
 | `client.shutdown()` | Signal stop outside the command queue. Await the driver to reclaim the store. Keep a client alive while using a live lease. |
+
+Poll local watches in the task that consumes updates. For callbacks, process items in that task and drop the stream at stop. A live sibling continues independently. Insert records describe their commits even after eviction. An exact-ID timeline query can read a currently retained event. Lag counts missed store changes, including any sightings.
 
 The queue holds 32 pending commands. Direct calls such as `timeline` return `ReadError::Busy` when full. Keep polling the same `observe` stream through congestion. Once space opens, it can deliver a snapshot without another write.
 

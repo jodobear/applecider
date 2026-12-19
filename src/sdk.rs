@@ -65,14 +65,14 @@ pub use history::{History, HistoryPage, PageProgress};
 
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};
-use crate::profile::PubkeyError;
+use crate::profile::{ProfileContent, PubkeyError};
 use crate::relay::{PooledRelay, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket};
-use crate::store::{EventStore, ProfileView, Timeline};
-use crate::streams::{BoxStream, Capacity, Shutdown};
+use crate::store::{EventStore, ProfileView, StoreChange, Timeline};
+use crate::streams::{BoxStream, Capacity, Shutdown, StreamError};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use std::{fmt, future};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Local admission or lifecycle failure. A relay failure appears in its
@@ -153,6 +153,7 @@ enum Command<E> {
     String,
     oneshot::Sender<Result<BoxStream<ProfileView>, PubkeyError>>,
   ),
+  Changes(oneshot::Sender<BoxStream<Result<StoreChange, StreamError>>>),
   Timeline(Filter, Capacity, oneshot::Sender<Timeline>),
   Start(Active<E>, oneshot::Sender<Result<(), ReadError>>),
 }
@@ -226,6 +227,46 @@ where
       .call(|reply| Command::Profile(pubkey.to_owned(), reply))
       .await?
       .map_err(ReadError::InvalidKey)
+  }
+
+  /// Watches readable metadata for one author in the local store.
+  ///
+  /// Yields the current profile if readable, then readable replacements.
+  /// Skips absent and unreadable content. Use [`Self::watch_profile`] to
+  /// detect missing or unreadable current data. Slow readers skip intermediate
+  /// states. Dropping this stream releases its store watch. No relay request.
+  pub async fn watch_profile_content(
+    &self,
+    pubkey: &str,
+  ) -> Result<BoxStream<ProfileContent>, ReadError> {
+    let watch = self.watch_profile(pubkey).await?;
+    Ok(Box::pin(watch.filter_map(|view| {
+      future::ready(
+        view
+          .current
+          .and_then(|event| ProfileContent::parse(&event.as_event().content).ok()),
+      )
+    })))
+  }
+
+  /// Watches newly retained event IDs in store revision order.
+  ///
+  /// Starts after registration and skips sighting-only changes. Each record
+  /// describes its commit even if the event has since been evicted. Use
+  /// [`Self::timeline`] with an exact ID filter to query the current row.
+  /// Lag counts missed store changes, which may include sightings. Dropping
+  /// the stream stops this reader. Its lifetime follows the store. No relay
+  /// request.
+  pub async fn watch_inserts(
+    &self,
+  ) -> Result<BoxStream<Result<StoreChange, StreamError>>, ReadError> {
+    let changes = self.call(Command::Changes).await?;
+    Ok(Box::pin(changes.filter_map(|change| {
+      future::ready(match change {
+        Ok(change) if !change.outcome.stored => None,
+        item => Some(item),
+      })
+    })))
   }
 
   /// Read a local snapshot. See [`EventStore::timeline`] for selection rules.
@@ -428,6 +469,11 @@ async fn drive<E: Clone>(
           // A canceled caller no longer needs a result or a new watch.
           if !reply.is_closed() {
             let _ = reply.send(store.watch_profile(&key));
+          }
+        }
+        Some(Command::Changes(reply)) => {
+          if !reply.is_closed() {
+            let _ = reply.send(store.changes().1);
           }
         }
         Some(Command::Timeline(filter, size, reply)) => {

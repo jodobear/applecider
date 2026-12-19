@@ -243,31 +243,44 @@
   {
     "id": "store-callback-stop",
     "package": "core",
-    "behavior": "Insert subscriber receives one event, unsubscribe prevents later callbacks",
+    "behavior": "An insert subscriber receives one event notification before stop and none after",
     "source": "packages/core/src/event-store/event-store.ts",
     "phase": "F",
-    "kind": "gap",
-    "ts": 1
+    "kind": "parity",
+    "ts": 1,
+    "rust": 1
   },
   {
     "id": "profile-derived-model",
     "package": "core",
-    "behavior": "Target reactive parsed profile model filters initial absence and invalid JSON, then stops callbacks on unsubscribe",
+    "behavior": "A parsed profile subscriber skips absent and unreadable profiles and stops on unsubscribe",
     "source": "packages/core/src/models/profile.ts",
     "phase": "F",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      "alice-x"
+    ],
+    "rust": [
       "alice-x"
     ]
   },
   {
     "id": "profile-factory",
     "package": "core",
-    "behavior": "Target fluent profile builder merges fields at explicit timestamp",
+    "behavior": "A fluent profile draft merges fields at an explicit timestamp",
     "source": "packages/core/src/factories/profile.ts",
     "phase": "F",
-    "kind": "gap",
+    "kind": "parity",
     "ts": {
+      "kind": 0,
+      "created_at": 123,
+      "tags": [],
+      "content": {
+        "name": "Alice",
+        "about": "hi"
+      }
+    },
+    "rust": {
       "kind": 0,
       "created_at": 123,
       "tags": [],
