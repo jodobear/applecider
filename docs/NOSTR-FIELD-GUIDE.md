@@ -25,9 +25,10 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | TS package and behavior | Status | Rust evidence or remaining decision |
 |---|---|---|
 | core, collapse repeated relay path slashes | Ported | [Identity tests](../src/relay/identity.rs) preserve this [normalization rule](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/url.ts#L229-L251). |
-| core, store and reactive models | Partial | [Local snapshots and watches](CONCURRENT-READS.md#available-now) cover profiles and bounded timelines. General model composition remains open. |
+| core, store and reactive models | Partial | [Local snapshots and watches](CONCURRENT-READS.md#available-now) cover profiles and bounded timelines. [Insert and parsed profile replays](../tests/behavior_reference/core.rs) exercise independent consumers and stopping callbacks. Insert reports carry IDs and commit details. General model composition remains open. |
 | core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
-| core, event factory and common, typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
+| core, unsigned profile draft | Ported | [Profile content](../src/profile.rs) edits fields and builds a kind-0 draft at a caller-supplied time. [Draft replay](../tests/behavior_reference/core.rs) checks fields, kind, tags and timestamp. |
+| core, general event factory and common, other typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
 | common, NIP-specific casts and content, note parsing | Unassessed | Decide which projections callers need beyond [profiles](../src/profile.rs). |
 | relay, pool and subscriptions | Partial | [Requests and publication](ARCHITECTURE.md#current-contract-limits) work. Account authentication policy remains open. |
 | relay, abort observations | Ported | [Reference replay](../tests/behavior_reference/relay.rs) wraps [`Shutdown::cancelled`](../src/streams/driver.rs) in a one-item stream. Dropping a waiting view releases its wake registration. |
