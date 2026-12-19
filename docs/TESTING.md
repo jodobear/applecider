@@ -149,6 +149,8 @@ cargo test --release --locked --test profile_trace -- --ignored --exact sdk::ben
 
 The scripted socket sends four new notes and one duplicate per burst. Latency starts before sending and ends when the active observer sees the fourth commit. The test drains the duplicate before the next burst. Verification stays enabled. A second reader skips intermediate revisions and checks the final 50 IDs. A profile refresh stays active across both halves. These times exclude real network delay and UI rendering.
 
+For a wide local author selector, use `events.json` from the `MANY_AUTHORS=1` import and read check and set `APPLECIDER_BENCH_AUTHORS=1024`. The fixture needs at least 1,024 rows with distinct authors. The selector covers all 256 incoming notes and samples the cached authors evenly. The relay request still selects kind 1. Match the input file, author count and test source on both revisions.
+
 ## Which tool for which question
 
 | Question | Tool | Command |

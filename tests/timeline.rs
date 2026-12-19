@@ -161,6 +161,13 @@ fn merged_authors_and_exact_ids_match_scan_with_duplicates_and_exclusions() {
     Some(all_authors),
     Some(vec![ALICE.into(), ALICE.into()]),
     Some(vec![rows[1].as_event().pubkey.clone(), ALICE.into()]),
+    Some(vec![
+      ALICE[..8].to_owned(),
+      format!("{ALICE}x"),
+      "é".into(),
+      "".into(),
+    ]),
+    Some(vec![ALICE[..8].to_owned(), ALICE.into(), ALICE.into()]),
   ] {
     for selected in [
       None,
