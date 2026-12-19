@@ -296,8 +296,13 @@
     "behavior": "Target article parser reads title and falls back to event timestamp",
     "source": "packages/common/src/helpers/article.ts",
     "phase": "G",
-    "kind": "gap",
+    "kind": "parity",
     "ts": {
+      "title": "Title",
+      "published": 42,
+      "valid": true
+    },
+    "rust": {
       "title": "Title",
       "published": 42,
       "valid": true
@@ -309,8 +314,14 @@
     "behavior": "Target parsed content finds hash-addressed media URL",
     "source": "packages/content/src/helpers/media.ts",
     "phase": "G",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      {
+        "url": "https://example.org/abababababababababababababababababababababababababababababababab.png",
+        "sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    ],
+    "rust": [
       {
         "url": "https://example.org/abababababababababababababababababababababababababababababababab.png",
         "sha256": "abababababababababababababababababababababababababababababababab"
@@ -371,8 +382,12 @@
     "behavior": "Target tag pipeline drops malformed tags and retains empty values",
     "source": "packages/core/src/helpers/tags.ts",
     "phase": "G",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      "",
+      "cat"
+    ],
+    "rust": [
       "",
       "cat"
     ]

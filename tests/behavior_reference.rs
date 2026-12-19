@@ -1,4 +1,6 @@
 //! Public Rust observations paired with independently specified upstream cases.
+#[path = "behavior_reference/content.rs"]
+mod content;
 #[path = "behavior_reference/core.rs"]
 mod core_reference;
 
@@ -180,6 +182,7 @@ fn observe(id: &str) -> Value {
     "store-callback-stop" | "profile-derived-model" | "profile-factory" => {
       core_reference::observe(id)
     }
+    "article-tags" | "content-media" | "tag-pipeline" => content::observe(id),
     _ => panic!("No public adapter for {id}"),
   }
 }

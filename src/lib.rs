@@ -14,7 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod article;
 pub mod client;
+pub mod content;
 /// Core Nostr event and filter value types.
 pub mod event;
 #[cfg(test)]
