@@ -1,6 +1,6 @@
 # Evidence for concurrent reads
 
-These experiments compared the Rust fork at `bb443fb`, before the Applecider rename, with [Applesauce `6642bf39`](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517). Use [the proposed design](CONCURRENT-READS.md) for implementation. These experiments expose internal methods for testing. They ship no new interface. The Rust lab ran 237 unit tests and 27 integration tests successfully. One manual benchmark stayed ignored.
+These experiments compared the Rust fork at `bb443fb`, before the Applecider rename, with [Applesauce `6642bf39`](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517). See [current read behavior](CONCURRENT-READS.md#available-now) and the [application roadmap](ROADMAP.md) for remaining work. These experiments expose internal methods for testing. They ship no new interface. The Rust lab ran 237 unit tests and 27 integration tests successfully. One manual benchmark stayed ignored.
 
 ## Ownership
 
@@ -111,12 +111,8 @@ With this cap and the same 512-tag input, median import was 276 ms against 267 m
 
 Once an exact-ID page fills, a candidate at or below its last rank cannot improve it. Skipping that insertion improved the shuffled-ID query by a median 1.56× over the prior Rust path in seven alternating pairs (1.31–2.27×). With oldest first, each newer match still forces a replacement. That trial ranged from 0.79× to 1.40×.
 
-## Implementation order
+## From experiments to caller tests
 
-1. Move the scripted owner cases into [profile traces](../tests/profile_trace.rs) against public handles. Keep the direct helpers and their existing rejection counts. Combine two live readers with Bob's independent finite refresh. Test quiet cancellation, flooded input, shutdown, reconnect and a dropped open reply.
-2. Add the local bounded snapshot and change cursor. Require agreement with scan and sort under permutation, same-second ties, duplicate sightings, lag, eviction and refusal. Then attach the independent page loader and replay both cap patterns through the scripted relay.
-3. Exercise a headless feed in a separate consumer. Give a fresh agent the public docs and an empty project. Require cached first render, continued updates during profile refresh, explicit timeout, gap repair and clean close. Reject private imports, a second ad hoc store or reimplemented verification.
-4. Repeat with a second grant, revoke during an in-flight read, then reopen. Check delivery and diagnostic isolation. Keep shared restricted stores disabled until this includes eviction and stale rank history.
-5. Measure dense and sparse feeds at 512, 8,192 and 65,536 retained events. Include duplicate sources, ties, bursts and slow readers. Record p95 time to visible update, queue delay, peak bytes, requests and verification counts. Measure author ranges against the global index on each sparse workload. Add bounded verification workers only if inline verification delays control work. Re-run the same accepted cases after each change.
+[Profile traces](../tests/profile_trace.rs) exercise public handles. [Read checks](TESTING.md#concurrent-reads) cover concurrent readers, admission, history, snapshots and convergence. [Downstream replay](TESTING.md#downstream-replay) covers the separate clients. These checks do not establish isolation of eviction and stale rank history across a shared restricted store.
 
-Keep fixtures and cheap deterministic tests local. Use fresh blind trials for meaningful API, usability or discoverability changes; otherwise replay saved consumers. A failed replay needs a preserved input and an explanation of the changed rule. Escalate changes to trust, permissions, dependency policy or public compatibility. Routine implementation choices can proceed from these tests.
+The proposed larger feed study called for 512, 8,192 and 65,536 retained events, dense and sparse authors, duplicate sources, ties, bursts and slow readers. Its measures include p95 time to visible update, queue delay, peak bytes, requests and verification counts. The measurements above cover narrower workloads.

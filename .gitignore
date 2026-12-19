@@ -2,3 +2,8 @@ target/
 /data
 mutants.out/
 mutants.out.old/
+/.env
+/.env.local
+__pycache__/
+*.pyc
+*.pyo
