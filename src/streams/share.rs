@@ -27,8 +27,8 @@ impl ShareHost {
   /// blocking; it must keep polling until completion or cancellation. `sleep`
   /// starts its deadline when called and must not complete before `delay`.
   /// Cancellation requests cleanup on the host's next task poll, not inline.
-  /// If the host panics while scheduling a reset timer, cleanup attempts
-  /// immediate reset of the same generation instead.
+  /// If the host cannot schedule a reset or drops its timer, the current
+  /// reset takes effect immediately. Superseded timers have no effect.
   pub fn new(
     spawn: impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static,
     sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -73,6 +73,9 @@ pub enum ResetPolicy {
 }
 
 /// Independent lifecycle policies for a [`Shared`] cold source.
+///
+/// The first applicable reset wins. New demand cancels only the idle timer.
+/// Joining a completed or failed generation cannot extend its terminal deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareConfig {
   capacity: Capacity,
@@ -202,14 +205,15 @@ impl<E: Send> SourceStatus for Mutex<Option<Terminal<E>>> {
 
 struct Generation<T, E> {
   id: u64,
-  reset_token: u64,
+  idle_token: u64,
   refs: usize,
   /// Dropped when the source ends, so views drain buffered values, then stop.
   sender: Option<broadcast::Sender<T>>,
   latest: Option<T>,
   terminal: TerminalCell<E>,
   source_task: Option<AbortHandle>,
-  reset_task: Option<AbortHandle>,
+  idle_task: Option<AbortHandle>,
+  terminal_task: Option<AbortHandle>,
 }
 
 struct State<T, E> {
@@ -345,9 +349,11 @@ enum ViewState<T, E> {
 ///
 /// # Panics
 ///
-/// If a shared source task panics or its host drops it before completion,
+/// If a [`Shared`] task panics or its host drops it before completion,
 /// attached views drain buffered values, then panic. The error reset policy
 /// applies. Views joining a retained failure panic without replay.
+/// A [completion observer](super::factory_complete_when) instead reaches EOF.
+/// Its downstream operation owns the task and propagates the panic.
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -506,16 +512,12 @@ where
     let mut state = self.inner.state.lock().expect("share state poisoned");
     if let Some(generation) = state.generation.as_mut() {
       generation.refs += 1;
-      // Joining a failed task cannot renew it or replay stale data.
-      let terminal = generation.terminal.lock().expect("share terminal poisoned");
-      let failed = matches!(*terminal, Some(Terminal::Error(_) | Terminal::Aborted));
-      let reset = if matches!(*terminal, Some(Terminal::Aborted)) {
-        None
-      } else {
-        generation.reset_token = generation.reset_token.wrapping_add(1);
-        generation.reset_task.take()
-      };
-      drop(terminal);
+      generation.idle_token = generation.idle_token.wrapping_add(1);
+      let reset = generation.idle_task.take();
+      let failed = matches!(
+        *generation.terminal.lock().expect("share terminal poisoned"),
+        Some(Terminal::Error(_) | Terminal::Aborted)
+      );
       self.state = ViewState::Live {
         receiver: generation
           .sender
@@ -546,13 +548,14 @@ where
     self.lease_generation = Some(id);
     state.generation = Some(Generation {
       id,
-      reset_token: 0,
+      idle_token: 0,
       refs: 1,
       sender: Some(sender),
       latest: None,
       terminal,
       source_task: None,
-      reset_task: None,
+      idle_task: None,
+      terminal_task: None,
     });
     drop(state);
     Inner::start(&self.inner, id);
@@ -680,83 +683,110 @@ where
   }
 
   fn release(inner: &Arc<Self>, id: u64) {
-    let should_reset = {
+    let token = {
       let mut state = inner.state.lock().expect("share state poisoned");
       let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
         return;
       };
       generation.refs = generation.refs.saturating_sub(1);
-      generation.refs == 0
-    };
-    if should_reset {
-      Self::schedule_reset(inner, id, inner.config.reset_on_ref_count_zero);
-    }
-  }
-
-  fn schedule_reset(inner: &Arc<Self>, id: u64, policy: ResetPolicy) {
-    match policy {
-      ResetPolicy::Never => {}
-      ResetPolicy::Immediate => Self::reset(inner, id, None),
-      ResetPolicy::Delayed(delay) if delay.is_zero() => Self::reset(inner, id, None),
-      ResetPolicy::Delayed(delay) => {
-        let (token, old_task) = {
-          let mut state = inner.state.lock().expect("share state poisoned");
-          let Some(generation) = state.generation.as_mut().filter(|value| value.id == id) else {
-            return;
-          };
-          generation.reset_token = generation.reset_token.wrapping_add(1);
-          (generation.reset_token, generation.reset_task.take())
-        };
-        if let Some(task) = old_task {
-          task.abort();
-        }
-        let owned = Arc::clone(inner);
-        // A host may have shut down during cleanup. Never unwind a
-        // second time from Drop if it can no longer schedule a timer.
-        let task = catch_unwind(AssertUnwindSafe(|| {
-          let sleep = (inner.host.sleep)(delay);
-          inner.host.spawn(async move {
-            sleep.await;
-            Self::reset(&owned, id, Some(token));
-          })
-        }));
-        let Ok(task) = task else {
-          Self::reset(inner, id, Some(token));
-          return;
-        };
-        let mut state = inner.state.lock().expect("share state poisoned");
-        if let Some(generation) = state
-          .generation
-          .as_mut()
-          .filter(|value| value.id == id && value.reset_token == token)
-        {
-          generation.reset_task = Some(task);
-        } else {
-          drop(state);
-          task.abort();
-        }
+      if generation.refs != 0 {
+        return;
       }
+      generation.idle_token
+    };
+    Self::schedule_reset(
+      inner,
+      id,
+      Reset::Idle(token),
+      inner.config.reset_on_ref_count_zero,
+    );
+  }
+
+  fn schedule_reset(inner: &Arc<Self>, id: u64, cause: Reset, policy: ResetPolicy) {
+    let delay = match policy {
+      ResetPolicy::Never => return,
+      ResetPolicy::Delayed(delay) if !delay.is_zero() => delay,
+      _ => return Self::reset(inner, id, cause),
+    };
+    let pending = PendingReset {
+      inner: Arc::clone(inner),
+      id,
+      cause,
+    };
+    // A host can shut down during cleanup. Do not unwind a second time from Drop.
+    let task = catch_unwind(AssertUnwindSafe(|| {
+      let sleep = (inner.host.sleep)(delay);
+      inner.host.spawn(async move {
+        sleep.await;
+        drop(pending);
+      })
+    }));
+    let Ok(task) = task else {
+      Self::reset(inner, id, cause);
+      return;
+    };
+    let mut state = inner.state.lock().expect("share state poisoned");
+    if let Some(generation) = state.generation.as_mut().filter(|g| cause.applies(g, id)) {
+      match cause {
+        Reset::Idle(_) => generation.idle_task = Some(task),
+        Reset::Terminal => generation.terminal_task = Some(task),
+      }
+    } else {
+      drop(state);
+      task.abort();
     }
   }
 
-  fn reset(inner: &Arc<Self>, id: u64, token: Option<u64>) {
+  fn reset(inner: &Arc<Self>, id: u64, cause: Reset) {
     let removed = {
       let mut state = inner.state.lock().expect("share state poisoned");
-      let matches = state.generation.as_ref().is_some_and(|generation| {
-        generation.id == id
-          && token.is_none_or(|token| generation.reset_token == token)
-          && (generation.refs == 0 || generation.sender.is_none())
-      });
+      let matches = state
+        .generation
+        .as_ref()
+        .is_some_and(|g| cause.applies(g, id));
       matches.then(|| state.generation.take()).flatten()
     };
-    if let Some(mut generation) = removed {
-      if let Some(task) = generation.source_task.take() {
-        task.abort();
-      }
-      if let Some(task) = generation.reset_task.take() {
+    if let Some(generation) = removed {
+      for task in [
+        generation.source_task,
+        generation.idle_task,
+        generation.terminal_task,
+      ]
+      .into_iter()
+      .flatten()
+      {
         task.abort();
       }
     }
+  }
+}
+
+#[derive(Clone, Copy)]
+enum Reset {
+  Idle(u64),
+  Terminal,
+}
+
+impl Reset {
+  fn applies<T, E>(self, generation: &Generation<T, E>, id: u64) -> bool {
+    generation.id == id
+      && match self {
+        Self::Idle(token) => generation.refs == 0 && generation.idle_token == token,
+        Self::Terminal => generation.sender.is_none(),
+      }
+  }
+}
+
+// Own the reset even if the host drops the timer before its first poll.
+struct PendingReset<T: Clone + Send + 'static, E: Clone + Send + 'static> {
+  inner: Arc<Inner<T, E>>,
+  id: u64,
+  cause: Reset,
+}
+
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for PendingReset<T, E> {
+  fn drop(&mut self) {
+    Inner::reset(&self.inner, self.id, self.cause);
   }
 }
 
@@ -783,7 +813,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> SourceTask<T, E> {
     *generation.terminal.lock().expect("share terminal poisoned") = Some(terminal);
     drop(state);
     // Apply immediate reset before waking a view that may request a new run.
-    Inner::schedule_reset(&self.inner, self.id, policy);
+    Inner::schedule_reset(&self.inner, self.id, Reset::Terminal, policy);
     drop(sender);
   }
 }
@@ -963,6 +993,81 @@ mod tests {
   }
 
   #[test]
+  fn abandoned_timer_resets_only_the_current_generation() {
+    let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let host = super::ShareHost::new(
+      move |task| tx.send(task).unwrap(),
+      |_| Box::pin(std::future::pending()),
+    );
+    let delay = ResetPolicy::Delayed(std::time::Duration::from_secs(1));
+    let shared = Shared::with_host(
+      || Box::pin(stream::pending::<Result<u8, ()>>()),
+      ShareConfig::new(1)
+        .with_error_reset(delay)
+        .with_ref_count_reset(delay),
+      host,
+    )
+    .unwrap();
+    let attach = || {
+      let mut view = shared.events();
+      assert!(view.next().now_or_never().is_none());
+      view
+    };
+    let first = attach();
+    let source = tasks.try_recv().unwrap();
+    drop(first);
+    let stale = tasks.try_recv().unwrap();
+    drop(attach());
+    let current = tasks.try_recv().unwrap();
+    drop(stale);
+    let live = attach();
+    assert!(tasks.try_recv().is_err());
+    drop(current);
+    drop(source);
+    let reset = tasks.try_recv().unwrap();
+    drop(reset);
+    let _next = attach();
+    let _fresh = tasks.try_recv().unwrap();
+    drop(live);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn renewed_demand_does_not_postpone_terminal_reset() {
+    use std::time::Duration;
+    for failed in [false, true] {
+      let starts = Arc::new(AtomicUsize::new(0));
+      let count = starts.clone();
+      let delay = ResetPolicy::Delayed(Duration::from_secs(1));
+      let shared = Shared::new(
+        move || {
+          let n = count.fetch_add(1, Ordering::SeqCst);
+          let value = if failed && n == 0 { Err(()) } else { Ok(n) };
+          Box::pin(stream::iter([value]))
+        },
+        ShareConfig::new(1)
+          .with_error_reset(delay)
+          .with_complete_reset(delay)
+          .with_replay_latest(),
+      )
+      .unwrap();
+      for _ in 0..2 {
+        let mut view = shared.events();
+        let expected = if failed {
+          Err(ShareError::Source(()))
+        } else {
+          Ok(0)
+        };
+        assert_eq!(view.next().await, Some(expected));
+        assert_eq!(view.next().await, None);
+        drop(view);
+        tokio::time::advance(Duration::from_millis(600)).await;
+        tokio::task::yield_now().await;
+      }
+      assert_eq!(shared.events().next().await, Some(Ok(1)));
+    }
+  }
+
+  #[test]
   fn host_drop_before_poll_fails_waiters_and_stale_drop_spares_replacement() {
     let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
     let host = super::ShareHost::new(
@@ -1056,39 +1161,44 @@ mod tests {
   #[tokio::test(start_paused = true)]
   async fn failed_source_drains_attached_views_and_fails_late_demand_until_reset() {
     use std::time::Duration;
-    let delay = Duration::from_secs(1);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let starts = calls.clone();
-    let shared = Shared::new(
-      move || {
-        let generation = starts.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async_stream::stream! {
-          yield Ok::<_, ()>(generation);
-          assert_ne!(generation, 0, "source panic");
-        })
-      },
-      ShareConfig::new(1)
-        .with_replay_latest()
-        .with_error_reset(ResetPolicy::Delayed(delay))
-        .with_ref_count_reset(ResetPolicy::Never),
-    )
-    .unwrap();
-    let mut first = shared.events();
-    let mut sibling = shared.events();
-    assert!(first.next().now_or_never().is_none());
-    assert!(sibling.next().now_or_never().is_none());
-    assert_eq!(first.next().await, Some(Ok(0)));
-    assert_eq!(sibling.next().await, Some(Ok(0)));
-    for mut view in [first, sibling, shared.events()] {
-      let failed = tokio::time::timeout(delay, tokio::spawn(async move { view.next().await }))
-        .await
-        .unwrap();
-      assert!(failed.unwrap_err().is_panic());
+    for idle in [
+      ResetPolicy::Never,
+      ResetPolicy::Delayed(Duration::from_secs(60)),
+    ] {
+      let delay = Duration::from_secs(1);
+      let calls = Arc::new(AtomicUsize::new(0));
+      let starts = calls.clone();
+      let shared = Shared::new(
+        move || {
+          let generation = starts.fetch_add(1, Ordering::SeqCst);
+          Box::pin(async_stream::stream! {
+            yield Ok::<_, ()>(generation);
+            assert_ne!(generation, 0, "source panic");
+          })
+        },
+        ShareConfig::new(1)
+          .with_replay_latest()
+          .with_error_reset(ResetPolicy::Delayed(delay))
+          .with_ref_count_reset(idle),
+      )
+      .unwrap();
+      let mut first = shared.events();
+      let mut sibling = shared.events();
+      assert!(first.next().now_or_never().is_none());
+      assert!(sibling.next().now_or_never().is_none());
+      assert_eq!(first.next().await, Some(Ok(0)));
+      assert_eq!(sibling.next().await, Some(Ok(0)));
+      for mut view in [first, sibling, shared.events()] {
+        let failed = tokio::time::timeout(delay, tokio::spawn(async move { view.next().await }))
+          .await
+          .unwrap();
+        assert!(failed.unwrap_err().is_panic());
+      }
+      assert_eq!(calls.load(Ordering::SeqCst), 1);
+      tokio::time::advance(delay).await;
+      tokio::task::yield_now().await;
+      assert_eq!(shared.events().next().await, Some(Ok(1)));
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    tokio::time::advance(delay).await;
-    tokio::task::yield_now().await;
-    assert_eq!(shared.events().next().await, Some(Ok(1)));
   }
 
   #[tokio::test]
