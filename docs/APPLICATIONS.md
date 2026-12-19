@@ -51,7 +51,9 @@ This experiment leaves a large map after a burst of simultaneous readers and can
 
 Start with one signed event, one due time and explicit destinations. Persist that exact event. Expose signing later as a distinct mode requiring an authorized signer at execution. Never silently replace a signed timestamp. Delegate cryptographic operations to [existing libraries and signers](PRODUCT.md).
 
-1. Host runs an executor. SDK claims a due job exclusively. Recheck cancellation, permissions, destination policy and missed deadlines before dispatch.
+Use existing verification and publication operations. Extend reusable SDK coordination as callers need it, per [product ownership](PRODUCT.md#which-product-owns-a-feature).
+
+1. Host runs the CLI executor. The executor claims each due job exclusively. Recheck cancellation, permissions, destination policy and missed deadlines before dispatch.
 2. Durably record the attempt per destination before sending. Use [publish outcomes](../src/relay/protocol.rs) to distinguish failure before admission, accepted, rejected and unknown. Persist each result.
 3. Crash after relay acceptance but before saving the acknowledgment. On restart report unknown for that attempt. Require explicit retry policy. A job can have both accepted and uncertain destinations. Never resend to all by default.
 
