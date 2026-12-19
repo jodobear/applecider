@@ -32,7 +32,7 @@ On Unix, [`EventStore::save_checkpoint`](../src/store/checkpoint.rs) saves a sto
 
 Both calls take an encoded byte limit. Use a private, trusted directory on a local filesystem that supports file and directory sync and hard links. The writer syncs the complete staging file, links it to the new destination and syncs the directory. Success covers the saved state. After interruption, a staging file may remain. After a finalization error, the new destination may be visible with durability unconfirmed. Keep the previous successful generation until the next save succeeds.
 
-The file contains event bodies and sightings. Nostr signatures verify event fields. Trust in sightings and admission metadata comes from the local writer and directory. The checkpoint grants no relay or signing authority and starts no requests.
+Use only files produced by the checkpoint writer. The encoding is private. Restore checks structural invariants and uses the normal event decoder, which ignores unknown event extensions. It cannot establish that every combination of metadata arose from a real insertion history. The file contains event bodies and sightings. Nostr signatures verify event fields. Trust in sightings and admission metadata comes from the local writer and directory. The checkpoint grants no relay or signing authority and starts no requests.
 
 ### Operation flow
 

@@ -273,6 +273,10 @@ fn restore(image: Image<Event, Vec<String>, String>) -> Result<EventStore, Check
   if image.revision == u64::MAX || (image.revision == 0) != image.rows.is_empty() {
     return Err(Invalid("invalid store revision"));
   }
+  // An eviction or protected-row refusal needs at least one retained event.
+  if image.rows.is_empty() && !image.cutoffs.is_empty() {
+    return Err(Invalid("empty store cannot have profile cutoffs"));
+  }
   let mut store = EventStore::new();
   store.capacity = image.capacity;
   store.revision = image.revision;

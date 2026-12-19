@@ -287,3 +287,19 @@ fn restore_rejects_corrupt_or_inconsistent_checkpoints() {
     CheckpointError::Invalid(_)
   ));
 }
+
+#[test]
+fn empty_store_cannot_have_evicted_a_profile() {
+  let scratch = Scratch::new();
+  let path = scratch.path();
+  EventStore::new().save_checkpoint(&path, BUDGET).unwrap();
+  let mut image: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+  let high = event(HIGH_42);
+  image["cutoffs"] = serde_json::json!([{
+    "pubkey": high.pubkey, "created_at": high.created_at, "id": high.id,
+  }]);
+  assert!(matches!(
+    load_error(&path, &image),
+    CheckpointError::Invalid(_)
+  ));
+}
