@@ -188,35 +188,35 @@
     "phase": "E",
     "behavior": "Comparable live feed latency, queue delay, memory and verification cost at all roadmap scales.",
     "kind": "pending",
-    "next": "Run paired dense/sparse 512, 8192, 65536 workloads; retain both TS verification modes."
+    "next": "Use the dense and sparse runs at 512, 8192 and 65536 as baselines. Pair queue delay and verified events per second with p95, peak bytes, requests and verification counts on matching deliveries in both TS modes."
   },
   {
     "id": "required-external-cli",
     "phase": "F",
     "behavior": "External nak-style client uses public SDK with machine-readable outcomes.",
-    "kind": "pending",
-    "next": "Replay separate public client; internal profile example does not establish external CLI completion."
+    "kind": "external",
+    "next": "Run the CLI help, exit, offline verification and live process cases. Pair dev/check-relay and dev/check-publish with the deterministic relay. Check rejection versus unknown and replay relay reconnect tests."
   },
   {
     "id": "required-durable-publication",
     "phase": "G",
     "behavior": "Durable authorized scheduled publication survives crashes without unauthorized retry.",
     "kind": "pending",
-    "next": "CLI tests cover claims, signer interruption, crash recovery and mixed outcomes. Verify host authorization across restart and permission changes before closing this requirement."
+    "next": "Replay crash and mixed-outcome cases with independent host permission checks across restart. Revoke permission and verify no signer request, relay contact or automatic retry."
   },
   {
     "id": "required-grant-isolation",
     "phase": "H",
     "behavior": "Two grants isolate cache, queued delivery, diagnostics and revocation.",
-    "kind": "pending",
-    "next": "Uzel exercises revoke/reopen, sibling progress and conflicting ranks. Verify the independent grant scenario including queued and late delivery, diagnostics, eviction and stale rank history."
+    "kind": "external",
+    "next": "Run the headless host tests for distinct diagnostics, refusal and eviction. Replay revoke/reopen, conflicting ranks and lifecycle with queued and late work, fresh rank history and sibling progress."
   },
   {
     "id": "required-host-lifecycle",
     "phase": "I",
-    "behavior": "TUI and native host preserve live feed through suspend, reconnect and close.",
+    "behavior": "Closing a TUI thread preserves the feed. Native host handles suspend, reconnect and close within grant boundaries.",
     "kind": "pending",
-    "next": "Run target builds and real host lifecycle regressions in owning clients."
+    "next": "Exercise live thread close and reconnect in Ghostty. On Debian/KDE verify suspend retires the grant, reconnect requires fresh approval and close leaves no stale delivery. Record target builds and runtime results."
   },
   {
     "id": "excluded-react-hooks",
@@ -237,6 +237,6 @@
     "phase": "later",
     "behavior": "Persistent store preserves retained events and rank memory across restart.",
     "kind": "pending",
-    "next": "Select persistence contract, then add restart regressions; sqlite package naming is not runtime evidence."
+    "next": "Choose a persistence contract. Replay the same next insert after restart and compare admission, winner, revision and retained rows, including hidden rank cutoffs."
   }
 ]
