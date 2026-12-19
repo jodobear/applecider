@@ -720,38 +720,10 @@ where
     GroupOperationError,
     (),
   > {
-    let pool = self.pool.clone();
-    let members = self.members.clone();
-    let dedup_capacity = self.config.dedup_capacity;
-    OperationSpec::new(move || {
-      let mut merged = TaggedMerge::new();
-      for relay in members.clone() {
-        let child = match pool.relay_identity(relay.clone()) {
-          Ok(pooled) => Box::pin(pooled.subscribe(filters.clone()).activate().map({
-            let relay = relay.clone();
-            move |outcome| RelayTagged {
-              relay: relay.clone(),
-              outcome: outcome.map_err(GroupRelayError::Operation),
-            }
-          })) as crate::streams::BoxStream<_>,
-          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
-            relay: relay.clone(),
-            outcome: Err(GroupRelayError::Pool(Arc::new(error))),
-          }])),
-        };
-        merged.insert(relay, child);
-      }
-      let values = dedup_lru_by(merged, dedup_capacity, |item| match &item.value.outcome {
-        Ok(SubscriptionEvent::Event(event)) => Some(event.id.clone()),
-        _ => None,
-      });
-      Ok((
-        (),
-        Box::pin(
-          stream! { let mut values = Box::pin(values); while let Some(item) = values.next().await { yield Ok(item.value); } },
-        ),
-      ))
-    })
+    subscriptions(
+      self.fixed_operation(move |relay| relay.subscribe(filters.clone())),
+      self.config.dedup_capacity,
+    )
   }
 
   /// Builds an inert finite request using the group's documented defaults.
@@ -782,40 +754,27 @@ where
     GroupOperationError,
     (),
   > {
-    let pool = self.pool.clone();
-    let members = self.members.clone();
-    let completion_members = members.clone();
-    let dedup_capacity = options.dedup_capacity;
-    let source = OperationSpec::new(move || {
-      let mut merged = TaggedMerge::new();
-      for relay in members.clone() {
-        let child = match pool.relay_identity(relay.clone()) {
-          Ok(pooled) => Box::pin(request_child(&pooled, filters.clone()).activate().map({
-            let relay = relay.clone();
-            move |outcome| RelayTagged {
-              relay: relay.clone(),
-              outcome: outcome.map_err(GroupRelayError::Operation),
-            }
-          })) as crate::streams::BoxStream<_>,
-          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
-            relay: relay.clone(),
-            outcome: Err(GroupRelayError::Pool(Arc::new(error))),
-          }])),
-        };
-        merged.insert(relay, child);
-      }
-      let values = dedup_lru_by(merged, dedup_capacity, |item| match &item.value.outcome {
-        Ok(RequestEvent::Event(event)) => Some(event.id.clone()),
-        _ => None,
-      })
-      .map(|item| Ok(GroupItem::Relay(item.value)));
-      Ok(((), Box::pin(values) as crate::streams::BoxStream<_>))
-    });
+    let completion_members = self.members.clone();
+    let source = self.fixed_operation(move |relay| request_child(relay, filters.clone()));
     OperationSpec::from_steps(move || {
+      // Request settlement belongs to the configured condition. Child
+      // exhaustion alone does not settle a failed original member.
+      let values = dedup_lru_by(
+        source.activate(),
+        options.dedup_capacity,
+        |item| match item {
+          Ok(RelayTagged {
+            outcome: Ok(RequestEvent::Event(event)),
+            ..
+          }) => Some(event.id.clone()),
+          _ => None,
+        },
+      )
+      .map(|item| item.map(GroupItem::Relay));
       Ok((
         (),
         request_completion(
-          Box::pin(source.clone().activate()),
+          Box::pin(values),
           options.clone(),
           Some(completion_members.clone()),
           FailureSettlement::EoseOrClosed,
@@ -836,34 +795,104 @@ where
     GroupOperationError,
     (),
   > {
+    self.fixed_operation(move |relay| relay.publish(event.clone()))
+  }
+
+  fn fixed_operation<T, E, Build>(
+    &self,
+    build: Build,
+  ) -> OperationSpec<RelayTagged<T, GroupRelayError<F::Error, E>>, GroupOperationError, ()>
+  where
+    T: Send + 'static,
+    E: Send + 'static,
+    Build: Fn(&PooledRelay<F::Socket>) -> OperationSpec<T, PooledRelayError<E>, ()>
+      + Send
+      + Sync
+      + 'static,
+  {
     let pool = self.pool.clone();
     let members = self.members.clone();
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       let mut merged = TaggedMerge::new();
-      for relay in members.clone() {
-        let child = match pool.relay_identity(relay.clone()) {
-          Ok(pooled) => Box::pin(pooled.publish(event.clone()).activate().map({
-            let relay = relay.clone();
-            move |outcome| RelayTagged {
-              relay: relay.clone(),
-              outcome: outcome.map_err(GroupRelayError::Operation),
-            }
-          })) as crate::streams::BoxStream<_>,
-          Err(error) => Box::pin(futures_util::stream::iter([RelayTagged {
-            relay: relay.clone(),
-            outcome: Err(GroupRelayError::Pool(Arc::new(error))),
-          }])),
-        };
-        merged.insert(relay, child);
+      for relay in &members {
+        add_child(&mut merged, &pool, relay.clone(), &build);
       }
-      Ok((
-        (),
-        Box::pin(
-          stream! { let mut merged = Box::pin(merged); while let Some(item) = merged.next().await { yield Ok(item.value); } },
-        ),
-      ))
+      let values = stream! {
+        while let Some(item) = next_relay(&mut merged).await {
+          if merged.is_empty() {
+            yield Step::Last(Ok(item));
+            return;
+          }
+          yield Step::More(Ok(item));
+        }
+      };
+      Ok(((), Box::pin(values)))
     })
   }
+}
+
+type Children<T, E> = TaggedMerge<RelayIdentity, (Result<T, E>, bool)>;
+
+fn add_child<F: RelayFactory, T: Send + 'static, E: Send + 'static>(
+  merged: &mut Children<T, GroupRelayError<F::Error, E>>,
+  pool: &RelayPool<F>,
+  relay: RelayIdentity,
+  build: impl FnOnce(&PooledRelay<F::Socket>) -> OperationSpec<T, PooledRelayError<E>, ()>,
+) {
+  match pool.relay_identity(relay.clone()) {
+    Ok(pooled) => {
+      let values = build(&pooled)
+        .activate()
+        .deliveries()
+        .map(|(item, last)| (item.map_err(GroupRelayError::Operation), last));
+      merged.insert(relay, values);
+    }
+    Err(error) => merged.insert(
+      relay,
+      futures_util::stream::iter([(Err(GroupRelayError::Pool(Arc::new(error))), true)]),
+    ),
+  }
+}
+
+// StreamMap normally removes a child on its next poll. Retire known final
+// deliveries now, without polling siblings or treating recoverable lag as EOF.
+async fn next_relay<T, E>(merged: &mut Children<T, E>) -> Option<RelayTagged<T, E>> {
+  let item = merged.next().await?;
+  let (outcome, last) = item.value;
+  if last {
+    merged.remove(&item.key);
+  }
+  Some(RelayTagged {
+    relay: item.key,
+    outcome,
+  })
+}
+
+fn subscriptions<E: Send + 'static, M: Send + 'static>(
+  source: OperationSpec<RelayTagged<SubscriptionEvent, E>, M, ()>,
+  capacity: Capacity,
+) -> OperationSpec<RelayTagged<SubscriptionEvent, E>, M, ()> {
+  OperationSpec::from_steps(move || {
+    let values = dedup_lru_by(
+      source.activate().deliveries(),
+      capacity,
+      |(item, _)| match item {
+        Ok(RelayTagged {
+          outcome: Ok(SubscriptionEvent::Event(event)),
+          ..
+        }) => Some(event.id.clone()),
+        _ => None,
+      },
+    )
+    .map(|(item, last)| {
+      if last {
+        Step::Last(item)
+      } else {
+        Step::More(item)
+      }
+    });
+    Ok(((), Box::pin(values)))
+  })
 }
 
 /// The standard fixed group backed by the WebSocket pool factory.
@@ -942,22 +971,10 @@ where
     GroupOperationError<ShareError<M>>,
     (),
   > {
-    let source = self.dynamic_operation(move |relay| relay.subscribe(filters.clone()));
-    let dedup_capacity = self.config.dedup_capacity;
-    OperationSpec::new(move || {
-      let values = dedup_lru_by(
-        source.clone().activate(),
-        dedup_capacity,
-        |item| match item {
-          Ok(RelayTagged {
-            outcome: Ok(SubscriptionEvent::Event(event)),
-            ..
-          }) => Some(event.id.clone()),
-          _ => None,
-        },
-      );
-      Ok(((), Box::pin(values)))
-    })
+    subscriptions(
+      self.dynamic_operation(move |relay| relay.subscribe(filters.clone())),
+      self.config.dedup_capacity,
+    )
   }
 
   /// Builds an inert dynamic finite-request operation. The membership tree is
@@ -1049,14 +1066,18 @@ where
       + 'static,
   {
     let source = self.dynamic_updates(build);
-    OperationSpec::new(move || {
-      let values = source.clone().activate().filter_map(|item| async move {
-        match item {
-          Ok(GroupItem::Members(_)) => None,
-          Ok(GroupItem::Relay(item)) => Some(Ok(item)),
-          Err(error) => Some(Err(error)),
-        }
-      });
+    OperationSpec::from_steps(move || {
+      let values = source
+        .activate()
+        .deliveries()
+        .filter_map(|(item, last)| async move {
+          match item {
+            Ok(GroupItem::Members(_)) => None,
+            Ok(GroupItem::Relay(item)) if last => Some(Step::Last(Ok(item))),
+            Ok(GroupItem::Relay(item)) => Some(Step::More(Ok(item))),
+            Err(error) => Some(Step::Last(Err(error))),
+          }
+        });
       Ok(((), Box::pin(values)))
     })
   }
@@ -1081,7 +1102,7 @@ where
     let membership = self.membership.clone();
     let capacity = self.config.membership_capacity;
     let build = Arc::new(build);
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       let pool = pool.clone();
       let membership = membership.clone();
       let build = Arc::clone(&build);
@@ -1092,15 +1113,21 @@ where
         let mut membership_open = true;
         loop {
           if !membership_open {
-            while let Some(item) = merged.next().await { yield Ok(GroupItem::Relay(item.value)); }
+            while let Some(item) = next_relay(&mut merged).await {
+              if merged.is_empty() {
+                yield Step::Last(Ok(GroupItem::Relay(item)));
+                return;
+              }
+              yield Step::More(Ok(GroupItem::Relay(item)));
+            }
             return;
           }
           let update = if merged.is_empty() { membership.next().await } else {
             tokio::select! {
               biased;
               member = membership.next() => member,
-              item = merged.next() => {
-                if let Some(item) = item { yield Ok(GroupItem::Relay(item.value)); }
+              item = next_relay(&mut merged) => {
+                if let Some(item) = item { yield Step::More(Ok(GroupItem::Relay(item))); }
                 continue;
               }
             }
@@ -1109,21 +1136,17 @@ where
             Some(Ok(next)) => {
               let next = next.into_iter().collect::<BTreeSet<_>>();
               if next.len() > capacity.get() {
-                yield Err(GroupOperationError::TooManyMembers { capacity: capacity.get(), actual: next.len() });
+                yield Step::Last(Err(GroupOperationError::TooManyMembers { capacity: capacity.get(), actual: next.len() }));
                 return;
               }
               for relay in current.difference(&next) { merged.remove(relay); }
               for relay in next.difference(&current).cloned() {
-                let child = match pool.relay_identity(relay.clone()) {
-                  Ok(pooled) => Box::pin(build(&pooled).activate().map({ let relay = relay.clone(); move |outcome| RelayTagged { relay: relay.clone(), outcome: outcome.map_err(GroupRelayError::Operation) } })) as crate::streams::BoxStream<_>,
-                  Err(error) => Box::pin(futures_util::stream::iter([RelayTagged { relay: relay.clone(), outcome: Err(GroupRelayError::Pool(Arc::new(error))) }])),
-                };
-                merged.insert(relay, child);
+                add_child(&mut merged, &pool, relay, &*build);
               }
               current = next;
-              yield Ok(GroupItem::Members(current.clone()));
+              yield Step::More(Ok(GroupItem::Members(current.clone())));
             }
-            Some(Err(error)) => { yield Err(GroupOperationError::Membership(error)); return; }
+            Some(Err(error)) => { yield Step::Last(Err(GroupOperationError::Membership(error))); return; }
             None => membership_open = false,
           }
         }

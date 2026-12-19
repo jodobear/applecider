@@ -1921,3 +1921,299 @@ async fn queued_ack_cannot_beat_elapsed_deadline() {
     driver.await.unwrap().unwrap();
   }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Resume {
+  Immediate,
+  AfterTimer,
+  BeforeTimer,
+}
+
+impl Resume {
+  const ALL: [Self; 3] = [Self::Immediate, Self::AfterTimer, Self::BeforeTimer];
+
+  async fn next<S: Stream + Unpin>(self, op: &mut S) -> Option<S::Item> {
+    match self {
+      Self::Immediate => op.next().await,
+      Self::AfterTimer => {
+        tokio::time::advance(2 * LIMIT).await;
+        op.next().await
+      }
+      Self::BeforeTimer => {
+        let start = tokio::time::Instant::now();
+        tokio::join!(biased; tokio::time::advance(2 * LIMIT), async {
+          assert!(start.elapsed() >= 2 * LIMIT);
+          op.next().await
+        })
+        .1
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observed_publication_never_retries_after_last_ack() {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for condition in ["empty", "pending", "observe", "signal", "unfinished"] {
+      for resume in Resume::ALL {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (socket, driver) = managed_socket_with_connector(
+          "wss://example.test",
+          ConnectionConfig::default(),
+          Arc::new(Script {
+            delay: Duration::ZERO,
+            reply,
+            commands: Some(commands.clone()),
+          }),
+        )
+        .unwrap();
+        let driver = tokio::spawn(driver);
+        let relay = Relay::new(Nip01Codec::new(socket.clone()));
+        let attempt = relay.publish_attempt(event());
+        let signals = Arc::new(AtomicUsize::new(0));
+        let hits = signals.clone();
+        let observed = match condition {
+          "empty" => attempt.complete_when(|_| futures_util::stream::empty::<Result<(), _>>()),
+          "pending" => attempt.complete_when(|_| futures_util::stream::pending::<Result<(), _>>()),
+          "observe" => attempt.complete_when(|view| view.map(|item| item.map(|_| ()))),
+          "signal" => attempt.repeat(1).complete_when(move |view| {
+            let hits = hits.clone();
+            view.skip(1).map(move |item| {
+              item.map(|_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+              })
+            })
+          }),
+          _ => attempt
+            .repeat(1)
+            .complete_when(|_| futures_util::stream::pending::<Result<(), _>>()),
+        };
+        let timed = observed.timeout(
+          LIMIT,
+          ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+        );
+        let retries = Arc::new(AtomicUsize::new(0));
+        let calls = retries.clone();
+        let unfinished = condition == "unfinished" && !matches!(resume, Resume::Immediate);
+        let mut op = if unfinished {
+          timed
+        } else {
+          timed.retry(1, move |error| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+          })
+        }
+        .activate();
+        let expected = if condition == "signal" || condition == "unfinished" && !unfinished {
+          2
+        } else {
+          1
+        };
+        for _ in 0..expected {
+          assert_eq!(
+            op.next().await.unwrap().unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+        }
+        assert_eq!(
+          signals.load(Ordering::SeqCst),
+          usize::from(condition == "signal")
+        );
+        let next = resume.next(&mut op).await;
+        if unfinished {
+          assert!(
+            matches!(next, Some(Err(ShareError::Source(PublishError::Timeout { duration }))) if duration == LIMIT)
+          );
+        } else {
+          assert!(next.is_none(), "{condition} {resume:?} {next:?}");
+        }
+        assert!(op.next().await.is_none());
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        socket.shutdown();
+        driver.await.unwrap().unwrap();
+        let writes = commands
+          .lock()
+          .unwrap()
+          .iter()
+          .filter(|cmd| cmd[0] == "EVENT")
+          .count();
+        // A shared source can start the repeat before downstream resumes.
+        if unfinished {
+          assert!((1..=2).contains(&writes));
+        } else {
+          assert_eq!(writes, expected);
+        }
+      }
+    }
+  }
+}
+
+fn members(closed: bool) -> applecider::streams::OperationSpec<Vec<RelayIdentity>, (), ()> {
+  applecider::streams::OperationSpec::new(move || {
+    let first =
+      futures_util::stream::iter([Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()])]);
+    if closed {
+      Ok(((), Box::pin(first)))
+    } else {
+      Ok(((), Box::pin(first.chain(futures_util::stream::pending()))))
+    }
+  })
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_publication_ends_only_after_final_member_and_membership_eof() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError, RelayGroup};
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for case in ["one", "two", "partial", "closed", "open"] {
+      for resume in Resume::ALL {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (pool, driver) = RelayPool::new(
+          CountingFactory {
+            reply,
+            commands: commands.clone(),
+          },
+          PoolConfig::default().with_operation_capacity(1),
+        )
+        .unwrap();
+        let driver = tokio::spawn(driver);
+        let count = if matches!(case, "two" | "partial") {
+          2
+        } else {
+          1
+        };
+        if matches!(case, "open" | "closed") {
+          let group = DynamicRelayGroup::new(
+            pool.clone(),
+            members(case == "closed"),
+            GroupConfig::default(),
+          );
+          let mut op = group
+            .publish(event())
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+            .activate();
+          assert_eq!(
+            op.next().await.unwrap().unwrap().outcome.unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+          let next = resume.next(&mut op).await;
+          if case == "open" {
+            assert!(
+              matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+            );
+          } else {
+            assert!(next.is_none(), "{resume:?} {next:?}");
+          }
+          assert!(op.next().await.is_none());
+        } else {
+          let group = RelayGroup::new(
+            pool.clone(),
+            ["wss://a.example", "wss://b.example"]
+              .into_iter()
+              .take(count)
+              .map(|s| RelayIdentity::try_new(s).unwrap()),
+          )
+          .unwrap();
+          let partial = case == "partial" && !matches!(resume, Resume::Immediate);
+          let timed = group
+            .publish(event())
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT });
+          let mut op = if partial {
+            timed
+          } else {
+            timed.retry(1, |_| panic!("unexpected retry predicate"))
+          }
+          .activate();
+          let mut seen = std::collections::BTreeSet::new();
+          for _ in 0..if partial { 1 } else { count } {
+            let item = op.next().await.unwrap().unwrap();
+            assert!(seen.insert(item.relay));
+            assert_eq!(
+              item.outcome.unwrap().accepted,
+              matches!(reply, Reply::AcceptedPublish)
+            );
+          }
+          let next = resume.next(&mut op).await;
+          if partial {
+            assert!(
+              matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+            );
+          } else {
+            assert!(next.is_none(), "{case} {resume:?} {next:?}");
+          }
+          assert!(op.next().await.is_none());
+        }
+        pool.shutdown();
+        driver.await.unwrap().unwrap();
+        assert_eq!(
+          commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "EVENT")
+            .count(),
+          count
+        );
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_live_closed_ends_but_eose_keeps_deadline() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError, RelayGroup};
+  async fn check<E, M>(
+    spec: applecider::streams::OperationSpec<
+      applecider::relay::RelayTagged<SubscriptionEvent, E>,
+      GroupOperationError<M>,
+      (),
+    >,
+    reply: Reply,
+    resume: Resume,
+  ) where
+    E: std::fmt::Debug + Send + 'static,
+    M: std::fmt::Debug + Clone + Send + 'static,
+  {
+    let mut op = spec
+      .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+      .activate();
+    let first = op.next().await.unwrap().unwrap().outcome.unwrap();
+    assert!(matches!(
+      (reply, first),
+      (Reply::Eose, SubscriptionEvent::Eose) | (Reply::Closed, SubscriptionEvent::Closed { .. })
+    ));
+    let next = resume.next(&mut op).await;
+    if matches!(reply, Reply::Closed) {
+      assert!(next.is_none(), "{resume:?} {next:?}");
+    } else {
+      assert!(
+        matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+      );
+    }
+    assert!(op.next().await.is_none());
+  }
+
+  for reply in [Reply::Eose, Reply::Closed] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (pool, driver) = RelayPool::new(
+        CountingFactory { reply, commands },
+        PoolConfig::default().with_operation_capacity(1),
+      )
+      .unwrap();
+      let driver = tokio::spawn(driver);
+      let fixed = RelayGroup::new(
+        pool.clone(),
+        [RelayIdentity::try_new("wss://a.example").unwrap()],
+      )
+      .unwrap();
+      let dynamic = DynamicRelayGroup::new(pool.clone(), members(true), GroupConfig::default());
+      check(fixed.subscribe(vec![Filter::default()]), reply, resume).await;
+      check(dynamic.subscribe(vec![Filter::default()]), reply, resume).await;
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+    }
+  }
+}

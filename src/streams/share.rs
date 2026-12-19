@@ -274,7 +274,11 @@ where
 
   /// Returns a view which acquires demand only on its first poll.
   pub fn events(&self) -> SharedView<T, E> {
-    SharedView {
+    SharedView(View::Direct(self.subscription()))
+  }
+
+  fn subscription(&self) -> Subscription<T, E> {
+    Subscription {
       inner: Arc::clone(&self.inner),
       state: ViewState::Cold,
       lease_generation: None,
@@ -327,16 +331,44 @@ enum ViewState<T, E> {
 /// let _ = shared.events();
 /// ```
 #[must_use = "shared views receive no values unless polled"]
-pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static> {
+pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static>(View<T, E>);
+
+// complete_when shares (value, finality) so each buffered value keeps its
+// own marker. The caller's condition sees only the original values.
+enum View<T: Clone + Send + 'static, E: Clone + Send + 'static> {
+  Direct(Subscription<T, E>),
+  Observer(Subscription<(T, bool), E>),
+}
+
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Shared<(T, bool), E> {
+  pub(super) fn observer(&self) -> SharedView<T, E> {
+    SharedView(View::Observer(self.subscription()))
+  }
+}
+
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Stream for SharedView<T, E> {
+  type Item = Result<T, ShareError<E>>;
+
+  fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    match &mut self.get_mut().0 {
+      View::Direct(view) => Pin::new(view).poll_next(cx),
+      View::Observer(view) => Pin::new(view)
+        .poll_next(cx)
+        .map(|next| next.map(|item| item.map(|(value, _)| value))),
+    }
+  }
+}
+
+struct Subscription<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   inner: Arc<Inner<T, E>>,
   state: ViewState<T, E>,
   lease_generation: Option<u64>,
 }
 
 // Replay and terminal values are never pinned; the receiver is Unpin.
-impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Unpin for SharedView<T, E> {}
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Unpin for Subscription<T, E> {}
 
-impl<T, E> SharedView<T, E>
+impl<T, E> Subscription<T, E>
 where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
@@ -393,7 +425,7 @@ where
   }
 }
 
-impl<T, E> Stream for SharedView<T, E>
+impl<T, E> Stream for Subscription<T, E>
 where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
@@ -436,7 +468,7 @@ where
   }
 }
 
-impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for SharedView<T, E> {
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for Subscription<T, E> {
   fn drop(&mut self) {
     if let Some(generation) = self.lease_generation.take() {
       Inner::release(&self.inner, generation);

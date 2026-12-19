@@ -2610,3 +2610,42 @@ async fn live_terminal_error_releases_demand_before_nested_taps_finish() {
     assert_eq!(socket.closes.load(Ordering::SeqCst), 1);
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn group_live_dedup_and_recoverable_lag_preserve_eose_and_deadline() {
+  use applecider::relay::{PoolConfig, PooledRelayError, SubscriptionEvent};
+  let limit = Duration::from_secs(1);
+  for capacity in [1, 8] {
+    let (pool, _driver) = RelayPool::new(
+      BurstFactory { event_count: 4 },
+      PoolConfig::default().with_operation_capacity(capacity),
+    )
+    .unwrap();
+    let group =
+      RelayGroup::new(pool, [RelayIdentity::try_new("wss://a.example").unwrap()]).unwrap();
+    let mut op = group
+      .subscribe(vec![Filter::default()])
+      .timeout(limit, GroupOperationError::Timeout { duration: limit })
+      .activate();
+    let first = op.next().await.unwrap().unwrap().outcome;
+    if capacity == 1 {
+      assert!(matches!(
+        first,
+        Err(GroupRelayError::Operation(PooledRelayError::Lagged {
+          missed: 4
+        }))
+      ));
+    } else {
+      assert!(matches!(first, Ok(SubscriptionEvent::Event(_))));
+    }
+    assert!(matches!(
+      op.next().await.unwrap().unwrap().outcome,
+      Ok(SubscriptionEvent::Eose)
+    ));
+    tokio::time::advance(2 * limit).await;
+    assert!(
+      matches!(op.next().await, Some(Err(GroupOperationError::Timeout { duration })) if duration == limit)
+    );
+    assert!(op.next().await.is_none());
+  }
+}

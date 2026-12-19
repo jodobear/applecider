@@ -48,60 +48,64 @@ where
   S: Stream<Item = Result<Signal, ShareError<E>>> + Send + 'static,
   Signal: Send + 'static,
 {
-  OperationSpec::new(move || {
-    let source = factory.clone();
+  use futures_util::future::Either::{Left, Right};
+
+  OperationSpec::from_steps(move || {
+    // Both views belong to this activation, even if the condition starts
+    // polling its view after the source has already ended.
     let config = ShareConfig::new(64)
-      .with_error_reset(ResetPolicy::Immediate)
-      .with_complete_reset(ResetPolicy::Immediate)
+      .with_error_reset(ResetPolicy::Never)
+      .with_complete_reset(ResetPolicy::Never)
       .with_ref_count_reset(ResetPolicy::Immediate);
-    let shared = Shared::new(move || Box::pin(source.activate()), config)
-      .expect("constant complete_when share capacity is non-zero");
-    let mut downstream = Box::pin(shared.events());
-    let mut completion = Box::pin(condition(shared.events()));
+    let source = factory.clone();
+    let shared = Shared::new(
+      move || {
+        Box::pin(
+          source
+            .activate()
+            .deliveries()
+            .map(|(item, last)| item.map(|value| (value, last))),
+        )
+      },
+      config,
+    )
+    .expect("constant complete_when share capacity is non-zero");
+    let mut downstream = shared.events();
+    let mut completion = Box::pin(condition(shared.observer()));
     let values = stream! {
       let mut completion_open = true;
       let mut downstream_has_progressed = false;
       loop {
-        if downstream_has_progressed {
+        let next = if downstream_has_progressed {
           tokio::select! {
             biased;
-            item = completion.next(), if completion_open => match item {
-              Some(Ok(_)) => {
-                if let Some(item) = downstream.next().now_or_never().flatten() {
-                  yield item;
-                }
-                return;
-              }
-              Some(Err(error)) => { yield Err(error); return; }
-              None => completion_open = false,
-            },
-            item = downstream.next() => match item {
-              Some(Ok(value)) => yield Ok(value),
-              Some(Err(error)) => { yield Err(error); return; }
-              None => return,
-            },
+            item = completion.next(), if completion_open => Left(item),
+            item = downstream.next() => Right(item),
           }
         } else {
           tokio::select! {
             biased;
-            item = downstream.next() => match item {
-              Some(Ok(value)) => {
-                downstream_has_progressed = true;
-                yield Ok(value);
-              }
-              Some(Err(error)) => { yield Err(error); return; }
-              None => return,
-            },
-            item = completion.next(), if completion_open => match item {
-              Some(Ok(_)) => {
-                if let Some(item) = downstream.next().now_or_never().flatten() {
-                  yield item;
-                }
-                return;
-              }
-              Some(Err(error)) => { yield Err(error); return; }
-              None => completion_open = false,
-            },
+            item = downstream.next() => Right(item),
+            item = completion.next(), if completion_open => Left(item),
+          }
+        };
+        match next {
+          Left(Some(Ok(_))) => {
+            if let Some(item) = downstream.next().now_or_never().flatten() {
+              yield Step::Last(item.map(|(value, _)| value));
+            }
+            return;
+          }
+          Left(Some(Err(error))) | Right(Some(Err(error))) => {
+            yield Step::Last(Err(error));
+            return;
+          }
+          Left(None) => completion_open = false,
+          Right(None) => return,
+          Right(Some(Ok((value, true)))) => { yield Step::Last(Ok(value)); return; }
+          Right(Some(Ok((value, false)))) => {
+            downstream_has_progressed = true;
+            yield Step::More(Ok(value));
           }
         }
       }
@@ -815,6 +819,105 @@ mod tests {
   fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
     let (tx, rx) = mpsc::channel(16);
     (tx, ReceiverStream::new(rx))
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn complete_when_preserves_buffered_prefix_until_signal_or_error() {
+    use crate::streams::{OperationSpec, ShareError};
+    let limit = Duration::from_secs(1);
+    for case in [
+      "signal",
+      "condition error",
+      "source error",
+      "no signal",
+      "early signal",
+    ] {
+      let activations = Arc::new(AtomicUsize::new(0));
+      let count = activations.clone();
+      let source = OperationSpec::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(((), Box::pin(iter([Ok(1), Ok(2), Ok(3), Err("source")]))))
+      });
+      let spec = source
+        .complete_when(move |view| -> crate::streams::BoxStream<Result<(), _>> {
+          match case {
+            "signal" => Box::pin(view.skip(2).map(|item| item.map(|_| ()))),
+            "condition error" => Box::pin(view.map(|_| Err(ShareError::Source("condition")))),
+            "early signal" => Box::pin(iter([Ok(())])),
+            "source error" => Box::pin(futures_util::stream::pending()),
+            _ => Box::pin(futures_util::stream::empty()),
+          }
+        })
+        .timeout(limit, ShareError::Source("timeout"));
+      let mut op = spec.activate();
+      assert_eq!(activations.load(Ordering::SeqCst), 0);
+      if case == "early signal" {
+        assert_eq!(op.next().await, None);
+        tokio::task::yield_now().await;
+        assert_eq!(activations.load(Ordering::SeqCst), 0);
+        continue;
+      }
+      assert_eq!(op.next().await, Some(Ok(1)));
+      match case {
+        "signal" => assert_eq!(op.next().await, Some(Ok(2))),
+        "condition error" => {
+          assert_eq!(op.next().await, Some(Err(ShareError::Source("condition"))))
+        }
+        _ => {
+          assert_eq!(op.next().await, Some(Ok(2)));
+          assert_eq!(op.next().await, Some(Ok(3)));
+          assert_eq!(op.next().await, Some(Err(ShareError::Source("source"))));
+        }
+      }
+      tokio::time::advance(2 * limit).await;
+      assert_eq!(op.next().await, None, "{case}");
+      assert_eq!(activations.load(Ordering::SeqCst), 1);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn complete_when_tracks_each_buffered_delivery_without_restarting() {
+    use crate::streams::{OperationSpec, ShareError, Step};
+    let limit = Duration::from_secs(1);
+    for consume_last in [false, true] {
+      let activations = Arc::new(AtomicUsize::new(0));
+      let count = activations.clone();
+      let source = OperationSpec::from_steps(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(((), Box::pin(iter([Step::More(Ok(1)), Step::Last(Ok(2))]))))
+      });
+      let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+      let gate = ready.clone();
+      let mut op = source
+        .complete_when(move |mut view| {
+          let gate = gate.clone();
+          futures_util::stream::poll_fn(move |cx| {
+            if gate.load(Ordering::SeqCst) {
+              let result = view.poll_next_unpin(cx);
+              assert!(matches!(result, std::task::Poll::Ready(None)));
+              result
+            } else {
+              std::task::Poll::Pending
+            }
+          })
+        })
+        .timeout(limit, ShareError::Source("timeout"))
+        .activate();
+      // The source task has buffered both values and finished. Attaching the
+      // condition now must not start another generation.
+      assert_eq!(op.next().await, Some(Ok(1)));
+      ready.store(true, Ordering::SeqCst);
+      if consume_last {
+        assert_eq!(op.next().await, Some(Ok(2)));
+        tokio::task::yield_now().await;
+      }
+      tokio::time::advance(2 * limit).await;
+      if !consume_last {
+        assert_eq!(op.next().await, Some(Err(ShareError::Source("timeout"))));
+      }
+      assert_eq!(op.next().await, None);
+      assert_eq!(activations.load(Ordering::SeqCst), 1);
+    }
   }
 
   #[tokio::test]

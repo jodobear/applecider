@@ -273,6 +273,17 @@ impl<T, E, L> Operation<T, E, L> {
     }
   }
 
+  // Capture finality in the same poll as the item, before any merge or
+  // broadcast can separate it from the producing operation.
+  pub(crate) fn deliveries(mut self) -> impl Stream<Item = (Result<T, E>, bool)> {
+    use futures_util::StreamExt;
+    async_stream::stream! {
+      while let Some(item) = self.next().await {
+        yield (item, self.has_final_item());
+      }
+    }
+  }
+
   pub(super) fn forward_step(&self, item: Result<T, E>) -> Step<Result<T, E>> {
     if self.is_terminated() {
       Step::Last(item)
