@@ -4,15 +4,39 @@ use crate::streams::BoxStream;
 use futures_util::Stream;
 use futures_util::stream::FusedStream;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::streams::operators::SharedOperationSpec;
 use crate::streams::share::SourceStatus;
 
-type Activator<T, E, L> =
-  dyn Fn() -> Result<(L, OperationStream<Result<T, E>>), E> + Send + Sync + 'static;
+// Before any item reaches downstream, a deadline must still see a failed
+// observer. Sequential operators share a slot, replacing it on each attempt.
+// A worker may itself observe another source, so it gets a separate slot.
+#[derive(Default)]
+pub(super) struct DeadlineWatch(Mutex<Option<Arc<dyn SourceStatus>>>);
+
+impl DeadlineWatch {
+  pub(super) fn observe(&self, status: Arc<dyn SourceStatus>) {
+    let previous = self.0.lock().unwrap().replace(status);
+    drop(previous);
+  }
+}
+
+impl SourceStatus for DeadlineWatch {
+  fn check(&self) {
+    let status = self.0.lock().unwrap().clone();
+    if let Some(status) = status {
+      status.check();
+    }
+  }
+}
+
+type Activator<T, E, L> = dyn Fn(Option<Arc<DeadlineWatch>>) -> Result<(L, OperationStream<Result<T, E>>), E>
+  + Send
+  + Sync
+  + 'static;
 
 // Only the producer knows whether a value also ends demand. Ordinary streams
 // can recover from errors, so their items never imply completion.
@@ -115,7 +139,7 @@ impl<T, E, L> OperationSpec<T, E, L> {
     A: Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static,
   {
     Self {
-      activator: Arc::new(move || {
+      activator: Arc::new(move |_| {
         activator().map(|(lease, stream)| (lease, OperationStream::Plain(stream)))
       }),
     }
@@ -125,17 +149,31 @@ impl<T, E, L> OperationSpec<T, E, L> {
   where
     A: Fn() -> Result<(L, BoxStream<Step<Result<T, E>>>), E> + Send + Sync + 'static,
   {
+    Self::from_operator(move |_| activator())
+  }
+
+  pub(super) fn from_operator<A>(activator: A) -> Self
+  where
+    A: Fn(Option<Arc<DeadlineWatch>>) -> Result<(L, BoxStream<Step<Result<T, E>>>), E>
+      + Send
+      + Sync
+      + 'static,
+  {
     Self {
-      activator: Arc::new(move || {
-        activator().map(|(lease, stream)| (lease, OperationStream::Marked(stream)))
+      activator: Arc::new(move |watch| {
+        activator(watch).map(|(lease, stream)| (lease, OperationStream::Marked(stream)))
       }),
     }
   }
 
   /// Constructs a fresh single-consumer operation without acquiring its lease.
   pub fn activate(&self) -> Operation<T, E, L> {
+    self.activate_under(None)
+  }
+
+  pub(super) fn activate_under(&self, watch: Option<Arc<DeadlineWatch>>) -> Operation<T, E, L> {
     Operation {
-      state: OperationState::Unactivated(Some(Arc::clone(&self.activator))),
+      state: OperationState::Unactivated(Some(Arc::clone(&self.activator)), watch),
     }
   }
 
@@ -265,7 +303,7 @@ pub struct Operation<T, E, L> {
 }
 
 enum OperationState<T, E, L> {
-  Unactivated(Option<Arc<Activator<T, E, L>>>),
+  Unactivated(Option<Arc<Activator<T, E, L>>>, Option<Arc<DeadlineWatch>>),
   Active {
     _lease: L,
     finishing: bool,
@@ -349,11 +387,11 @@ impl<T, E, L> Stream for Operation<T, E, L> {
 
     loop {
       match &mut this.state {
-        OperationState::Unactivated(activator) => {
+        OperationState::Unactivated(activator, watch) => {
           let activator = activator
             .take()
             .expect("an unactivated operation retains its activator");
-          this.state = match activator() {
+          this.state = match activator(watch.take()) {
             Ok((lease, stream)) => OperationState::Active {
               _lease: lease,
               finishing: false,

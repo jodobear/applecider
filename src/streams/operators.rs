@@ -12,6 +12,7 @@
 //! shared source means *someone* has to poll it — and this crate never decides
 //! that for you.
 
+use super::share::SourceStatus;
 use super::{
   BoxStream, Capacity, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig,
   ShareError, Shared, SharedView, Step, StreamError,
@@ -64,11 +65,15 @@ where
 {
   use futures_util::future::Either::{Left, Right};
 
-  OperationSpec::from_steps(move || {
+  OperationSpec::from_operator(move |watch| {
+    let inner = watch.as_ref().map(|_| Arc::default());
     let source = factory
-      .activate()
+      .activate_under(inner.clone())
       .deliveries(|child, item| item.map(|value| child.forward_step(value)));
     let (mut downstream, completion) = super::share::observe(source, &condition);
+    if let (Some(watch), Some(inner)) = (watch, inner) {
+      watch.observe(downstream.status(Some(inner)));
+    }
     let mut completion = Box::pin(completion);
     let values = stream! {
       let mut completion_open = true;
@@ -244,8 +249,9 @@ where
   L: Send + 'static,
 {
   let timeout_error = Arc::new(std::sync::Mutex::new(timeout_error));
-  OperationSpec::from_steps(move || {
-    let mut child = Box::pin(factory.activate());
+  OperationSpec::from_operator(move |watch| {
+    let watch = watch.unwrap_or_default();
+    let mut child = Box::pin(factory.activate_under(Some(watch.clone())));
     let error = timeout_error
       .lock()
       .expect("timeout error poisoned")
@@ -265,6 +271,7 @@ where
           biased;
           _ = &mut deadline, if !child.has_final_item() => {
             // Never turn a known task failure into a retryable timeout.
+            watch.check();
             if let Some(source) = child.source_status() {
               source.check();
             }
@@ -296,13 +303,13 @@ where
   P: Fn(&E) -> bool + Send + Sync + 'static,
 {
   let retryable = Arc::new(retryable);
-  OperationSpec::from_steps(move || {
+  OperationSpec::from_operator(move |watch| {
     let factory = factory.clone();
     let retryable = Arc::clone(&retryable);
     let values = stream! {
       let mut remaining = retries;
       'attempt: loop {
-        let mut child = factory.activate();
+        let mut child = factory.activate_under(watch.clone());
         while let Some(item) = child.next().await {
           if let Err(error) = &item {
             child.stop_on_error();
@@ -330,12 +337,12 @@ where
   E: Send + 'static,
   L: Send + 'static,
 {
-  OperationSpec::from_steps(move || {
+  OperationSpec::from_operator(move |watch| {
     let factory = factory.clone();
     let values = stream! {
       let mut remaining = repeats;
       loop {
-        let mut child = factory.activate();
+        let mut child = factory.activate_under(watch.clone());
         while let Some(item) = child.next().await {
           if item.is_err() {
             child.stop_on_error();
@@ -375,12 +382,12 @@ where
   let on_next = Arc::new(on_next);
   let on_complete = Arc::new(on_complete);
   let on_cancel = Arc::new(on_cancel);
-  OperationSpec::from_steps(move || {
+  OperationSpec::from_operator(move |watch| {
     let next = Arc::clone(&on_next);
     let complete = Arc::clone(&on_complete);
     let cancel = Arc::clone(&on_cancel);
     let mut tapped = tap(
-      factory.activate(),
+      factory.activate_under(watch),
       move |item| next(item),
       move || complete(),
       move || cancel(),
@@ -1573,6 +1580,55 @@ mod tests {
       repeated.activate().collect::<Vec<_>>().await,
       vec![Ok(7usize), Ok(7usize)]
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn deadline_checks_the_replacement_worker_before_its_first_delivery() {
+    use crate::streams::{OperationSpec, ShareError};
+    for fail in [false, true] {
+      let attempts = Arc::new(AtomicUsize::new(0));
+      let starts = attempts.clone();
+      let ready = Arc::new(tokio::sync::Notify::new());
+      let signal = ready.clone();
+      let mut op = OperationSpec::new(move || {
+        let item = match starts.fetch_add(1, Ordering::SeqCst) {
+          0 => Err("retry"),
+          1 => Ok(7),
+          _ => panic!("extra activation"),
+        };
+        Ok(((), Box::pin(iter([item]))))
+      })
+      .tap(
+        move |item| {
+          if item.is_ok() {
+            signal.notify_one();
+            assert!(!fail, "second worker failed");
+          }
+        },
+        || {},
+        || {},
+      )
+      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+      .retry(1, |error| matches!(error, ShareError::Source("retry")))
+      .timeout(Duration::from_secs(2), ShareError::Source("timeout"))
+      .activate();
+      tokio::select! {
+        biased;
+        _ = ready.notified() => {},
+        item = op.next() => panic!("premature delivery: {item:?}"),
+      }
+      tokio::time::advance(Duration::from_secs(3)).await;
+      let result = tokio::spawn(async move { op.next().await }).await;
+      if fail {
+        assert_eq!(
+          result.unwrap_err().into_panic().downcast_ref::<&str>(),
+          Some(&"second worker failed")
+        );
+      } else {
+        assert_eq!(result.unwrap(), Some(Err(ShareError::Source("timeout"))));
+      }
+      assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
   }
 
   #[tokio::test(start_paused = true)]

@@ -2634,3 +2634,229 @@ async fn group_live_closed_ends_but_eose_keeps_deadline() {
     }
   }
 }
+// Paused, single-thread runtime. After notify, the worker finishes unwinding
+// before the test can resume. Downstream has received no delivery yet.
+async fn check_first_delivery(callback: Option<&'static str>, late: bool, wrapped: bool) {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  let reply = if callback.is_some() {
+    Reply::AcceptedPublish
+  } else {
+    Reply::AckSecondPublish
+  };
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let callback_done = Arc::new(tokio::sync::Notify::new());
+  let signalled = callback_done.clone();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let observed = hits.clone();
+  let fail_once = move |stage| {
+    if callback == Some(stage) && observed.fetch_add(1, SeqCst) == 0 {
+      signalled.notify_one();
+      std::panic::panic_any(stage);
+    }
+  };
+  let fail_ack = fail_once.clone();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let attempt = relay
+    .publish_attempt(event())
+    .tap(
+      move |ack| {
+        assert!(ack.as_ref().unwrap().accepted);
+        fail_ack("ACK");
+      },
+      move || fail_once("EOF"),
+      || {},
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>());
+  let attempt = if wrapped {
+    attempt
+      .tap(|_| {}, || {}, || {})
+      .retry(1, |_| false)
+      .repeat(0)
+  } else {
+    attempt
+  };
+  let mut op = attempt
+    .timeout(
+      LIMIT,
+      ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+    )
+    .retry(1, move |error| {
+      retries.fetch_add(1, SeqCst);
+      matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+    })
+    .activate();
+  assert!(op.next().now_or_never().is_none());
+  if callback.is_some() {
+    timeout(LIMIT, callback_done.notified()).await.unwrap();
+    assert_eq!(hits.load(SeqCst), 1);
+    if late {
+      tokio::time::advance(2 * LIMIT).await;
+    }
+  }
+  let result = timeout(3 * LIMIT, tokio::spawn(op.collect::<Vec<_>>()))
+    .await
+    .unwrap();
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  let writes = commands
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|cmd| cmd[0] == "EVENT")
+    .count();
+  let retries = calls.load(SeqCst);
+  if let Some(stage) = callback {
+    assert_eq!((writes, retries), (1, 0));
+    assert_eq!(
+      result.unwrap_err().into_panic().downcast_ref::<&str>(),
+      Some(&stage)
+    );
+  } else {
+    assert_eq!((writes, retries), (2, 1));
+    let acks = result.unwrap();
+    assert_eq!(acks.len(), 1);
+    assert!(acks[0].as_ref().unwrap().accepted);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_ack_panic_across_deadline() {
+  check_first_delivery(Some("ACK"), true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_eof_panic_across_deadline() {
+  check_first_delivery(Some("EOF"), true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_panic_before_deadline() {
+  check_first_delivery(Some("ACK"), false, false).await;
+  check_first_delivery(Some("EOF"), false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_genuine_silence() {
+  check_first_delivery(None, false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_panic_survives_intervening_operators() {
+  check_first_delivery(Some("ACK"), true, true).await;
+  check_first_delivery(Some("EOF"), true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_observer_failure_before_first_delivery_cannot_republish() {
+  use applecider::streams::ShareError;
+  use std::sync::{
+    atomic::{AtomicUsize, Ordering::SeqCst},
+    mpsc,
+  };
+
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(
+    Duration::ZERO,
+    Reply::AcceptedPublish,
+    Some(commands.clone()),
+  );
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let (entered, unwinding) = mpsc::channel();
+  let (resume, wait) = mpsc::channel();
+  let wait = Mutex::new(wait);
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let observed = hits.clone();
+  let mut op = relay
+    .publish_attempt(event())
+    .tap(
+      move |ack| {
+        assert!(ack.as_ref().unwrap().accepted);
+        if observed.fetch_add(1, SeqCst) == 0 {
+          panic!("first ACK");
+        }
+      },
+      || {},
+      || {},
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+    .tap(
+      |_| {},
+      || {},
+      move || {
+        // Inner join consumed the failure. Outer worker is still unwinding.
+        if std::thread::panicking() {
+          let _ = entered.send(());
+          let _ = wait.lock().unwrap().recv_timeout(4 * LIMIT);
+        }
+      },
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+    .timeout(
+      LIMIT,
+      ShareError::Source(ShareError::Source(PublishError::Timeout {
+        duration: LIMIT,
+      })),
+    )
+    .retry(1, move |error| {
+      retries.fetch_add(1, SeqCst);
+      matches!(
+        error,
+        ShareError::Source(ShareError::Source(PublishError::Timeout { .. }))
+      )
+    })
+    .activate();
+  let started = tokio::time::Instant::now();
+  assert!(op.next().now_or_never().is_none());
+
+  // Poll downstream off-thread while the only runtime worker is gated.
+  let runtime = tokio::runtime::Handle::current();
+  let (done, result) = tokio::sync::oneshot::channel();
+  let reader = std::thread::spawn(move || {
+    unwinding.recv_timeout(LIMIT).unwrap();
+    let _guard = runtime.enter();
+    let _ = tokio::time::advance(2 * LIMIT).now_or_never();
+    assert!(started.elapsed() >= 2 * LIMIT);
+    let first = std::panic::AssertUnwindSafe(op.next())
+      .catch_unwind()
+      .now_or_never();
+    resume.send(()).unwrap();
+    assert!(done.send((op, first)).is_ok());
+  });
+  let (mut op, first) = result.await.unwrap();
+  reader.join().unwrap();
+  // If the deadline incorrectly retried, let the second publication finish.
+  let result = match first {
+    Some(result) => result,
+    None => timeout(
+      LIMIT,
+      std::panic::AssertUnwindSafe(op.next()).catch_unwind(),
+    )
+    .await
+    .unwrap(),
+  };
+  drop(op);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  let writes = commands
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|cmd| cmd[0] == "EVENT")
+    .count();
+  let retries = calls.load(SeqCst);
+  let acks = hits.load(SeqCst);
+  assert_eq!((writes, acks, retries), (1, 1, 0));
+  assert_eq!(
+    result.unwrap_err().downcast_ref::<&str>(),
+    Some(&"shared source task exited without a terminal result")
+  );
+}
