@@ -188,7 +188,7 @@
     "phase": "E",
     "behavior": "Comparable live feed latency, queue delay, memory and verification cost at all roadmap scales.",
     "kind": "external",
-    "next": "Follow Timeline docs/live-cost-replay.md. Check all 12 dense and sparse pairs across 512, 8192 and 65536 with JS and full WASM. Match deliveries, visible p95, offer-to-verifier delay, verified events per second, peak bytes, requests and verification counts. Preserve timing exclusions. Paced rates do not measure capacity."
+    "next": "Follow Timeline docs/live-cost-replay.md. Check diagnostic coverage for all 12 combinations of dense or sparse, 512, 8192 or 65536, and JS or full WASM. Match deliveries, visible p95, offer-to-verifier delay, verified events per second, peak bytes, requests and verification counts. Preserve timing exclusions. Paced rates do not measure capacity."
   },
   {
     "id": "required-external-cli",
