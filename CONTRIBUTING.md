@@ -14,6 +14,13 @@ Describe caller's problem and observable acceptance criteria. Add reproduction, 
 
 Example: relay replies before initiating operation listens. Success means immediate EOSE reaches request, immediate OK reaches publisher, delayed replies still work.
 
+## Upstream contributions
+
+- Record Applesauce bugs, test gaps and docs opportunities in [contribution log](docs/UPSTREAM.md) when found. Link existing evidence; label unverified claims.
+- Before handoff, check new deviations and workarounds have entries. Assign next action when taking ownership.
+- Before submitting, check current upstream, search issues/PRs, add standalone regression plus control. Follow upstream reporting policy.
+- Track issue/PR, fix SHA and released version. Recheck open entries on pin updates and releases. Remote writes need task authorization.
+
 ## PR scope
 
 One coherent review question per PR. Follow [incremental delivery](docs/PRODUCT.md#incremental-delivery). Reproduce failure or identify inaccurate claim. Check existing implementation first. Follow [STYLE.md](STYLE.md) for Rust changes.
