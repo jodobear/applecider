@@ -67,8 +67,7 @@ where
   OperationSpec::from_steps(move || {
     let source = factory
       .activate()
-      .deliveries()
-      .map(|(item, last)| item.map(|value| (value, last)));
+      .deliveries(|child, item| item.map(|value| child.forward_step(value)));
     let (mut downstream, completion) = super::share::observe(source, &condition);
     let mut completion = Box::pin(completion);
     let values = stream! {
@@ -92,9 +91,13 @@ where
           Left(Some(Ok(_))) => break downstream.next().now_or_never().flatten(),
           Left(Some(Err(error))) => break Some(Err(error)),
           Left(None) => completion_open = false,
-          Right(Some(Ok((value, false)))) => {
+          Right(Some(Ok(Step::More(value)))) => {
             downstream_has_progressed = true;
             yield Step::More(Ok(value));
+          }
+          Right(Some(Ok(Step::Watching(value, status)))) => {
+            downstream_has_progressed = true;
+            yield Step::Watching(Ok(value), status);
           }
           Right(last) => break last,
         }
@@ -105,11 +108,11 @@ where
       let closed = downstream.is_ending();
       match last {
         Some(Err(error)) => { yield Step::Last(Err(error)); return; }
-        Some(Ok((value, false))) if !closed => { yield Step::Last(Ok(value)); return; }
+        Some(Ok(Step::More(value) | Step::Watching(value, _))) if !closed => { yield Step::Last(Ok(value)); return; }
         None if !closed => return,
         // Deliver the final value now. A tap can still panic in its EOF
         // callback, so check the task before repeat can restart.
-        Some(Ok((value, _))) => yield Step::Finishing(Ok(value)),
+        Some(Ok(step)) => yield Step::Finishing(Ok(step.into_value())),
         None => {}
       }
       downstream.join().await;
@@ -258,6 +261,10 @@ where
         tokio::select! {
           biased;
           _ = &mut deadline, if !child.has_final_item() => {
+            // Never turn a known task failure into a retryable timeout.
+            if let Some(source) = child.source_status() {
+              source.check();
+            }
             drop(child);
             yield Step::Last(Err(error));
             return;
@@ -331,7 +338,7 @@ where
             child.stop_on_error();
             remaining = 0;
           }
-          if remaining == 0 {
+          if remaining == 0 || !child.has_final_item() {
             yield child.forward_step(item);
           } else {
             yield Step::More(item);
@@ -380,7 +387,7 @@ where
         if tapped.source.has_final_item() {
           yield Step::Finishing(value);
         } else {
-          yield Step::More(value);
+          yield tapped.source.forward_step(value);
         }
       }
     };

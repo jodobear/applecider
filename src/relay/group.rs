@@ -841,10 +841,12 @@ fn add_child<F: RelayFactory, T: Send + 'static, E: Send + 'static>(
 ) {
   match pool.relay_identity(relay.clone()) {
     Ok(pooled) => {
-      let values = build(&pooled)
-        .activate()
-        .deliveries()
-        .map(|(item, last)| (item.map_err(GroupRelayError::Operation), last));
+      let values = build(&pooled).activate().deliveries(|child, item| {
+        (
+          item.map_err(GroupRelayError::Operation),
+          child.has_final_item(),
+        )
+      });
       merged.insert(relay, values);
     }
     Err(error) => merged.insert(
@@ -874,7 +876,9 @@ fn subscriptions<E: Send + 'static, M: Send + 'static>(
 ) -> OperationSpec<RelayTagged<SubscriptionEvent, E>, M, ()> {
   OperationSpec::from_steps(move || {
     let values = dedup_lru_by(
-      source.activate().deliveries(),
+      source
+        .activate()
+        .deliveries(|child, item| (item, child.has_final_item())),
       capacity,
       |(item, _)| match item {
         Ok(RelayTagged {
@@ -1035,6 +1039,12 @@ where
 
   /// Builds an inert dynamic publication operation that forwards each tagged
   /// acknowledgement or failure without constructing a group summary.
+  ///
+  /// # Panics
+  ///
+  /// An unexpected membership task exit panics on observation. After a
+  /// delivery, an enclosing timeout also checks that task before reporting
+  /// a timeout that could cause a retry.
   pub fn publish(
     &self,
     event: Event,
@@ -1067,17 +1077,16 @@ where
   {
     let source = self.dynamic_updates(build);
     OperationSpec::from_steps(move || {
-      let values = source
-        .activate()
-        .deliveries()
-        .filter_map(|(item, last)| async move {
+      let mut updates = source.activate();
+      let values = stream! {
+        while let Some(item) = updates.next().await {
           match item {
-            Ok(GroupItem::Members(_)) => None,
-            Ok(GroupItem::Relay(item)) if last => Some(Step::Last(Ok(item))),
-            Ok(GroupItem::Relay(item)) => Some(Step::More(Ok(item))),
-            Err(error) => Some(Step::Last(Err(error))),
+            Ok(GroupItem::Members(_)) => continue,
+            Ok(GroupItem::Relay(item)) => yield updates.forward_step(Ok(item)),
+            Err(error) => yield Step::Last(Err(error)),
           }
-        });
+        }
+      };
       Ok(((), Box::pin(values)))
     })
   }
@@ -1127,7 +1136,9 @@ where
               biased;
               member = membership.next() => member,
               item = next_relay(&mut merged) => {
-                if let Some(item) = item { yield Step::More(Ok(GroupItem::Relay(item))); }
+                if let Some(item) = item {
+                  yield Step::Watching(Ok(GroupItem::Relay(item)), membership.source_status());
+                }
                 continue;
               }
             }

@@ -2205,6 +2205,105 @@ fn members(closed: bool) -> applecider::streams::OperationSpec<Vec<RelayIdentity
 }
 
 #[tokio::test(start_paused = true)]
+async fn membership_task_failure_after_ack_cannot_republish() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError};
+  use applecider::streams::OperationSpec;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  for observed in [false, true] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (pool, driver) = RelayPool::new(
+        CountingFactory {
+          reply: Reply::AcceptedPublish,
+          commands: commands.clone(),
+        },
+        PoolConfig::default().with_operation_capacity(1),
+      )
+      .unwrap();
+      let driver = tokio::spawn(driver);
+      let finish = Arc::new(tokio::sync::Notify::new());
+      let release = finish.clone();
+      let membership = OperationSpec::<_, (), ()>::new(move || {
+        let end = release.clone();
+        Ok((
+          (),
+          Box::pin(async_stream::stream! {
+            yield Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()]);
+            end.notified().await;
+          }),
+        ))
+      })
+      .tap(|_| {}, || panic!("membership EOF panic"), || {})
+      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>());
+      let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
+      let calls = Arc::new(AtomicUsize::new(0));
+      let retries = calls.clone();
+      let publication = group.publish(event());
+      let mut op: applecider::streams::BoxStream<bool> = if observed {
+        use applecider::streams::ShareError;
+        Box::pin(
+          publication
+            .tap(|_| {}, || {}, || {})
+            .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+            .timeout(
+              LIMIT,
+              ShareError::Source(GroupOperationError::Timeout { duration: LIMIT }),
+            )
+            .retry(1, move |error| {
+              retries.fetch_add(1, SeqCst);
+              matches!(
+                error,
+                ShareError::Source(GroupOperationError::Timeout { .. })
+              )
+            })
+            .activate()
+            .map(|item| item.unwrap().outcome.unwrap().accepted),
+        )
+      } else {
+        Box::pin(
+          publication
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+            .retry(1, move |error| {
+              retries.fetch_add(1, SeqCst);
+              matches!(error, GroupOperationError::Timeout { .. })
+            })
+            .activate()
+            .map(|item| item.unwrap().outcome.unwrap().accepted),
+        )
+      };
+      assert_eq!(op.next().await, Some(true));
+      finish.notify_one();
+      // Let both source tasks exit before crossing the deadline.
+      tokio::time::sleep(Duration::from_millis(1)).await;
+      let result = timeout(
+        3 * LIMIT,
+        tokio::spawn(async move { resume.next(&mut op).await }),
+      )
+      .await
+      .unwrap();
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+      let writes = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| cmd[0] == "EVENT")
+        .count();
+      assert_eq!(
+        (writes, calls.load(SeqCst)),
+        (1, 0),
+        "observed={observed} {resume:?} {result:?}"
+      );
+      assert_eq!(
+        result.unwrap_err().into_panic().downcast_ref::<&str>(),
+        Some(&"shared source task exited without a terminal result")
+      );
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn group_publication_ends_only_after_final_member_and_membership_eof() {
   use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError, RelayGroup};
   for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {

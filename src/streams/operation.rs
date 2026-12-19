@@ -9,17 +9,32 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::streams::operators::SharedOperationSpec;
+use crate::streams::share::SourceStatus;
 
 type Activator<T, E, L> =
   dyn Fn() -> Result<(L, OperationStream<Result<T, E>>), E> + Send + Sync + 'static;
 
 // Only the producer knows whether a value also ends demand. Ordinary streams
 // can recover from errors, so their items never imply completion.
+#[derive(Clone)]
 pub(crate) enum Step<T> {
   More(T),
+  // More values are possible, but a background dependency can fail
+  // while the caller holds this delivery across a deadline.
+  Watching(T, Arc<dyn SourceStatus>),
   Last(T),
   // No further items, but a tap still needs to distinguish EOF from drop.
   Finishing(T),
+}
+
+impl<T> Step<T> {
+  pub(super) fn into_value(self) -> T {
+    match self {
+      Self::More(value) | Self::Watching(value, _) | Self::Last(value) | Self::Finishing(value) => {
+        value
+      }
+    }
+  }
 }
 
 enum OperationStream<T> {
@@ -250,6 +265,7 @@ enum OperationState<T, E, L> {
   Active {
     _lease: L,
     finishing: bool,
+    source: Option<Arc<dyn SourceStatus>>,
     stream: OperationStream<Result<T, E>>,
   },
   Terminated,
@@ -280,22 +296,34 @@ impl<T, E, L> Operation<T, E, L> {
     }
   }
 
-  // Capture finality in the same poll as the item, before any merge or
-  // broadcast can separate it from the producing operation.
-  pub(crate) fn deliveries(mut self) -> impl Stream<Item = (Result<T, E>, bool)> {
+  // Capture delivery status in the same poll as the item, before a merge
+  // or broadcast can separate it from the producing operation.
+  pub(crate) fn deliveries<D>(
+    mut self,
+    deliver: impl Fn(&Self, Result<T, E>) -> D,
+  ) -> impl Stream<Item = D> {
     use futures_util::StreamExt;
     async_stream::stream! {
       while let Some(item) = self.next().await {
-        yield (item, self.has_final_item());
+        yield deliver(&self, item);
       }
     }
   }
 
-  pub(super) fn forward_step(&self, item: Result<T, E>) -> Step<Result<T, E>> {
+  pub(super) fn source_status(&self) -> Option<&Arc<dyn SourceStatus>> {
+    match &self.state {
+      OperationState::Active { source, .. } => source.as_ref(),
+      _ => None,
+    }
+  }
+
+  pub(crate) fn forward_step<U>(&self, item: U) -> Step<U> {
     if self.is_terminated() {
       Step::Last(item)
     } else if self.has_final_item() {
       Step::Finishing(item)
+    } else if let Some(source) = self.source_status() {
+      Step::Watching(item, Arc::clone(source))
     } else {
       Step::More(item)
     }
@@ -318,6 +346,7 @@ impl<T, E, L> Stream for Operation<T, E, L> {
             Ok((lease, stream)) => OperationState::Active {
               _lease: lease,
               finishing: false,
+              source: None,
               stream,
             },
             Err(error) => {
@@ -327,7 +356,10 @@ impl<T, E, L> Stream for Operation<T, E, L> {
           };
         }
         OperationState::Active {
-          stream, finishing, ..
+          stream,
+          finishing,
+          source,
+          ..
         } => match stream.poll_next(cx) {
           Poll::Ready(Some(Step::Finishing(item))) => {
             *finishing = true;
@@ -341,7 +373,14 @@ impl<T, E, L> Stream for Operation<T, E, L> {
             this.state = OperationState::Terminated;
             return Poll::Ready(None);
           }
-          Poll::Ready(Some(Step::More(item))) => return Poll::Ready(Some(item)),
+          Poll::Ready(Some(Step::Watching(item, status))) => {
+            *source = Some(status);
+            return Poll::Ready(Some(item));
+          }
+          Poll::Ready(Some(Step::More(item))) => {
+            *source = None;
+            return Poll::Ready(Some(item));
+          }
           Poll::Pending => return Poll::Pending,
         },
         OperationState::Terminated => return Poll::Ready(None),
