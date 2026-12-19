@@ -7,6 +7,9 @@ use applecider::{Event, Filter, VerifiedEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[path = "behavior_reference/relay.rs"]
+mod relay;
+
 fn fixtures() -> Value {
   serde_json::from_str(include_str!("../dev/behavior/reference/events.json")).unwrap()
 }
@@ -152,6 +155,10 @@ fn observe(id: &str) -> Value {
         .string("website")
     ),
     "tag-empty-value" => json!(base.has_tag_value("empty", "")),
+    "relay-count-valid"
+    | "relay-count-invalid"
+    | "relay-abort-lifecycle"
+    | "relay-abort-unsubscribe" => relay::observe(id),
     _ => panic!("No public adapter for {id}"),
   }
 }

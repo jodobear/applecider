@@ -1,4 +1,4 @@
-//! NIP-01 client protocol composition.
+//! NIP-01 client protocol composition and NIP-45 COUNT payload validation.
 //!
 //! Operation factories are inert until an activated operation is first polled.
 //! Live subscriptions keep running after EOSE; finite requests complete at EOSE.
@@ -80,11 +80,13 @@
 //! # }
 //! ```
 
+mod count;
 pub mod group;
 pub mod identity;
 pub mod pool;
 pub mod protocol;
 
+pub use count::{RelayCountResponse, RelayCountResponseError};
 pub use group::{
   DynamicRelayGroup, GroupConfig, GroupConfigError, GroupOperationError, GroupRelayError,
   GroupRequestCondition, GroupRequestOptions, RelayGroup, RelayTagged, WebSocketRelayGroup,

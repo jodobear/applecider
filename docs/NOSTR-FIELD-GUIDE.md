@@ -30,7 +30,8 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | core, event factory and common, typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
 | common, NIP-specific casts and content, note parsing | Unassessed | Decide which projections callers need beyond [profiles](../src/profile.rs). |
 | relay, pool and subscriptions | Partial | [Requests and publication](ARCHITECTURE.md#current-contract-limits) work. Account authentication policy remains open. |
-| relay, counts and reconciliation | Unassessed | Check caller needs and fallback authority separately. See lesson 43. |
+| relay, abort observations | Ported | [Reference replay](../tests/behavior_reference/relay.rs) wraps [`Shutdown::cancelled`](../src/streams/driver.rs) in a one-item stream. Dropping a waiting view releases its wake registration. |
+| relay, counts and reconciliation | Partial | [COUNT payload validation](../src/relay/count.rs) covers the count, approximation flag and sketch encoding. COUNT requests and reconciliation need caller and fallback policies. See lesson 43. |
 | loaders, timeline paging | Deviated | [Changing caps](READ-EXPERIMENTS.md#timeline) keep gaps visible in the [history cursor](../src/sdk/history.rs). |
 | loaders, automatic batching and address lookup | Unassessed | Check sharing, cancellation and source scope before choosing a policy. |
 | signers and accounts, active signer and multiple identities | Deferred | Establish grant and persistence rules first. See lessons 34 and 35. |
