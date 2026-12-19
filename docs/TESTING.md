@@ -12,19 +12,23 @@ Use the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) to 
 
 ### Commands and registry
 
-Central command combines pinned observations and exact native regressions. Grow pinned coverage incrementally across inventory; exhaustive package coverage is no completion gate.
+Use Python 3 and Git. Run `--list` in the checkout to find an ID and see what its replay runs.
 
 ```sh
-dev/behavior/check             # full executable behavior checks
-dev/behavior/check --list      # case inventory
-dev/behavior/check --gaps      # unsupported cases
-dev/behavior/check --case ID   # focused replay
-dev/behavior/check --json      # machine-readable full report
+dev/behavior/check --list
+dev/behavior/check --gaps
+dev/behavior/check --case request-deadline
+dev/behavior/check --json
 ```
 
-`dev/behavior/reference/cases.json` is an array of entries with `id`, `package`, `behavior`, `source`, `phase`, `kind`, and `ts`. Kind is `parity`, `deviation` or `gap`; `ts` and `rust` hold literal expected JSON results. Supported entries also carry `rust`; gaps omit it. An observed TS result is evidence, never an instruction to regenerate Rust expectations. Preserve failing inputs and report selected cases, failures, gaps and skipped work. Inventory output alone proves no execution or coverage.
+`--case` selects one exact ID. Blank or unknown IDs fail. Omit it for the full selection. `--list` and `--gaps` run no tests. Both accept `--case`. The gaps filter includes Rust gaps, pending requirements and exclusions. Other known IDs yield an empty list and exit zero.
 
-Reference execution needs Node 26, npm, curl, tar, sha256sum and Cargo. Runner verifies pinned source archive digest, then uses locked npm dependencies with install scripts disabled. Set `APPLESAUCE_ARCHIVE` to absolute cached archive path; populated npm cache supports `npm_config_offline=true`. Native focus needs Cargo only. `--list` and `--gaps` discover cases without execution. Requirements in `dev/behavior/requirements.json` use `native`, `pending` or `out-of-scope`; only native entries name executable suite/test. Selecting pending/out-of-scope must fail without execution, never count as passing acceptance.
+- `dev/behavior/requirements.json` names exact native Cargo tests and gives next steps for pending and out-of-scope cases. Native replay needs a Rust toolchain with Cargo. It skips reference validation and runs without Node. Pending and excluded IDs fail individual replay without launching tests.
+- `dev/behavior/reference/cases.json` holds literal `ts` expectations and, for parity and deviation, `rust` expectations. Selecting one reference result runs the entire TS reference suite. Parity and deviation also run every paired Rust case through Cargo. Another case can therefore fail the replay. A gap can exit zero with TS evidence alone.
+
+TS execution needs Bash, Node 26, npm, tar and sha256sum. For the source archive, use curl or set `APPLESAUCE_ARCHIVE` to an absolute cached path. The runner checks the pinned digest and installs locked npm dependencies with install scripts disabled. A populated npm cache supports `npm_config_offline=true`.
+
+Add `--json` to any mode. `commands` records attempts and log paths. Package counts compare reported TS observations with named cases in the loaded catalogue. When `reference_loaded` is false, package lists are empty and `next_gaps` covers requirements only. A successful full run can include Rust gaps, pending requirements and exclusions. Only `passed` rows count as passes. Check [downstream replay](#downstream-replay) for application acceptance.
 
 Optional `dev/behavior/reference/run --upstream-core` runs pinned upstream core self-tests only, without Rust parity evidence. [upstream-core.mjs](../dev/behavior/reference/upstream-core.mjs) owns the six observer-spy dependency exclusions and exact source/selection/result checks.
 

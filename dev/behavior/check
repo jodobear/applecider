@@ -209,17 +209,19 @@ class Executor:
 def report(root, args):
     native = requirements(root)
     # Native focus never invokes or requires Node or the reference test target.
-    focused_native = args.case and any(r['id'] == args.case for r in native)
+    focused_native = any(r['id'] == args.case for r in native)
     shared = [] if focused_native else reference_cases(root)
     rows = shared + native
     require(len({r['id'] for r in rows}) == len(rows), 'IDs collide across catalogues')
-    if args.case:
-        require(any(r['id'] == args.case for r in rows), f'unknown case ID: {args.case}')
+    if args.case is not None:
+        require(args.case.strip(), '--case requires a nonblank ID')
         selected = [r for r in rows if r['id'] == args.case]
+        require(selected, f'unknown case ID: {args.case}')
     else:
         selected = rows
     rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
     result = {'revision': rev, 'ts_revision': PIN, 'cases': [], 'commands': [],
+              'reference_loaded': not focused_native,
               'provenance': {'requirements_sha256': digest(root / 'dev/behavior/requirements.json')},
               'scope': 'Named cases only; no package-wide or external-client conformance claim.',
               'worktree_status': subprocess.check_output(['git', 'status', '--porcelain'], cwd=root, text=True).splitlines()}
@@ -256,7 +258,7 @@ def report(root, args):
         except (Invalid, OSError, ValueError) as error:
             result['error'] = str(error)
         result['commands'] = executor.commands
-        if args.case and not executor.commands:
+        if args.case is not None and not executor.commands:
             result.setdefault('error', f'{args.case}: no executable evidence; inspect status and next guidance')
     result['counts'] = dict(sorted(collections.Counter(r['status'] for r in result['cases']).items()))
     result['packages'] = {p: {'exercised': [r['id'] for r in result['cases'] if r.get('package') == p
@@ -271,12 +273,29 @@ def report(root, args):
     return result
 
 
+def focus_scope(rows=None):
+    kinds = {r['kind'] for r in rows} if rows is not None else None
+    if kinds is None or 'native' in kinds:
+        yield 'native runs one exact Cargo test.'
+        if rows is None or any(r.get('suite') == 'profile_cli' for r in rows):
+            yield 'profile_cli builds the profile example first and uses --ignored.'
+    if kinds is None or kinds & {'parity', 'deviation'}:
+        yield 'parity/deviation run all TS cases and all paired Rust cases for one result.'
+    if kinds is None or 'gap' in kinds:
+        yield 'gap runs all TS cases only. Exit 0 still means no Rust evidence.'
+    if kinds is None or kinds & {'pending', 'out-of-scope'}:
+        yield 'pending/out-of-scope have no executable test. Selecting either exits 1.'
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    heading = 'What --case runs without --list or --gaps'
+    help_lines = [heading, *focus_scope(), 'Example: dev/behavior/check --list --case request-deadline']
+    parser = argparse.ArgumentParser(description=__doc__, epilog='\n'.join(help_lines),
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--list', action='store_true', help='list named cases without running tools')
-    mode.add_argument('--gaps', action='store_true', help='show Rust gaps and roadmap requirements without running tools')
-    parser.add_argument('--case', metavar='ID', help='run one exact case; native cases need only Cargo')
+    mode.add_argument('--list', action='store_true', help='list named cases without running tests')
+    mode.add_argument('--gaps', action='store_true', help='list Rust gaps, pending and excluded cases without running tests')
+    parser.add_argument('--case', metavar='ID', help='select one exact ID before listing, filtering gaps or reporting results')
     parser.add_argument('--json', action='store_true', help='emit one JSON report')
     args = parser.parse_args()
     try:
@@ -286,9 +305,18 @@ def main():
     if args.json:
         print(json.dumps(result, sort_keys=True, allow_nan=False))
     else:
-        print(f'Rust {result.get("revision", "unknown")} / TS {PIN}')
+        print(f'Rust {result.get("revision", "unknown")} / TS pin {PIN}')
+        if args.list or args.gaps:
+            print('Discovery only. No tests run.')
+            if args.gaps and args.case is not None and result['ok'] and not result['cases']:
+                print(f'{args.case} is a known case outside the gaps filter.')
+        if result['cases'] and (args.list or args.gaps or args.case is not None):
+            print(heading, *focus_scope(result['cases']), sep='\n  ')
         for row in result['cases']:
-            print(f'{row["id"]}: {row["status"]} | {row["behavior"]}')
+            kind = row['kind']
+            if kind == 'native':
+                kind += f' {row["suite"]} {row["test"]} --exact'
+            print(f'{row["id"]} [{kind}]: {row["status"]} | {row["behavior"]}')
             if row.get('diff'):
                 print(row['diff'])
             if row.get('error'):
@@ -296,9 +324,9 @@ def main():
             if row.get('next'):
                 print(f'  next: {row["next"]}')
         print('Counts: ' + canonical(result['counts']))
-        for package, coverage in result.get('packages', {}).items():
-            print(f'{package}: {len(coverage["exercised"])} TS cases exercised, '
-                  f'{len(coverage["named"])} named; other behaviors untested')
+        if result.get('reference_loaded'):
+            print('TS results in report / named cases in reference catalogue (other behaviors untested)')
+            print('  '.join(f'{p} {len(c["exercised"])}/{len(c["named"])}' for p, c in result['packages'].items()))
         if result.get('commands'):
             print('Logs: ' + str(Path(result['commands'][0]['log']).parent))
         if result.get('error'):
