@@ -1445,18 +1445,20 @@ mod tests {
     assert!(!undecodable_event_for(&not_utf8, "s"));
   }
 
-  #[derive(Clone, Debug)]
+  #[derive(Clone, Debug, PartialEq)]
   enum TreeEvent {
     Opened,
     Disconnected,
     Cancelled,
     Lagged,
+    TerminalLag,
     Finished(String),
   }
 
   impl ParentSignal for TreeEvent {
     fn stream_error(&self) -> Option<crate::streams::StreamError> {
-      matches!(self, Self::Lagged).then_some(crate::streams::StreamError::Lagged { missed: 3 })
+      matches!(self, Self::Lagged | Self::TerminalLag)
+        .then_some(crate::streams::StreamError::Lagged { missed: 3 })
     }
 
     fn disconnected(&self) -> bool {
@@ -1468,7 +1470,10 @@ mod tests {
     }
 
     fn terminal(&self) -> bool {
-      matches!(self, Self::Disconnected | Self::Cancelled)
+      matches!(
+        self,
+        Self::Disconnected | Self::Cancelled | Self::TerminalLag
+      )
     }
 
     fn cancelled(&self) -> bool {
@@ -1476,12 +1481,39 @@ mod tests {
     }
   }
 
+  #[derive(Debug, PartialEq, Eq)]
+  enum SocketCall {
+    Capabilities,
+    Bind,
+    View,
+    Send(ReqMode),
+    Close,
+    Release,
+  }
+
+  struct ReplyView(Arc<Mutex<Vec<SocketCall>>>);
+
+  impl Drop for ReplyView {
+    fn drop(&mut self) {
+      self.0.lock().unwrap().push(SocketCall::Release);
+    }
+  }
+
+  #[derive(Clone, Copy, PartialEq)]
+  enum AdmissionFault {
+    Invalid,
+    BeforeWrite,
+    AfterWrite,
+  }
+
   #[derive(Clone)]
   struct FiniteSocket {
+    capabilities: RelayCapabilities,
+    calls: Arc<Mutex<Vec<SocketCall>>>,
     events: Arc<Mutex<VecDeque<mpsc::Receiver<RelayEvent<TreeEvent>>>>>,
     sends: Arc<Mutex<Vec<String>>>,
     close_ids: Arc<Mutex<Vec<String>>>,
-    fail_req: Arc<AtomicBool>,
+    admission: Option<AdmissionFault>,
     fail_publish: Arc<AtomicBool>,
     published: Arc<Mutex<Vec<String>>>,
     close_failure: Arc<AtomicU64>,
@@ -1489,13 +1521,27 @@ mod tests {
     view_calls: Arc<AtomicU64>,
   }
 
+  impl FiniteSocket {
+    fn take_calls(&self) -> Vec<SocketCall> {
+      std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+  }
+
   impl TypedRelaySocket for FiniteSocket {
     type ParentEvent = TreeEvent;
+
+    fn operation_socket(&self) -> Self {
+      self.calls.lock().unwrap().push(SocketCall::Bind);
+      self.clone()
+    }
 
     fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
       self.view_calls.fetch_add(1, Ordering::Relaxed);
       let mut receiver = self.events.lock().unwrap().pop_front().unwrap();
+      self.calls.lock().unwrap().push(SocketCall::View);
+      let view = ReplyView(self.calls.clone());
       Box::pin(stream! {
+        let _view = view;
         while let Some(event) = receiver.recv().await {
           yield event;
         }
@@ -1506,23 +1552,33 @@ mod tests {
       &self,
       id: String,
       filters: Vec<Filter>,
-      _mode: ReqMode,
+      mode: ReqMode,
       mut cleanup: crate::streams::SendCleanup,
     ) -> BoxFuture<'static, Result<crate::streams::SendCleanup, ReqAdmissionError>> {
+      self.calls.lock().unwrap().push(SocketCall::Send(mode));
       let sends = self.sends.clone();
-      let fail_req = self.fail_req.clone();
+      let fault = self.admission;
       Box::pin(async move {
         validate_req_filters(&filters).map_err(ReqAdmissionError::InvalidInput)?;
-        if fail_req.load(Ordering::Relaxed) {
+        if fault == Some(AdmissionFault::Invalid) {
+          return Err(ReqAdmissionError::InvalidInput(Nip01EncodeError(
+            "backend".into(),
+          )));
+        }
+        if fault == Some(AdmissionFault::BeforeWrite) {
           return Err(ReqAdmissionError::Transport(SendError::Stopped));
         }
         cleanup.arm();
         sends.lock().unwrap().push(id);
+        if fault == Some(AdmissionFault::AfterWrite) {
+          return Err(ReqAdmissionError::Transport(SendError::Stopped));
+        }
         Ok(cleanup)
       })
     }
 
     fn close_req(&self, id: String) -> Result<(), SendError> {
+      self.calls.lock().unwrap().push(SocketCall::Close);
       self.close_ids.lock().unwrap().push(id);
       match self.close_failure.load(Ordering::Relaxed) {
         1 => Err(SendError::Failed("outbound queue saturated".into())),
@@ -1545,7 +1601,8 @@ mod tests {
       })
     }
     fn capabilities(&self) -> RelayCapabilities {
-      RelayCapabilities::WIRE
+      self.calls.lock().unwrap().push(SocketCall::Capabilities);
+      self.capabilities
     }
     fn shutdown(&self) {
       self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
@@ -1569,10 +1626,12 @@ mod tests {
     }
     (
       FiniteSocket {
+        capabilities: RelayCapabilities::WIRE,
+        calls: Arc::default(),
         events: Arc::new(Mutex::new(receivers)),
         sends: Arc::new(Mutex::new(Vec::new())),
         close_ids: Arc::new(Mutex::new(Vec::new())),
-        fail_req: Arc::new(AtomicBool::new(false)),
+        admission: None,
         fail_publish: Arc::new(AtomicBool::new(false)),
         published: Arc::new(Mutex::new(Vec::new())),
         close_failure: Arc::new(AtomicU64::new(0)),
@@ -1778,18 +1837,211 @@ mod tests {
     .await;
   }
 
+  #[tokio::test(start_paused = true)]
+  async fn finite_activations_retire_only_their_own_view_even_when_close_fails() {
+    use SocketCall::*;
+    let (socket, events) = finite_socket_with_streams(2);
+    let spec = Relay::new(socket.clone()).request(vec![Filter::default()]);
+    drop(spec.activate());
+    let mut first = spec.activate();
+    let mut second = spec.activate();
+    assert!(socket.take_calls().is_empty());
+    for op in [&mut first, &mut second] {
+      activate_until_pending(op).await;
+      assert_eq!(
+        socket.take_calls(),
+        [Capabilities, Bind, View, Send(ReqMode::Request)]
+      );
+    }
+    let ids = socket.sends.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    socket.close_failure.store(1, Ordering::Relaxed);
+    events[0]
+      .try_send(RelayEvent::Message(RelayMessage::Eose {
+        id: ids[0].clone(),
+      }))
+      .unwrap();
+    assert!(matches!(first.next().await, Some(Ok(RequestEvent::Eose))));
+    assert_eq!(socket.take_calls(), [Close, Release]);
+    assert_eq!(*socket.close_ids.lock().unwrap(), ids[..1]);
+    assert!(events[0].is_closed());
+    assert!(!events[1].is_closed());
+    assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+    events[1]
+      .try_send(RelayEvent::Message(RelayMessage::Closed {
+        id: ids[1].clone(),
+        message: "blocked".into(),
+      }))
+      .unwrap();
+    assert!(
+      matches!(second.next().await, Some(Ok(RequestEvent::Closed { message })) if message == "blocked")
+    );
+    assert!(events[1].is_closed());
+    tokio::time::advance(2 * RelayConfig::default().request_timeout).await;
+    assert!(first.next().await.is_none());
+    assert!(second.next().await.is_none());
+    assert_eq!(*socket.close_ids.lock().unwrap(), ids[..1]);
+  }
+
+  fn failing_reads(
+    socket: &FiniteSocket,
+    filters: Vec<Filter>,
+  ) -> [BoxStream<RelayOperationError<TreeEvent>>; 2] {
+    let relay = Relay::new(socket.clone());
+    [
+      relay
+        .request(filters.clone())
+        .activate()
+        .map(Result::unwrap_err)
+        .boxed(),
+      relay
+        .subscribe(filters)
+        .activate()
+        .map(Result::unwrap_err)
+        .boxed(),
+    ]
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn missing_capabilities_reject_both_reads_before_binding() {
+    use RelayCapability::*;
+    for (count, eose, expected) in [
+      (2, false, MultipleFilters),
+      (1, false, Eose),
+      (1, true, ClosedReason),
+    ] {
+      let (mut socket, _) = finite_socket();
+      socket.capabilities = RelayCapabilities {
+        multiple_filters: false,
+        eose,
+        closed_reason: false,
+        ..RelayCapabilities::WIRE
+      };
+      for mut op in failing_reads(&socket, vec![Filter::default(); count]) {
+        assert!(
+          matches!(op.next().await, Some(RelayOperationError::CapabilityMissing(actual)) if actual == expected)
+        );
+        assert!(op.next().await.is_none());
+      }
+      assert_eq!(
+        socket.take_calls(),
+        [SocketCall::Capabilities, SocketCall::Capabilities]
+      );
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn failed_read_admission_releases_view_and_closes_only_after_arming() {
+    use AdmissionFault::*;
+    for fault in [Invalid, BeforeWrite, AfterWrite] {
+      let (mut socket, events) = finite_socket_with_streams(2);
+      socket.admission = Some(fault);
+      for (mut op, sender) in failing_reads(&socket, vec![Filter::default()])
+        .into_iter()
+        .zip(events)
+      {
+        let error = op.next().await.unwrap();
+        if fault == Invalid {
+          assert!(
+            matches!(error, RelayOperationError::InvalidInput(Nip01EncodeError(msg)) if msg == "backend")
+          );
+        } else {
+          assert!(matches!(
+            error,
+            RelayOperationError::Admission(SendError::Stopped)
+          ));
+        }
+        assert!(sender.is_closed());
+        assert!(op.next().await.is_none());
+      }
+      let sent = socket.sends.lock().unwrap();
+      assert_eq!(sent.len(), if fault == AfterWrite { 2 } else { 0 });
+      assert_eq!(*socket.close_ids.lock().unwrap(), *sent);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn queued_eose_cannot_finish_an_elapsed_request() {
+    let (socket, events) = finite_socket();
+    let span = Duration::from_secs(2);
+    let mut op = Relay::new(socket.clone())
+      .request_with_timeout(vec![Filter::default()], span)
+      .activate();
+    activate_until_pending(&mut op).await;
+    let id = socket.sends.lock().unwrap()[0].clone();
+    events
+      .try_send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .unwrap();
+    tokio::time::advance(2 * span).await;
+    assert!(
+      matches!(op.next().await,Some(Err(RelayOperationError::Timeout { duration })) if duration==span)
+    );
+    assert!(events.is_closed());
+    assert_eq!(*socket.close_ids.lock().unwrap(), [id]);
+    assert!(op.next().await.is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn terminal_read_parents_disarm_close_unless_lag_takes_precedence() {
+    let signals: [fn(String) -> TreeEvent; 3] = [
+      |_| TreeEvent::Cancelled,
+      TreeEvent::Finished,
+      |_| TreeEvent::TerminalLag,
+    ];
+    for signal in signals {
+      let (socket, events) = finite_socket_with_streams(2);
+      for (mut op, sender) in failing_reads(&socket, vec![Filter::default()])
+        .into_iter()
+        .zip(events)
+      {
+        assert!(op.next().now_or_never().is_none());
+        let id = socket.sends.lock().unwrap().last().unwrap().clone();
+        let parent = signal(id.clone());
+        sender
+          .try_send(RelayEvent::Parent(TreeEvent::Finished("other".into())))
+          .unwrap();
+        sender.try_send(RelayEvent::Parent(parent.clone())).unwrap();
+        socket.take_calls();
+        let error = tokio::time::timeout(Duration::from_secs(1), op.next())
+          .await
+          .expect("matching parent must terminate the read")
+          .expect("terminal parent must deliver an error");
+        if parent == TreeEvent::TerminalLag {
+          assert_eq!(
+            socket.take_calls(),
+            [SocketCall::Close, SocketCall::Release]
+          );
+          assert!(matches!(error, RelayOperationError::Lagged { missed: 3 }));
+          assert_eq!(std::mem::take(&mut *socket.close_ids.lock().unwrap()), [id]);
+        } else {
+          assert!(matches!(error, RelayOperationError::Transport(actual) if actual == parent));
+          assert!(socket.close_ids.lock().unwrap().is_empty());
+        }
+        assert!(sender.is_closed());
+        assert!(op.next().await.is_none());
+      }
+    }
+  }
+
   #[tokio::test]
   async fn live_subscription_traces_inert_factory_to_exact_cleanup() {
+    use SocketCall::*;
     let (socket, events) = finite_socket();
     let relay = Relay::new(socket.clone());
     let spec = relay.subscribe(vec![Filter::default()]);
     let clone = spec.clone();
     drop(spec.clone().activate());
+    assert!(socket.take_calls().is_empty());
     assert!(socket.sends.lock().unwrap().is_empty());
     assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
 
     let mut subscription = clone.activate();
     activate_until_pending(&mut subscription).await;
+    assert_eq!(
+      socket.take_calls(),
+      [Capabilities, Bind, View, Send(ReqMode::Subscribe)]
+    );
     let id = socket.sends.lock().unwrap()[0].clone();
     assert_eq!(socket.view_calls.load(Ordering::Relaxed), 1);
 
@@ -1801,6 +2053,8 @@ mod tests {
       subscription.next().await,
       Some(Ok(SubscriptionEvent::Eose))
     ));
+    assert!(!events.is_closed());
+    assert!(socket.close_ids.lock().unwrap().is_empty());
     events
       .send(RelayEvent::Message(RelayMessage::Closed {
         id: id.clone(),
@@ -1812,12 +2066,22 @@ mod tests {
       subscription.next().await,
       Some(Ok(SubscriptionEvent::Closed { message })) if message == "blocked"
     ));
+    assert!(events.is_closed());
     assert!(subscription.next().await.is_none());
     assert!(socket.close_ids.lock().unwrap().is_empty());
   }
 
   #[tokio::test]
   async fn concurrent_subscription_activations_route_independently() {
+    exercise_concurrent_subscriptions(false).await;
+  }
+
+  #[tokio::test]
+  async fn failed_subscription_close_preserves_sibling_progress() {
+    exercise_concurrent_subscriptions(true).await;
+  }
+
+  async fn exercise_concurrent_subscriptions(fail_close: bool) {
     let (socket, senders) = finite_socket_with_streams(2);
     let spec = Relay::new(socket.clone()).subscribe(vec![Filter::default()]);
     let mut first = spec.activate();
@@ -1858,7 +2122,29 @@ mod tests {
       second.next().await,
       Some(Ok(SubscriptionEvent::Event(Event { id, .. }))) if id == "second"
     ));
+    socket.take_calls();
+    if fail_close {
+      socket.close_failure.store(1, Ordering::Relaxed);
+    }
     drop(first);
+    if fail_close {
+      assert_eq!(
+        socket.take_calls(),
+        [SocketCall::Close, SocketCall::Release]
+      );
+      assert!(senders[0].is_closed());
+      assert!(!senders[1].is_closed());
+      assert_eq!(*socket.close_ids.lock().unwrap(), ids[..1]);
+      senders[1]
+        .try_send(RelayEvent::Message(RelayMessage::Eose {
+          id: ids[1].clone(),
+        }))
+        .unwrap();
+      assert!(matches!(
+        second.next().await,
+        Some(Ok(SubscriptionEvent::Eose))
+      ));
+    }
     drop(second);
     let close_ids = socket.close_ids.lock().unwrap().clone();
     assert_eq!(close_ids.len(), 2);
@@ -2263,8 +2549,8 @@ mod tests {
 
   #[tokio::test]
   async fn pre_admission_request_drop_sends_no_close() {
-    let (socket, _events) = finite_socket();
-    socket.fail_req.store(true, Ordering::Relaxed);
+    let (mut socket, _events) = finite_socket();
+    socket.admission = Some(AdmissionFault::BeforeWrite);
     let mut request = Relay::new(socket.clone()).legacy_request(vec![Filter::default()]);
     assert!(matches!(request.next().await, Some(ReqEvent::Error(_))));
     drop(request);
@@ -2694,6 +2980,7 @@ mod tests {
         Some(Err(RelayOperationError::InvalidInput(Nip01EncodeError(_))))
       ));
       assert!(request.next().await.is_none());
+      assert!(socket.take_calls().is_empty());
       assert_eq!(socket.view_calls.load(Ordering::Relaxed), 0);
       assert!(socket.sends.lock().unwrap().is_empty());
       assert!(socket.close_ids.lock().unwrap().is_empty());
@@ -2878,15 +3165,21 @@ mod tests {
   #[tokio::test]
   async fn admitted_subscribe_exhaustion_is_typed_terminal() {
     let (socket, events) = finite_socket();
-    let mut subscription = Relay::new(socket)
+    let mut subscription = Relay::new(socket.clone())
       .subscribe(vec![Filter::default()])
       .activate();
     activate_until_pending(&mut subscription).await;
+    socket.take_calls();
     drop(events);
     assert!(matches!(
       subscription.next().await,
       Some(Err(RelayOperationError::ReplyViewExhausted))
     ));
+    assert_eq!(
+      socket.take_calls(),
+      [SocketCall::Release, SocketCall::Close]
+    );
+    assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
     assert!(subscription.next().await.is_none());
   }
 
@@ -2897,11 +3190,16 @@ mod tests {
       .request(vec![Filter::default()])
       .activate();
     activate_until_pending(&mut request).await;
+    socket.take_calls();
     drop(events);
     assert!(matches!(
       request.next().await,
       Some(Err(RelayOperationError::ReplyViewExhausted))
     ));
+    assert_eq!(
+      socket.take_calls(),
+      [SocketCall::Release, SocketCall::Close]
+    );
     assert_eq!(socket.close_ids.lock().unwrap().len(), 1);
     assert!(request.next().await.is_none());
   }
