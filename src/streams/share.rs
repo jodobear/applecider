@@ -348,6 +348,7 @@ enum ViewState<T, E> {
   },
   Error {
     pending: delivery::Pending<E>,
+    #[cfg(not(target_family = "wasm"))]
     terminal: TerminalCell<E>,
   },
   Done,
@@ -715,6 +716,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> ViewState<T, E> {
           if let Some(Terminal::Error(error)) = result {
             *self = Self::Error {
               pending: delivery::Pending::Value(error),
+              #[cfg(not(target_family = "wasm"))]
               terminal: terminal.clone(),
             };
             continue;
