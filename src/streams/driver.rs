@@ -121,6 +121,9 @@ impl Shutdown {
   }
 
   /// Waits until shutdown is signalled without consuming a bounded queue slot.
+  ///
+  /// Wrap this wait with [`futures_util::stream::once`] to receive one item and
+  /// then EOF. Dropping a pending wait removes its wake registration.
   pub async fn cancelled(&self) {
     loop {
       if self.is_shutdown() {

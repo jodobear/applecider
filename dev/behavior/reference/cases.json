@@ -310,8 +310,12 @@
     "behavior": "Target COUNT parser preserves zero count and approximate flag",
     "source": "packages/relay/src/helpers/count.ts",
     "phase": "E",
-    "kind": "gap",
+    "kind": "parity",
     "ts": {
+      "count": 0,
+      "approximate": false
+    },
+    "rust": {
       "count": 0,
       "approximate": false
     }
@@ -322,8 +326,12 @@
     "behavior": "Target COUNT parser rejects negative and fractional counts",
     "source": "packages/relay/src/helpers/count.ts",
     "phase": "E",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      true,
+      true
+    ],
+    "rust": [
       true,
       true
     ]
@@ -334,8 +342,12 @@
     "behavior": "Target abort stream emits once, completes, ignores repeated abort",
     "source": "packages/relay/src/helpers/abort.ts",
     "phase": "E",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      1,
+      1
+    ],
+    "rust": [
       1,
       1
     ]
@@ -385,8 +397,12 @@
     "behavior": "Target abort observable removes listener on unsubscribe without callbacks",
     "source": "packages/relay/src/helpers/abort.ts",
     "phase": "E",
-    "kind": "gap",
+    "kind": "parity",
     "ts": [
+      0,
+      0
+    ],
+    "rust": [
       0,
       0
     ]
