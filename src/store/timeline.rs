@@ -12,17 +12,29 @@ use std::collections::{BTreeMap, BTreeSet};
 enum Key<'a> {
   Before(Option<&'a str>, u64),
   All(VerifiedEvent),
-  Author(VerifiedEvent),
+  Author(u64, VerifiedEvent),
 }
 
 // Global rows sort first, followed by one contiguous range per author.
 // Seek keys borrow the caller's filter and are never stored.
 impl Key<'_> {
+  fn author(row: &VerifiedEvent) -> Self {
+    Self::Author(author_prefix(&row.as_event().pubkey), row.clone())
+  }
+
+  fn prefix(&self) -> Option<u64> {
+    match self {
+      Self::Before(author, _) => author.map(author_prefix),
+      Self::All(_) => None,
+      Self::Author(prefix, _) => Some(*prefix),
+    }
+  }
+
   fn rank(&self) -> (Option<&str>, (Reverse<u64>, &str)) {
     match self {
       Self::Before(author, t) => (*author, (Reverse(*t), "")),
       Self::All(row) => (None, replacement_rank(row.as_event())),
-      Self::Author(row) => (
+      Self::Author(_, row) => (
         Some(&row.as_event().pubkey),
         replacement_rank(row.as_event()),
       ),
@@ -30,9 +42,24 @@ impl Key<'_> {
   }
 }
 
+// Compare author prefixes in the tree before reading the event. Zero padding
+// preserves byte order for short selectors. Equal prefixes use the full rank.
+fn author_prefix(author: &str) -> u64 {
+  let bytes = author.as_bytes();
+  if let Some(prefix) = bytes.first_chunk() {
+    return u64::from_be_bytes(*prefix);
+  }
+  let mut prefix = [0; 8];
+  prefix[..bytes.len()].copy_from_slice(bytes);
+  u64::from_be_bytes(prefix)
+}
+
 impl Ord for Key<'_> {
   fn cmp(&self, other: &Self) -> Ordering {
-    self.rank().cmp(&other.rank())
+    self
+      .prefix()
+      .cmp(&other.prefix())
+      .then_with(|| self.rank().cmp(&other.rank()))
   }
 }
 impl PartialOrd for Key<'_> {
@@ -57,13 +84,13 @@ impl Index {
   pub(super) fn add(&mut self, event: &VerifiedEvent) {
     self.tags.add(event);
     self.rows.insert(Key::All(event.clone()));
-    self.rows.insert(Key::Author(event.clone()));
+    self.rows.insert(Key::author(event));
   }
 
   pub(super) fn remove(&mut self, event: &VerifiedEvent) {
     self.tags.remove(event);
     self.rows.remove(&Key::All(event.clone()));
-    self.rows.remove(&Key::Author(event.clone()));
+    self.rows.remove(&Key::author(event));
   }
 
   fn window<'a>(
@@ -76,7 +103,7 @@ impl Index {
     self.rows.range(start..).map_while(move |key| {
       let row = match key {
         Key::All(row) => row,
-        Key::Author(row) if author == Some(row.as_event().pubkey.as_str()) => row,
+        Key::Author(_, row) if author == Some(row.as_event().pubkey.as_str()) => row,
         _ => return None,
       };
       (row.as_event().created_at >= since).then_some(row)
@@ -190,6 +217,38 @@ fn page<'a>(
 mod tests {
   use super::*;
   use crate::fixtures::{ALICE, BOB_50, HIGH_42, LOW_42, NOTE_60, NOW, OLD_41, verified};
+
+  #[test]
+  fn author_prefix_comparison_preserves_full_key_order() {
+    let row = verified(HIGH_42);
+    let mut keys = vec![
+      Key::All(row.clone()),
+      Key::author(&row),
+      Key::Before(None, 42),
+    ];
+    let author = row.as_event().pubkey.as_str();
+    let extension = format!("{author}\0");
+    for selector in [
+      "",
+      "\0",
+      "0",
+      "é",
+      &author[..7],
+      &author[..8],
+      author,
+      &extension,
+    ] {
+      keys.extend([
+        Key::Before(Some(selector), 41),
+        Key::Before(Some(selector), 42),
+      ]);
+    }
+    for left in &keys {
+      for right in &keys {
+        assert_eq!(left.cmp(right), left.rank().cmp(&right.rank()));
+      }
+    }
+  }
 
   #[test]
   fn time_window_seeks_before_all_ties_and_stops_at_the_lower_bound() {

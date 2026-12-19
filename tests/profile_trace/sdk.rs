@@ -415,21 +415,58 @@ async fn measure_live_timeline() {
   let (client, driver) = Client::open(store, Capacity::new(2).unwrap(), || NOW);
   let task = tokio::spawn(driver);
   let size = Capacity::new(50).unwrap();
-  let filter = Filter {
+  let wire = Filter {
     kinds: Some(vec![1]),
     ..Filter::default()
   };
-  let mut feed = client.observe(filter.clone(), size);
-  let mut slow = client.observe(filter.clone(), size);
-  for view in [&mut feed, &mut slow] {
+  let mut filter = wire.clone();
+  if let Some(count) = std::env::var_os("APPLECIDER_BENCH_AUTHORS") {
+    let count: usize = count.to_str().unwrap().parse().unwrap();
+    assert!((257..=rows.len()).contains(&count));
+    // Keep all 256 incoming notes and sample the cached authors evenly.
+    let sampled = count - newest.len();
+    let authors: Vec<_> = newest
+      .iter()
+      .chain((0..sampled).map(|i| &cached[i * cached.len() / sampled]))
+      .map(|row| row.pubkey.clone())
+      .collect();
     assert_eq!(
-      view.next().await.unwrap().unwrap().events[0].as_event().id,
-      cached[0].id
+      authors
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len(),
+      count
+    );
+    filter.authors = Some(authors);
+  }
+  let author_count = filter.authors.as_ref().map_or(0, Vec::len);
+  let cached_page: Vec<_> = cached
+    .iter()
+    .filter(|row| {
+      filter
+        .authors
+        .as_ref()
+        .is_none_or(|authors| authors.contains(&row.pubkey))
+    })
+    .take(size.get())
+    .map(|row| &row.id)
+    .collect();
+  let mut feed = client.observe(filter.clone(), size);
+  let mut slow = client.observe(filter, size);
+  for view in [&mut feed, &mut slow] {
+    let page = view.next().await.unwrap().unwrap();
+    assert_eq!(page.revision, cached.len() as u64);
+    assert!(
+      page
+        .events
+        .iter()
+        .map(|row| &row.as_event().id)
+        .eq(cached_page.iter().copied())
     );
   }
   let mut alice = client.watch_profile(ALICE).await.unwrap();
   assert!(alice.next().await.unwrap().current.is_none());
-  let mut live = client.follow(&pool[0], filter).await.unwrap();
+  let mut live = client.follow(&pool[0], wire).await.unwrap();
   notes.accept().await;
   notes.eose();
   while !live.report().is_complete() {
@@ -457,7 +494,19 @@ async fn measure_live_timeline() {
         let page = feed.next().await.unwrap().unwrap();
         if page.revision == revision {
           latency.push(start.elapsed().as_nanos());
-          assert_eq!(page.events[0].as_event().id, batch[0].id);
+          let offered = &newest[newest.len() - (i + 1) * 4..];
+          let expected = offered
+            .iter()
+            .map(|row| &row.id)
+            .chain(cached_page.iter().copied())
+            .take(size.get());
+          assert!(
+            page
+              .events
+              .iter()
+              .map(|row| &row.as_event().id)
+              .eq(expected)
+          );
           break;
         }
         assert!(page.revision < revision);
@@ -484,7 +533,7 @@ async fn measure_live_timeline() {
   assert_eq!(task.await.unwrap().revision(), last.revision);
   latency.sort_unstable();
   println!(
-    "rows={} bursts={} p50_ns={} p95_ns={} max_ns={}",
+    "rows={} authors={author_count} bursts={} p50_ns={} p95_ns={} max_ns={}",
     rows.len(),
     latency.len(),
     latency[31],
