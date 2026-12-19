@@ -190,8 +190,9 @@ impl<T, E, L> OperationSpec<T, E, L> {
   /// emits its first successful item.
   ///
   /// The condition may consume ahead of downstream. Completion does not drain
-  /// that buffered prefix. See [`crate::streams::factory_complete_when`] for
-  /// the source-task cancellation contract.
+  /// that buffered prefix. A final downstream item ends the operation without
+  /// another condition poll. See [`crate::streams::factory_complete_when`] for
+  /// polling order and source cancellation.
   pub fn complete_when<C, S, Signal>(
     self,
     condition: C,

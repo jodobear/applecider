@@ -29,13 +29,20 @@ use tokio_stream::StreamMap;
 
 /// Shares one operation activation with a completion observer.
 ///
-/// `condition` receives a bounded view of the same cold source forwarded to
-/// downstream. Its first successful item completes the returned operation,
-/// drops both views and requests cancellation of the shared source task.
-/// That task releases its lease when the runtime processes cancellation.
-/// A condition that completes without an item leaves the source running.
-/// The condition can consume ahead of downstream; completion does not promise
-/// to forward that observer-consumed prefix.
+/// On first poll, the condition's bounded view subscribes to this activation
+/// without replay. Only downstream owns the source task. Completion or drop
+/// requests cancellation even if a worker retains the view. The runtime
+/// releases the source lease when it processes cancellation.
+///
+/// The first condition signal ends the operation after forwarding at most one
+/// ready downstream item. A condition error ends it with that error. An empty
+/// condition leaves the source running. The observer can consume ahead of
+/// downstream, so a signal can cut off a buffered prefix.
+///
+/// Downstream has priority until its first value, then the condition has
+/// priority. Once downstream delivers a final item, the operation ends without
+/// polling the condition again. A callback on that item may never run and
+/// cannot append an error after the final result.
 pub fn factory_complete_when<T, E, L, C, S, Signal>(
   factory: OperationSpec<T, E, L>,
   condition: C,
@@ -51,27 +58,13 @@ where
   use futures_util::future::Either::{Left, Right};
 
   OperationSpec::from_steps(move || {
-    // Both views belong to this activation, even if the condition starts
-    // polling its view after the source has already ended.
-    let config = ShareConfig::new(64)
-      .with_error_reset(ResetPolicy::Never)
-      .with_complete_reset(ResetPolicy::Never)
-      .with_ref_count_reset(ResetPolicy::Immediate);
-    let source = factory.clone();
-    let shared = Shared::new(
-      move || {
-        Box::pin(
-          source
-            .activate()
-            .deliveries()
-            .map(|(item, last)| item.map(|value| (value, last))),
-        )
-      },
-      config,
-    )
-    .expect("constant complete_when share capacity is non-zero");
-    let mut downstream = shared.events();
-    let mut completion = Box::pin(condition(shared.observer()));
+    let source = factory
+      .activate()
+      .deliveries()
+      .map(|(item, last)| item.map(|value| (value, last)));
+    let (downstream, observer) = super::share::observe(source);
+    let mut downstream = Box::pin(downstream);
+    let mut completion = Box::pin(condition(observer));
     let values = stream! {
       let mut completion_open = true;
       let mut downstream_has_progressed = false;
@@ -819,6 +812,85 @@ mod tests {
   fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
     let (tx, rx) = mpsc::channel(16);
     (tx, ReceiverStream::new(rx))
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn complete_when_retained_observer_cannot_hold_a_live_source() {
+    tokio::time::timeout(Duration::from_secs(1), async {
+      let (inputs, mut sources) = mpsc::unbounded_channel();
+      let (handoff, mut workers) = mpsc::unbounded_channel();
+      let spec = crate::streams::OperationSpec::new(move || {
+        let (tx, rx) = mpsc::channel::<Result<u8, ()>>(1);
+        inputs.send(tx).unwrap();
+        Ok(((), Box::pin(ReceiverStream::new(rx))))
+      })
+      .complete_when(move |mut view| {
+        assert!(view.next().now_or_never().is_none());
+        handoff.send(view).unwrap();
+        futures_util::stream::pending::<Result<(), _>>()
+      });
+
+      drop(spec.clone().activate());
+      assert!(workers.try_recv().is_err());
+      assert!(sources.try_recv().is_err());
+      let mut op = spec.activate();
+      assert!(op.next().now_or_never().is_none());
+      let mut observer = workers.try_recv().unwrap();
+      let tx = sources.recv().await.unwrap();
+      tx.send(Ok(7)).await.unwrap();
+      assert_eq!(observer.next().await, Some(Ok(7)));
+      assert_eq!(op.next().await, Some(Ok(7)));
+
+      drop(op);
+      tx.closed().await;
+      assert_eq!(observer.next().await, None);
+    })
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn complete_when_only_polls_conditions_before_terminal_delivery() {
+    use crate::streams::{OperationSpec, ShareError, Step};
+    for terminal in [true, false] {
+      for fail in [true, false] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = hits.clone();
+        let mut op = OperationSpec::from_steps(move || {
+          let steps = if terminal {
+            vec![Step::Last(Ok(1))]
+          } else {
+            vec![Step::More(Ok(1)), Step::Last(Ok(2))]
+          };
+          Ok(((), Box::pin(iter(steps))))
+        })
+        .complete_when(move |view| {
+          let observed = observed.clone();
+          view.map(move |item| {
+            assert_eq!(item, Ok(1));
+            observed.fetch_add(1, Ordering::SeqCst);
+            if fail {
+              Err(ShareError::Source("condition"))
+            } else {
+              Ok(())
+            }
+          })
+        })
+        .activate();
+
+        assert_eq!(op.next().await, Some(Ok(1)));
+        if !terminal {
+          let expected = if fail {
+            Err(ShareError::Source("condition"))
+          } else {
+            Ok(2)
+          };
+          assert_eq!(op.next().await, Some(expected));
+        }
+        assert_eq!(op.next().await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(!terminal));
+      }
+    }
   }
 
   #[tokio::test(start_paused = true)]

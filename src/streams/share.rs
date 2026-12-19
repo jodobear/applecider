@@ -274,15 +274,11 @@ where
 
   /// Returns a view which acquires demand only on its first poll.
   pub fn events(&self) -> SharedView<T, E> {
-    SharedView(View::Direct(self.subscription()))
-  }
-
-  fn subscription(&self) -> Subscription<T, E> {
-    Subscription {
+    SharedView(View::Direct(Subscription {
       inner: Arc::clone(&self.inner),
       state: ViewState::Cold,
       lease_generation: None,
-    }
+    }))
   }
 }
 
@@ -300,6 +296,10 @@ where
 
 enum ViewState<T, E> {
   Cold,
+  Observing {
+    sender: broadcast::WeakSender<T>,
+    terminal: TerminalCell<E>,
+  },
   Live {
     receiver: Option<BroadcastStream<T>>,
     pending_replay: Option<T>,
@@ -311,7 +311,9 @@ enum ViewState<T, E> {
 /// One independently polled view of a [`Shared`] source.
 ///
 /// Unpolled views acquire no demand. Dropping one active view preserves its
-/// siblings; dropping the last follows the source's configured reset policy.
+/// siblings. Dropping the last follows the source's configured reset policy.
+/// A [completion observer](super::factory_complete_when) only receives values.
+/// It never starts or keeps a source running.
 ///
 /// Poll the view to receive values.
 ///
@@ -337,13 +339,65 @@ pub struct SharedView<T: Clone + Send + 'static, E: Clone + Send + 'static>(View
 // own marker. The caller's condition sees only the original values.
 enum View<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   Direct(Subscription<T, E>),
-  Observer(Subscription<(T, bool), E>),
+  Observer(ViewState<(T, bool), E>),
 }
 
-impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Shared<(T, bool), E> {
-  pub(super) fn observer(&self) -> SharedView<T, E> {
-    SharedView(View::Observer(self.subscription()))
+struct CancelOnDrop(AbortHandle);
+
+impl Drop for CancelOnDrop {
+  fn drop(&mut self) {
+    self.0.abort();
   }
+}
+
+type SharedDelivery<T, E> = Result<(T, bool), ShareError<E>>;
+
+// Only downstream owns the task. Even an escaped observer has no factory or
+// lease. Subscribe on its first poll, so a late observer gets no replay.
+pub(super) fn observe<T, E>(
+  source: impl Stream<Item = Result<(T, bool), E>> + Send + 'static,
+) -> (impl Stream<Item = SharedDelivery<T, E>>, SharedView<T, E>)
+where
+  T: Clone + Send + 'static,
+  E: Clone + Send + 'static,
+{
+  let (sender, receiver) = broadcast::channel(64);
+  let terminal = TerminalCell::default();
+  let observer = SharedView(View::Observer(ViewState::Observing {
+    sender: sender.downgrade(),
+    terminal: Arc::clone(&terminal),
+  }));
+  let downstream = async_stream::stream! {
+    let mut view = ViewState::Live {
+      receiver: Some(BroadcastStream::new(receiver)),
+      pending_replay: None,
+      terminal: Arc::clone(&terminal),
+    };
+    // Check cancellation before each source poll, even across ready items.
+    let (handle, registration) = AbortHandle::new_pair();
+    let _cancel = CancelOnDrop(handle);
+    tokio::spawn(async move {
+      let source = Abortable::new(source, registration);
+      futures_util::pin_mut!(source);
+      while let Some(item) = source.next().await {
+        match item {
+          Ok(value) => {
+            if sender.send(value).is_err() {
+              return;
+            }
+          }
+          Err(error) => {
+            *terminal.lock().expect("share terminal poisoned") = Some(Terminal::Error(error));
+            return;
+          }
+        }
+      }
+    });
+    while let Some(item) = std::future::poll_fn(|cx| view.poll_next(cx)).await {
+      yield item;
+    }
+  };
+  (downstream, observer)
 }
 
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Stream for SharedView<T, E> {
@@ -352,7 +406,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Stream for SharedView
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     match &mut self.get_mut().0 {
       View::Direct(view) => Pin::new(view).poll_next(cx),
-      View::Observer(view) => Pin::new(view)
+      View::Observer(view) => view
         .poll_next(cx)
         .map(|next| next.map(|item| item.map(|(value, _)| value))),
     }
@@ -366,7 +420,7 @@ struct Subscription<T: Clone + Send + 'static, E: Clone + Send + 'static> {
 }
 
 // Replay and terminal values are never pinned; the receiver is Unpin.
-impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Unpin for Subscription<T, E> {}
+impl<T, E> Unpin for ViewState<T, E> {}
 
 impl<T, E> Subscription<T, E>
 where
@@ -437,11 +491,26 @@ where
     if matches!(this.state, ViewState::Cold) {
       this.attach();
     }
-    let ViewState::Live {
+    this.state.poll_next(cx)
+  }
+}
+
+impl<T: Clone + Send + 'static, E: Clone> ViewState<T, E> {
+  fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, ShareError<E>>>> {
+    if let Self::Observing { sender, terminal } = self {
+      *self = Self::Live {
+        receiver: sender
+          .upgrade()
+          .map(|tx| BroadcastStream::new(tx.subscribe())),
+        pending_replay: None,
+        terminal: Arc::clone(terminal),
+      };
+    }
+    let Self::Live {
       receiver,
       pending_replay,
       terminal,
-    } = &mut this.state
+    } = self
     else {
       return Poll::Ready(None);
     };
@@ -460,7 +529,7 @@ where
       }
     }
     let terminal = terminal.lock().expect("share terminal poisoned").clone();
-    this.state = ViewState::Done;
+    *self = Self::Done;
     match terminal {
       Some(Terminal::Error(error)) => Poll::Ready(Some(Err(ShareError::Source(error)))),
       Some(Terminal::Complete) | None => Poll::Ready(None),

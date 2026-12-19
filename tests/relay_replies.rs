@@ -1952,6 +1952,72 @@ impl Resume {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retained_condition_cannot_publish_after_ack_or_cancellation() {
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for cancel in [false, true] {
+      for attach_early in [false, true] {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (socket, driver) = managed_socket_with_connector(
+          "wss://example.test",
+          ConnectionConfig::default(),
+          Arc::new(Script {
+            delay: Duration::ZERO,
+            reply,
+            commands: Some(commands.clone()),
+          }),
+        )
+        .unwrap();
+        let driver = tokio::spawn(driver);
+        let relay = Relay::new(Nip01Codec::new(socket.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut op = relay
+          .publish_attempt(event())
+          .complete_when(move |mut view| {
+            // A condition can poll before downstream or hand its view to a
+            // worker that first polls after the operation has gone away.
+            if attach_early {
+              assert!(view.next().now_or_never().is_none());
+            }
+            tx.send(view).unwrap();
+            futures_util::stream::pending::<Result<(), _>>()
+          })
+          .activate();
+        assert!(op.next().now_or_never().is_none());
+        let mut observer = rx.try_recv().unwrap();
+        if !cancel {
+          let ack = timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap();
+          assert_eq!(ack.accepted, matches!(reply, Reply::AcceptedPublish));
+        }
+        drop(op);
+        let seen = timeout(LIMIT, observer.next()).await.unwrap();
+        socket.shutdown();
+        driver.await.unwrap().unwrap();
+        let writes = commands
+          .lock()
+          .unwrap()
+          .iter()
+          .filter(|c| c[0] == "EVENT")
+          .count();
+        assert_eq!(
+          writes,
+          usize::from(!cancel),
+          "{reply:?} cancel={cancel} attach_early={attach_early}"
+        );
+        if attach_early && !cancel {
+          assert_eq!(
+            seen.unwrap().unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+          assert!(timeout(LIMIT, observer.next()).await.unwrap().is_none());
+        } else {
+          assert!(seen.is_none(), "{seen:?}");
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn observed_publication_never_retries_after_last_ack() {
   use applecider::streams::ShareError;
   use std::sync::atomic::{AtomicUsize, Ordering};
