@@ -342,62 +342,90 @@ enum View<T: Clone + Send + 'static, E: Clone + Send + 'static> {
   Observer(ViewState<(T, bool), E>),
 }
 
-struct CancelOnDrop(AbortHandle);
+// Only downstream owns the task. Even an escaped observer has no factory or
+// lease. The weak sender distinguishes an early signal from a closed source.
+pub(super) struct Observation<T, E> {
+  view: ViewState<(T, bool), E>,
+  sender: broadcast::WeakSender<(T, bool)>,
+  task: tokio::task::JoinHandle<()>,
+  cancel: AbortHandle,
+}
 
-impl Drop for CancelOnDrop {
+impl<T, E> Drop for Observation<T, E> {
   fn drop(&mut self) {
-    self.0.abort();
+    self.cancel.abort();
   }
 }
 
-type SharedDelivery<T, E> = Result<(T, bool), ShareError<E>>;
+impl<T: Clone + Send + 'static, E: Clone> Observation<T, E> {
+  pub(super) async fn next(&mut self) -> Option<Result<(T, bool), ShareError<E>>> {
+    std::future::poll_fn(|cx| self.view.poll_next(cx)).await
+  }
 
-// Only downstream owns the task. Even an escaped observer has no factory or
-// lease. Subscribe on its first poll, so a late observer gets no replay.
-pub(super) fn observe<T, E>(
+  pub(super) fn is_ending(&self) -> bool {
+    // An observer may briefly upgrade its weak sender to subscribe.
+    self.sender.strong_count() == 0 || self.task.is_finished()
+  }
+
+  pub(super) async fn join(mut self) {
+    if let Err(error) = (&mut self.task).await {
+      if error.is_panic() {
+        std::panic::resume_unwind(error.into_panic());
+      }
+      panic!("complete_when source runtime shut down");
+    }
+  }
+}
+
+pub(super) fn observe<T, E, S>(
   source: impl Stream<Item = Result<(T, bool), E>> + Send + 'static,
-) -> (impl Stream<Item = SharedDelivery<T, E>>, SharedView<T, E>)
+  condition: impl FnOnce(SharedView<T, E>) -> S,
+) -> (Observation<T, E>, S)
 where
   T: Clone + Send + 'static,
   E: Clone + Send + 'static,
 {
   let (sender, receiver) = broadcast::channel(64);
   let terminal = TerminalCell::default();
-  let observer = SharedView(View::Observer(ViewState::Observing {
-    sender: sender.downgrade(),
+  let weak = sender.downgrade();
+  // Let the condition subscribe before spawning. A late poll gets no replay.
+  let completion = condition(SharedView(View::Observer(ViewState::Observing {
+    sender: weak.clone(),
     terminal: Arc::clone(&terminal),
-  }));
-  let downstream = async_stream::stream! {
-    let mut view = ViewState::Live {
-      receiver: Some(BroadcastStream::new(receiver)),
-      pending_replay: None,
-      terminal: Arc::clone(&terminal),
-    };
-    // Check cancellation before each source poll, even across ready items.
-    let (handle, registration) = AbortHandle::new_pair();
-    let _cancel = CancelOnDrop(handle);
-    tokio::spawn(async move {
-      let source = Abortable::new(source, registration);
-      futures_util::pin_mut!(source);
-      while let Some(item) = source.next().await {
-        match item {
-          Ok(value) => {
-            if sender.send(value).is_err() {
-              return;
-            }
-          }
-          Err(error) => {
-            *terminal.lock().expect("share terminal poisoned") = Some(Terminal::Error(error));
+  })));
+  let view = ViewState::Live {
+    receiver: Some(BroadcastStream::new(receiver)),
+    pending_replay: None,
+    terminal: Arc::clone(&terminal),
+  };
+  // Check cancellation before each source poll, even across ready items.
+  let (cancel, registration) = AbortHandle::new_pair();
+  let task = tokio::spawn(async move {
+    let source = Abortable::new(source, registration);
+    futures_util::pin_mut!(source);
+    while let Some(item) = source.next().await {
+      match item {
+        Ok(value) => {
+          if sender.send(value).is_err() {
             return;
           }
         }
+        Err(error) => {
+          *terminal.lock().expect("share terminal poisoned") = Some(Terminal::Error(error));
+          return;
+        }
       }
-    });
-    while let Some(item) = std::future::poll_fn(|cx| view.poll_next(cx)).await {
-      yield item;
     }
-  };
-  (downstream, observer)
+  });
+  (
+    Observation {
+      view,
+      sender: weak,
+      task,
+      cancel,
+    },
+    completion,
+  )
 }
 
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Stream for SharedView<T, E> {
@@ -707,6 +735,19 @@ mod tests {
   use std::marker::PhantomPinned;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+
+  #[tokio::test]
+  async fn complete_when_subscribing_observer_cannot_mask_task_exit() {
+    let source = stream::iter([Ok::<_, ()>((1, false))]);
+    let (mut downstream, _) = super::observe(source, |_| ());
+    // Hold the temporary sender from observer subscription across task exit.
+    let subscribing = downstream.sender.upgrade().unwrap();
+    assert!(!downstream.is_ending());
+    assert_eq!(downstream.next().await, Some(Ok((1, false))));
+    assert!(downstream.is_ending());
+    drop(subscribing);
+    downstream.join().await;
+  }
 
   #[tokio::test]
   async fn non_unpin_values_replay_and_errors_terminate_current_and_late_views() {

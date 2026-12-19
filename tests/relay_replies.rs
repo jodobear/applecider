@@ -2018,6 +2018,81 @@ async fn retained_condition_cannot_publish_after_ack_or_cancellation() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn observed_publication_repeats_only_after_successful_callbacks() {
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  for fail in ["never", "ack", "complete"] {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (socket, driver) = managed_socket_with_connector(
+      "wss://example.test",
+      ConnectionConfig::default(),
+      Arc::new(Script {
+        delay: Duration::ZERO,
+        reply: Reply::AcceptedPublish,
+        commands: Some(commands.clone()),
+      }),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    let acks = Arc::new(AtomicUsize::new(0));
+    let hits = acks.clone();
+    let mut op = relay
+      .publish_attempt(event())
+      .tap(
+        move |ack| {
+          assert!(ack.as_ref().unwrap().accepted);
+          if hits.fetch_add(1, SeqCst) == 0 && fail == "ack" {
+            std::panic::panic_any(fail);
+          }
+        },
+        move || {
+          if fail == "complete" {
+            std::panic::panic_any(fail);
+          }
+        },
+        || {},
+      )
+      .complete_when(move |_| {
+        count.fetch_add(1, SeqCst);
+        futures_util::stream::pending::<Result<(), _>>()
+      })
+      .repeat(1)
+      .activate();
+    if fail == "complete" {
+      let ack = timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap();
+      assert!(ack.accepted);
+    }
+    let result = timeout(LIMIT, tokio::spawn(op.collect::<Vec<_>>()))
+      .await
+      .unwrap();
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+
+    let expected = if fail == "never" { 2 } else { 1 };
+    let writes = commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|c| c[0] == "EVENT")
+      .count();
+    assert_eq!(writes, expected, "{fail}");
+    assert_eq!(starts.load(SeqCst), expected);
+    assert_eq!(acks.load(SeqCst), expected);
+    if fail == "never" {
+      let replies = result.unwrap();
+      assert_eq!(replies.len(), 2);
+      assert!(replies.into_iter().all(|reply| reply.unwrap().accepted));
+    } else {
+      let panic = result.unwrap_err().into_panic();
+      assert_eq!(panic.downcast_ref::<&str>(), Some(&fail));
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn observed_publication_never_retries_after_last_ack() {
   use applecider::streams::ShareError;
   use std::sync::atomic::{AtomicUsize, Ordering};

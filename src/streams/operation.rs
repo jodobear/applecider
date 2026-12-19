@@ -193,6 +193,12 @@ impl<T, E, L> OperationSpec<T, E, L> {
   /// that buffered prefix. A final downstream item ends the operation without
   /// another condition poll. See [`crate::streams::factory_complete_when`] for
   /// polling order and source cancellation.
+  ///
+  /// # Panics
+  ///
+  /// First poll requires a Tokio runtime. Polling for source completion
+  /// propagates source task panics and panics if its runtime shut down
+  /// while the source was active.
   pub fn complete_when<C, S, Signal>(
     self,
     condition: C,

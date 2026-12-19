@@ -43,6 +43,13 @@ use tokio_stream::StreamMap;
 /// priority. Once downstream delivers a final item, the operation ends without
 /// polling the condition again. A callback on that item may never run and
 /// cannot append an error after the final result.
+///
+/// # Panics
+///
+/// First poll requires a Tokio runtime. Keep it alive until the operation
+/// ends or is dropped. Before reporting normal source completion, downstream
+/// resumes any source task panic or panics if the runtime cancelled the task.
+/// An early condition signal can still stop a live source without waiting.
 pub fn factory_complete_when<T, E, L, C, S, Signal>(
   factory: OperationSpec<T, E, L>,
   condition: C,
@@ -62,13 +69,12 @@ where
       .activate()
       .deliveries()
       .map(|(item, last)| item.map(|value| (value, last)));
-    let (downstream, observer) = super::share::observe(source);
-    let mut downstream = Box::pin(downstream);
-    let mut completion = Box::pin(condition(observer));
+    let (mut downstream, completion) = super::share::observe(source, &condition);
+    let mut completion = Box::pin(completion);
     let values = stream! {
       let mut completion_open = true;
       let mut downstream_has_progressed = false;
-      loop {
+      let last = loop {
         let next = if downstream_has_progressed {
           tokio::select! {
             biased;
@@ -83,25 +89,30 @@ where
           }
         };
         match next {
-          Left(Some(Ok(_))) => {
-            if let Some(item) = downstream.next().now_or_never().flatten() {
-              yield Step::Last(item.map(|(value, _)| value));
-            }
-            return;
-          }
-          Left(Some(Err(error))) | Right(Some(Err(error))) => {
-            yield Step::Last(Err(error));
-            return;
-          }
+          Left(Some(Ok(_))) => break downstream.next().now_or_never().flatten(),
+          Left(Some(Err(error))) => break Some(Err(error)),
           Left(None) => completion_open = false,
-          Right(None) => return,
-          Right(Some(Ok((value, true)))) => { yield Step::Last(Ok(value)); return; }
           Right(Some(Ok((value, false)))) => {
             downstream_has_progressed = true;
             yield Step::More(Ok(value));
           }
+          Right(last) => break last,
         }
+      };
+      drop(completion);
+      // A condition can signal on observer EOF with values still queued.
+      // Only cut off a live, unfinished source without checking its outcome.
+      let closed = downstream.is_ending();
+      match last {
+        Some(Err(error)) => { yield Step::Last(Err(error)); return; }
+        Some(Ok((value, false))) if !closed => { yield Step::Last(Ok(value)); return; }
+        None if !closed => return,
+        // Deliver the final value now. A tap can still panic in its EOF
+        // callback, so check the task before repeat can restart.
+        Some(Ok((value, _))) => yield Step::Finishing(Ok(value)),
+        None => {}
       }
+      downstream.join().await;
     };
     Ok(((), Box::pin(values)))
   })
@@ -812,6 +823,92 @@ mod tests {
   fn channel<T>() -> (mpsc::Sender<T>, impl Stream<Item = T>) {
     let (tx, rx) = mpsc::channel(16);
     (tx, ReceiverStream::new(rx))
+  }
+
+  #[test]
+  fn complete_when_runtime_shutdown_cannot_repeat_pending_work() {
+    let runtime = || {
+      tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+    };
+    for repeats in [0, 1] {
+      let (started, mut activations) = mpsc::unbounded_channel();
+      let mut op = crate::streams::OperationSpec::new(move || {
+        started.send(()).unwrap();
+        Ok((
+          (),
+          Box::pin(futures_util::stream::pending::<Result<(), ()>>()),
+        ))
+      })
+      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+      .repeat(repeats)
+      .activate();
+
+      runtime().block_on(async {
+        assert!(op.next().now_or_never().is_none());
+        tokio::time::timeout(Duration::from_secs(1), activations.recv())
+          .await
+          .unwrap()
+          .unwrap();
+      });
+      let result = runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), tokio::spawn(op.collect::<Vec<_>>())).await
+      });
+      assert!(
+        activations.try_recv().is_err(),
+        "unexpected second activation"
+      );
+      let panic = result.unwrap().unwrap_err().into_panic();
+      assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"complete_when source runtime shut down")
+      );
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn complete_when_observer_eof_cannot_hide_a_source_panic() {
+    use crate::streams::{OperationSpec, ShareError};
+    for signal in [true, false] {
+      let starts = Arc::new(AtomicUsize::new(0));
+      let count = starts.clone();
+      let mut op = OperationSpec::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(((), Box::pin(iter([Ok::<_, ()>(1), Ok(2), Ok(3)]))))
+      })
+      .tap(|_| {}, || panic!("source completion failed"), || {})
+      .complete_when(move |mut view| {
+        async_stream::stream! {
+          while let Some(item) = view.next().await {
+            item.unwrap();
+          }
+          yield if signal { Ok(()) } else { Err(ShareError::Source(())) };
+        }
+      })
+      .repeat(1)
+      .activate();
+
+      assert_eq!(op.next().await, Some(Ok(1)));
+      if signal {
+        assert_eq!(op.next().await, Some(Ok(2)));
+      }
+      let result =
+        tokio::time::timeout(Duration::from_secs(1), tokio::spawn(op.collect::<Vec<_>>()))
+          .await
+          .unwrap();
+      assert_eq!(starts.load(Ordering::SeqCst), 1);
+      if signal {
+        let panic = result.unwrap_err().into_panic();
+        assert_eq!(
+          panic.downcast_ref::<&str>(),
+          Some(&"source completion failed")
+        );
+      } else {
+        assert_eq!(result.unwrap(), [Err(ShareError::Source(()))]);
+      }
+    }
   }
 
   #[tokio::test(start_paused = true)]
