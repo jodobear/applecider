@@ -217,13 +217,14 @@ struct Generation<T, E> {
   id: u64,
   idle_token: u64,
   refs: usize,
+  // Fields drop in order. Cancel before releasing values that can wake the source.
+  source_task: Option<HostTask>,
+  idle_task: Option<HostTask>,
+  terminal_task: Option<HostTask>,
   /// Dropped when the source ends, so views drain buffered values, then stop.
   sender: Option<broadcast::Sender<T>>,
   latest: Option<T>,
   terminal: TerminalCell<E>,
-  source_task: Option<HostTask>,
-  idle_task: Option<HostTask>,
-  terminal_task: Option<HostTask>,
 }
 
 struct State<T, E> {
@@ -291,6 +292,8 @@ where
 
   /// Creates a shared source using host-owned tasks and timers.
   /// Demand, replay, reset and cancellation match [`Self::new`].
+  /// If dispatch panics, joined views drain buffered items, then panic
+  /// unless the source already committed its result.
   pub fn with_host<F>(
     factory: F,
     config: ShareConfig,
@@ -645,8 +648,13 @@ where
   /// Calls the factory for the installed generation `id` without holding the
   /// state lock, so views can join meanwhile and a panic cannot poison it.
   fn start(inner: &Arc<Self>, id: u64) {
-    let unwinding = Unstarted { inner, id };
+    let mut unwinding = Unstarted {
+      inner,
+      id,
+      dispatching: false,
+    };
     let mut source = (inner.factory)();
+    unwinding.dispatching = true;
     // Capture the guard before handing the future to the host. The host
     // can discard it without polling even once.
     let guard = SourceTask {
@@ -819,6 +827,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for SourceTask<T
 struct Unstarted<'a, T: Clone + Send + 'static, E: Clone + Send + 'static> {
   inner: &'a Arc<Inner<T, E>>,
   id: u64,
+  dispatching: bool,
 }
 
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for Unstarted<'_, T, E> {
@@ -828,8 +837,13 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> Drop for Unstarted<'_
       let current = state.generation.as_ref()?.id == self.id;
       current.then(|| state.generation.take()).flatten()
     });
-    // Release joined views and cancel any tasks installed during startup.
-    drop(removed);
+    // A queued task may outlive rollback. Publish failure before the sender closes.
+    if let Some(generation) = removed
+      && self.dispatching
+      && generation.sender.is_some()
+    {
+      *generation.terminal.lock().expect("share terminal poisoned") = Some(Terminal::Aborted);
+    }
   }
 }
 
@@ -1119,6 +1133,105 @@ mod tests {
   }
 
   #[test]
+  fn reset_cancels_source_before_releasing_replay() {
+    use std::task::{Context, Wake, Waker};
+
+    struct OnCancel {
+      replay: std::sync::Weak<()>,
+      retained: AtomicUsize,
+    }
+    impl Wake for OnCancel {
+      fn wake(self: Arc<Self>) {
+        self
+          .retained
+          .store(self.replay.strong_count(), Ordering::SeqCst);
+      }
+    }
+
+    let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let host = super::ShareHost::new(
+      move |task| tx.send(task).unwrap(),
+      |_| panic!("unexpected timer"),
+    );
+    let shared = Shared::with_host(
+      || Box::pin(stream::iter([Ok::<_, ()>(Arc::new(()))]).chain(stream::pending())),
+      ShareConfig::new(1)
+        .with_replay_latest()
+        .with_ref_count_reset(ResetPolicy::Immediate),
+      host,
+    )
+    .unwrap();
+    let mut view = shared.events();
+    assert!(view.next().now_or_never().is_none());
+    let mut task = tasks.try_recv().unwrap();
+    assert!(task.as_mut().now_or_never().is_none());
+    let value = view.next().now_or_never().unwrap().unwrap().unwrap();
+    let cancel = Arc::new(OnCancel {
+      replay: Arc::downgrade(&value),
+      retained: AtomicUsize::new(0),
+    });
+    drop(value);
+    let waker = Waker::from(cancel.clone());
+    assert!(
+      task
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    );
+    drop(view);
+    assert!(cancel.retained.load(Ordering::SeqCst) > 0);
+    assert_eq!(cancel.replay.strong_count(), 0);
+    assert!(task.now_or_never().is_some());
+  }
+
+  #[test]
+  fn joined_view_drains_before_dispatch_failure_unless_source_already_ended() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for complete in [false, true] {
+      let shared = Arc::new(std::sync::OnceLock::<Shared<u8, ()>>::new());
+      let hook = Arc::downgrade(&shared);
+      let (tx, mut joined) = tokio::sync::mpsc::unbounded_channel();
+      let host = super::ShareHost::new(
+        move |mut task| {
+          let mut view = hook.upgrade().unwrap().get().unwrap().events();
+          assert!(view.next().now_or_never().is_none());
+          assert_eq!(task.as_mut().now_or_never().is_some(), complete);
+          tx.send((view, task)).unwrap();
+          panic!("dispatch rejected");
+        },
+        |_| panic!("unexpected timer"),
+      );
+      let source = Shared::with_host(
+        move || {
+          Box::pin(async_stream::stream! {
+            yield Ok(7);
+            if !complete { std::future::pending::<()>().await; }
+          })
+        },
+        ShareConfig::new(1).with_complete_reset(ResetPolicy::Never),
+        host,
+      )
+      .unwrap();
+      let source = shared.get_or_init(|| source);
+      let failure = catch_unwind(AssertUnwindSafe(|| source.events().next().now_or_never()));
+      assert_eq!(
+        failure.unwrap_err().downcast_ref::<&str>(),
+        Some(&"dispatch rejected")
+      );
+      let (mut view, task) = joined.try_recv().unwrap();
+      assert_eq!(view.next().now_or_never(), Some(Some(Ok(7))));
+      let outcome = catch_unwind(AssertUnwindSafe(|| view.next().now_or_never()));
+      if complete {
+        assert_eq!(outcome.unwrap(), Some(None));
+      } else {
+        assert!(outcome.is_err());
+        assert!(task.now_or_never().is_some());
+      }
+    }
+  }
+
+  #[test]
   fn rejected_startup_releases_source_and_reset_tasks() {
     for queued in [false, true] {
       let (tx, mut tasks) = tokio::sync::mpsc::unbounded_channel();
@@ -1244,19 +1357,32 @@ mod tests {
   async fn factory_panic_leaves_the_share_restartable() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
+    let slot = Arc::new(std::sync::OnceLock::<Shared<u8, ()>>::new());
+    let hook = Arc::downgrade(&slot);
+    let (tx, mut joined) = tokio::sync::mpsc::unbounded_channel();
     let shared = Shared::new(
       move || {
-        assert_ne!(counted.fetch_add(1, Ordering::SeqCst), 0, "factory bug");
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+          let mut view = hook.upgrade().unwrap().get().unwrap().events();
+          assert!(view.next().now_or_never().is_none());
+          tx.send(view).unwrap();
+          panic!("factory bug");
+        }
         Box::pin(stream::iter([Ok::<u8, ()>(1)])) as BoxStream<_>
       },
       ShareConfig::new(1),
     )
     .unwrap();
+    let shared = slot.get_or_init(|| shared);
     let mut starter = shared.events();
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       starter.next().now_or_never()
     }));
-    assert!(unwound.is_err());
+    assert_eq!(
+      unwound.unwrap_err().downcast_ref::<&str>(),
+      Some(&"factory bug")
+    );
+    assert_eq!(joined.try_recv().unwrap().next().now_or_never(), Some(None));
     drop(starter);
     let restarted = tokio::time::timeout(std::time::Duration::from_secs(1), shared.events().next())
       .await
