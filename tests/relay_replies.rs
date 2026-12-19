@@ -349,6 +349,53 @@ async fn invalid_event_objects_count_once_but_malformed_envelopes_do_not() {
 }
 
 #[test]
+fn filter_rejects_repeated_fields_directly_and_in_any_req_branch() {
+  use applecider::relay::decode_client_message;
+
+  for raw in [
+    r#"{"authors":[],"authors":null}"#,
+    r#"{"ids":null,"ids":[]}"#,
+    r#"{"kinds":[],"kinds":[1]}"#,
+    r#"{"kinds":[1],"\u006binds":[]}"#,
+    r#"{"since":0,"since":0}"#,
+    r#"{"until":0,"until":null}"#,
+    r#"{"limit":0,"limit":null}"#,
+    r##"{"#t":[],"#t":["x"]}"##,
+    r#"{"&t":["x"],"\u0026t":[]}"#,
+    r#"{"author":[],"author":[]}"#,
+  ] {
+    assert!(serde_json::from_str::<Filter>(raw).is_err(), "{raw}");
+    for frame in [
+      format!(r#"["REQ","s",{raw}]"#),
+      format!(r#"["REQ","s",{{}},{raw}]"#),
+    ] {
+      assert_eq!(decode_client_message(&frame).unwrap_err().raw, frame);
+    }
+  }
+}
+
+#[test]
+fn filter_nulls_omit_only_standard_fields_and_keys_can_recur_across_filters() {
+  use applecider::relay::decode_client_message;
+
+  let nulls = r#"{"ids":null,"authors":null,"kinds":null,"since":null,"until":null,"limit":null}"#;
+  let filter: Filter = serde_json::from_str(nulls).unwrap();
+  assert!(filter.matches(&event()));
+  assert_eq!(serde_json::to_value(filter).unwrap(), json!({}));
+  let frame =
+    format!(r##"["REQ","s",{nulls},{{"#t":[],"&t":[]}},{{"#t":["x"],"limit":0,"until":0}}]"##);
+  let wire = decode_client_message(&frame).unwrap().to_json().unwrap();
+  assert_eq!(
+    serde_json::from_str::<Value>(&wire).unwrap(),
+    json!(["REQ","s",{},{"#t":[],"&t":[]},{"#t":["x"],"limit":0,"until":0}])
+  );
+  for raw in [r##"{"#t":null}"##, r#"{"&t":null}"#] {
+    assert!(serde_json::from_str::<Filter>(raw).is_err());
+    assert!(decode_client_message(&format!(r#"["REQ","s",{raw}]"#)).is_err());
+  }
+}
+
+#[test]
 fn event_shape_is_consistent_across_ingress() {
   use applecider::{
     VerifiedEvent,
