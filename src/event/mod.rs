@@ -292,12 +292,22 @@ impl Filter {
 }
 
 impl Event {
+  /// Iterates values of tags named `name` in the original order.
+  ///
+  /// Tags without a value are skipped. Empty values and duplicates are kept.
+  pub fn tag_values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+    self
+      .tags
+      .iter()
+      .filter_map(move |tag| match tag.as_slice() {
+        [key, value, ..] if key == name => Some(value.as_str()),
+        _ => None,
+      })
+  }
+
   /// Returns whether this event contains `value` in a tag named `name`.
   pub fn has_tag_value(&self, name: &str, value: &str) -> bool {
-    self.tags.iter().any(|tag| {
-      tag.first().is_some_and(|tag_name| tag_name == name)
-        && tag.get(1).is_some_and(|tag_value| tag_value == value)
-    })
+    self.tag_values(name).any(|tag_value| tag_value == value)
   }
 
   /// Returns the slot this event replaces, or `None` for append-only events.
