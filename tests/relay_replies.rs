@@ -2358,7 +2358,18 @@ async fn membership_task_failure_after_ack_cannot_republish() {
   use applecider::streams::OperationSpec;
   use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-  for (observed, fail_publication) in [(false, false), (true, false), (true, true)] {
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  enum Failure {
+    Membership,
+    Share,
+    Publication,
+  }
+  for (observed, failure) in [
+    (false, Failure::Membership),
+    (true, Failure::Membership),
+    (false, Failure::Share),
+    (true, Failure::Publication),
+  ] {
     for resume in Resume::ALL {
       let commands = Arc::new(Mutex::new(Vec::new()));
       let (pool, driver) = RelayPool::new(
@@ -2385,13 +2396,23 @@ async fn membership_task_failure_after_ack_cannot_republish() {
       .tap(
         |_| {},
         move || {
-          if !fail_publication {
+          if failure == Failure::Membership {
             panic!("membership EOF panic")
           }
         },
         || {},
       )
-      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>());
+      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+      .tap(
+        |_| {},
+        move || {
+          // A successful observer can still be followed by a failed share task.
+          if failure == Failure::Share {
+            panic!("share EOF panic")
+          }
+        },
+        || {},
+      );
       let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
       let calls = Arc::new(AtomicUsize::new(0));
       let retries = calls.clone();
@@ -2405,7 +2426,7 @@ async fn membership_task_failure_after_ack_cannot_republish() {
             .tap(
               |_| {},
               move || {
-                if fail_publication {
+                if failure == Failure::Publication {
                   signal.notify_one();
                   panic!("publication EOF panic")
                 }
@@ -2441,7 +2462,7 @@ async fn membership_task_failure_after_ack_cannot_republish() {
       };
       assert_eq!(op.next().await, Some(true));
       finish.notify_one();
-      if fail_publication {
+      if failure == Failure::Publication {
         timeout(LIMIT, ended.notified()).await.unwrap();
       } else {
         // Drain both source tasks before crossing the deadline.
@@ -2464,11 +2485,11 @@ async fn membership_task_failure_after_ack_cannot_republish() {
       assert_eq!(
         (writes, calls.load(SeqCst)),
         (1, 0),
-        "observed={observed} fail_publication={fail_publication} {resume:?} {result:?}"
+        "observed={observed} {failure:?} {resume:?} {result:?}"
       );
       assert_eq!(
         result.unwrap_err().into_panic().downcast_ref::<&str>(),
-        Some(if fail_publication {
+        Some(if failure == Failure::Publication {
           &"publication EOF panic"
         } else {
           &"shared source task exited without a terminal result"
