@@ -202,14 +202,14 @@
     "phase": "G",
     "behavior": "Durable authorized scheduled publication survives crashes without unauthorized retry.",
     "kind": "pending",
-    "next": "Add host outbox process regressions: claims, permission recheck, pre-send persistence, crash before send/after acceptance, mixed outcomes."
+    "next": "CLI tests cover claims, signer interruption, crash recovery and mixed outcomes. Verify host authorization across restart and permission changes before closing this requirement."
   },
   {
     "id": "required-grant-isolation",
     "phase": "H",
     "behavior": "Two grants isolate cache, queued delivery, diagnostics and revocation.",
     "kind": "pending",
-    "next": "Replay separate host grants under revoke/reopen, late frames, eviction and stale rank history."
+    "next": "Uzel exercises revoke/reopen, sibling progress and conflicting ranks. Verify the independent grant scenario including queued and late delivery, diagnostics, eviction and stale rank history."
   },
   {
     "id": "required-host-lifecycle",

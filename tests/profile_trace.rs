@@ -156,20 +156,22 @@ impl Remote {
   }
 }
 
-/// Builds a pool with one scripted relay per URL.
-fn relays(urls: &[&str]) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+type ScriptedRelays = (
+  Vec<PooledRelay<ManualSocket>>,
+  Vec<Remote>,
+  applecider::relay::PoolDriver<ManualSocket>,
+);
+
+/// Keep the aggregate driver alive while the test drives its sockets by hand.
+fn relays(urls: &[&str]) -> ScriptedRelays {
   relays_with(urls, PoolConfig::default())
 }
 
-fn relays_with(urls: &[&str], config: PoolConfig) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+fn relays_with(urls: &[&str], config: PoolConfig) -> ScriptedRelays {
   buffered_relays(urls, config, 16)
 }
 
-fn buffered_relays(
-  urls: &[&str],
-  config: PoolConfig,
-  capacity: usize,
-) -> (Vec<PooledRelay<ManualSocket>>, Vec<Remote>) {
+fn buffered_relays(urls: &[&str], config: PoolConfig, capacity: usize) -> ScriptedRelays {
   let mut sockets = HashMap::new();
   let mut remotes = Vec::new();
   for url in urls {
@@ -195,7 +197,7 @@ fn buffered_relays(
   }
   let (pool, _driver) = RelayPool::new(ManualFactory(sockets), config).unwrap();
   let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
-  (pooled, remotes)
+  (pooled, remotes, _driver)
 }
 
 // Exceeds every intended request/backoff delay in these traces. A missing
@@ -245,7 +247,7 @@ fn ends<E>(reports: &[RelayFetch<E>]) -> Vec<(&str, bool, usize, usize)> {
 /// Runs the finite trace with `first` and `second` as the two time-42
 /// versions R1 sends, in that order. R2 sends HIGH_42 either way.
 async fn finite_trace(first: &str, second: &str) -> EventStore {
-  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let (pooled, mut remotes, _driver) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   store.insert(verified(OLD_41), None, NOW);
   let (_, mut changes) = store.changes();
@@ -326,7 +328,7 @@ async fn finite_trace_converges_in_either_order() {
 
 #[tokio::test(start_paused = true)]
 async fn follow_advances_after_eose_and_closes_on_stop() {
-  let (pooled, mut remotes) = relays(&[R1]);
+  let (pooled, mut remotes, _driver) = relays(&[R1]);
   let mut store = EventStore::new();
   store.insert(verified(OLD_41), None, NOW);
   let mut watch = store.watch_profile(ALICE).unwrap();
@@ -415,7 +417,7 @@ async fn profile_navigation_reuses_cached_projection_without_stopping_sibling() 
 
 #[tokio::test(start_paused = true)]
 async fn dropping_one_view_preserves_live_sibling() {
-  let (pooled, mut remotes) = relays(&[R1]);
+  let (pooled, mut remotes, _driver) = relays(&[R1]);
   let mut store = EventStore::new();
   let bob = event(BOB_50).pubkey;
   let mut bob_view = store.watch_profile(&bob).unwrap();
@@ -526,7 +528,7 @@ async fn dropping_one_view_preserves_live_sibling() {
 
 #[tokio::test(start_paused = true)]
 async fn follow_returns_once_every_relay_closed_or_failed() {
-  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let (pooled, mut remotes, _driver) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let follow = follow_into(
@@ -562,7 +564,7 @@ async fn follow_returns_once_every_relay_closed_or_failed() {
 
 #[tokio::test(start_paused = true)]
 async fn follow_reconnects_failed_relays_after_a_delay_but_not_closed_ones() {
-  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let (pooled, mut remotes, _driver) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -621,7 +623,7 @@ async fn follow_reconnects_failed_relays_after_a_delay_but_not_closed_ones() {
 async fn a_lagging_subscription_is_closed_before_its_reconnect() {
   // A view of two values cannot hold a burst of eight events.
   let config = PoolConfig::default().with_operation_capacity(2);
-  let (pooled, mut remotes) = relays_with(&[R1], config);
+  let (pooled, mut remotes, _driver) = relays_with(&[R1], config);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -659,7 +661,7 @@ async fn closed_at_capacity_one_never_reconnects() {
   let config = PoolConfig::default()
     .with_operation_capacity(1)
     .with_retry_attempts(1);
-  let (pooled, mut remotes) = relays_with(&[R1], config);
+  let (pooled, mut remotes, _driver) = relays_with(&[R1], config);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -690,7 +692,7 @@ async fn closed_at_capacity_one_never_reconnects() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_during_backoff_counts_no_retry() {
-  let (pooled, mut remotes) = relays(&[R1]);
+  let (pooled, mut remotes, _driver) = relays(&[R1]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -722,7 +724,7 @@ async fn stop_during_backoff_counts_no_retry() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_ready_at_retry_deadline_starts_no_attempt() {
-  let (pooled, mut remotes) = relays(&[R1]);
+  let (pooled, mut remotes, _driver) = relays(&[R1]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -753,7 +755,7 @@ async fn stop_ready_at_retry_deadline_starts_no_attempt() {
 
 #[tokio::test(start_paused = true)]
 async fn reconnect_failed_open_counts_started_attempt() {
-  let (pooled, mut remotes) = relays(&[R1]);
+  let (pooled, mut remotes, _driver) = relays(&[R1]);
   let mut store = EventStore::new();
   let filters = [alice_profiles()];
   let second = Duration::from_secs(1);
@@ -785,7 +787,7 @@ async fn reconnect_failed_open_counts_started_attempt() {
 
 #[tokio::test(start_paused = true)]
 async fn sibling_eose_does_not_reset_failed_relays_retry_budget() {
-  let (pooled, mut remotes) = relays(&[R1, R2]);
+  let (pooled, mut remotes, _driver) = relays(&[R1, R2]);
   let mut store = EventStore::new();
   let (_, mut changes) = store.changes();
   let filters = [alice_profiles()];

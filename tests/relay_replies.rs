@@ -41,16 +41,7 @@ async fn invalid_subscription_ids_never_reach_managed_transport() {
 
   timeout(LIMIT, async {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply: Reply::Eose,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
     let driver = tokio::spawn(driver);
     let codec = Nip01Codec::new(socket.clone());
     for id in [String::new(), "🦀".repeat(65)] {
@@ -98,6 +89,7 @@ enum Reply {
   Event,
   Closed,
   ClosedParams,
+  AckSecondPublish,
   AcceptedPublish,
   RejectedPublish,
   EoseThenEof,
@@ -200,12 +192,27 @@ impl Sink<SocketFrame> for Peer {
         Reply::DropPublish
         | Reply::FailFlush
         | Reply::FailReady
+        | Reply::AckSecondPublish
         | Reply::AcceptedPublish
         | Reply::RejectedPublish => {
           panic!("expected publication")
         }
       },
       "EVENT" => {
+        if matches!(self.kind, Reply::AckSecondPublish)
+          && self
+            .commands
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "EVENT")
+            .count()
+            == 1
+        {
+          return Ok(());
+        }
         if matches!(self.kind, Reply::FailFlush) {
           return Ok(());
         }
@@ -266,13 +273,21 @@ fn socket(delay: Duration) -> (ManagedSocket, SocketDriver) {
 }
 
 fn socket_with_reply(delay: Duration, reply: Reply) -> (ManagedSocket, SocketDriver) {
+  scripted_socket(delay, reply, None)
+}
+
+fn scripted_socket(
+  delay: Duration,
+  reply: Reply,
+  commands: Option<Arc<Mutex<Vec<Value>>>>,
+) -> (ManagedSocket, SocketDriver) {
   managed_socket_with_connector(
     "wss://example.test",
     ConnectionConfig::default(),
     Arc::new(Script {
       delay,
       reply,
-      commands: None,
+      commands,
     }),
   )
   .unwrap()
@@ -330,6 +345,53 @@ async fn invalid_event_objects_count_once_but_malformed_envelopes_do_not() {
   }
   socket.shutdown();
   driver.await.unwrap().unwrap();
+}
+
+#[test]
+fn filter_rejects_repeated_fields_directly_and_in_any_req_branch() {
+  use applecider::relay::decode_client_message;
+
+  for raw in [
+    r#"{"authors":[],"authors":null}"#,
+    r#"{"ids":null,"ids":[]}"#,
+    r#"{"kinds":[],"kinds":[1]}"#,
+    r#"{"kinds":[1],"\u006binds":[]}"#,
+    r#"{"since":0,"since":0}"#,
+    r#"{"until":0,"until":null}"#,
+    r#"{"limit":0,"limit":null}"#,
+    r##"{"#t":[],"#t":["x"]}"##,
+    r#"{"&t":["x"],"\u0026t":[]}"#,
+    r#"{"author":[],"author":[]}"#,
+  ] {
+    assert!(serde_json::from_str::<Filter>(raw).is_err(), "{raw}");
+    for frame in [
+      format!(r#"["REQ","s",{raw}]"#),
+      format!(r#"["REQ","s",{{}},{raw}]"#),
+    ] {
+      assert_eq!(decode_client_message(&frame).unwrap_err().raw, frame);
+    }
+  }
+}
+
+#[test]
+fn filter_nulls_omit_only_standard_fields_and_keys_can_recur_across_filters() {
+  use applecider::relay::decode_client_message;
+
+  let nulls = r#"{"ids":null,"authors":null,"kinds":null,"since":null,"until":null,"limit":null}"#;
+  let filter: Filter = serde_json::from_str(nulls).unwrap();
+  assert!(filter.matches(&event()));
+  assert_eq!(serde_json::to_value(filter).unwrap(), json!({}));
+  let frame =
+    format!(r##"["REQ","s",{nulls},{{"#t":[],"&t":[]}},{{"#t":["x"],"limit":0,"until":0}}]"##);
+  let wire = decode_client_message(&frame).unwrap().to_json().unwrap();
+  assert_eq!(
+    serde_json::from_str::<Value>(&wire).unwrap(),
+    json!(["REQ","s",{},{"#t":[],"&t":[]},{"#t":["x"],"limit":0,"until":0}])
+  );
+  for raw in [r##"{"#t":null}"##, r#"{"&t":null}"#] {
+    assert!(serde_json::from_str::<Filter>(raw).is_err());
+    assert!(decode_client_message(&format!(r#"["REQ","s",{raw}]"#)).is_err());
+  }
 }
 
 #[test]
@@ -443,16 +505,7 @@ async fn codec_validates_selectors_before_send_and_preserves_compatible_wire_fil
     streams::SendCleanup,
   };
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let mut observer = socket.subscribe();
   observer.wait_open().await.unwrap();
@@ -929,16 +982,7 @@ async fn pooled_terminal_reply(reply: Reply) {
 async fn drop_after_peer_reply_closes_only_own_request() {
   for mode in 0..3 {
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let (socket, driver) = managed_socket_with_connector(
-      "wss://example.test",
-      ConnectionConfig::default(),
-      Arc::new(Script {
-        delay: Duration::ZERO,
-        reply: Reply::Eose,
-        commands: Some(commands.clone()),
-      }),
-    )
-    .unwrap();
+    let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
     let driver = tokio::spawn(driver);
     let mut observer = socket.subscribe();
     observer.wait_open().await.unwrap();
@@ -1002,21 +1046,23 @@ async fn drop_after_peer_reply_closes_only_own_request() {
 
 #[tokio::test(start_paused = true)]
 async fn request_timeout_cleans_admitted_request_and_unpolled_requests_stay_silent() {
+  use applecider::transport::ConnectionState;
+
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: 2 * LIMIT,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
-  let driver = tokio::spawn(driver);
-  let lease = socket.lease();
-  lease.wait_open().await.unwrap();
+  let (socket, mut driver) = scripted_socket(2 * LIMIT, Reply::Eose, Some(commands.clone()));
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let unpolled = relay.request(vec![Filter::default()]).activate();
+  assert!((&mut driver).now_or_never().is_none());
+  assert!(matches!(socket.current_state(), ConnectionState::Dormant));
+  assert!(commands.lock().unwrap().is_empty());
+  drop(unpolled);
+
+  // The same driver poll opens the scripted connection with real demand.
+  let lease = socket.lease();
+  assert!((&mut driver).now_or_never().is_none());
+  assert!(matches!(socket.current_state(), ConnectionState::Open));
+  let driver = tokio::spawn(driver);
+  lease.wait_open().await.unwrap();
   drop(relay.subscribe(vec![Filter::default()]).activate());
   let mut rejected = relay.request(Vec::new()).activate();
   assert!(matches!(rejected.next().await, Some(Err(_))));
@@ -1142,16 +1188,7 @@ async fn pooled_cancellation_closes_only_cancelled_subscription() {
 #[tokio::test(start_paused = true)]
 async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::Eose,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::Eose, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let mut observer = socket.subscribe();
   observer.wait_open().await.unwrap();
@@ -1190,16 +1227,7 @@ async fn dropped_old_ack_cannot_close_request_on_replacement_session() {
 #[tokio::test(start_paused = true)]
 async fn failed_flush_after_event_is_indeterminate() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::FailFlush,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::FailFlush, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let result = relay.publish_attempt(event()).activate().next().await;
@@ -1223,16 +1251,7 @@ async fn failed_flush_after_event_is_indeterminate() {
 #[tokio::test(start_paused = true)]
 async fn readiness_failure_before_event_is_admission() {
   let commands = Arc::new(Mutex::new(Vec::new()));
-  let (socket, driver) = managed_socket_with_connector(
-    "wss://example.test",
-    ConnectionConfig::default(),
-    Arc::new(Script {
-      delay: Duration::ZERO,
-      reply: Reply::FailReady,
-      commands: Some(commands.clone()),
-    }),
-  )
-  .unwrap();
+  let (socket, driver) = scripted_socket(Duration::ZERO, Reply::FailReady, Some(commands.clone()));
   let driver = tokio::spawn(driver);
   let relay = Relay::new(Nip01Codec::new(socket.clone()));
   let result = relay.publish_attempt(event()).activate().next().await;
@@ -1295,4 +1314,1549 @@ async fn pooled_flush_failure_replays_only_under_explicit_policy() {
     pool.shutdown();
     driver.await.unwrap().unwrap();
   }
+}
+
+async fn check_completion<T: std::fmt::Debug, E: std::fmt::Debug>(
+  mut op: applecider::streams::Operation<T, E, ()>,
+  delayed: bool,
+  check: impl FnOnce(T),
+) {
+  check(timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap());
+  if delayed {
+    tokio::time::advance(2 * LIMIT).await;
+  }
+  for _ in 0..2 {
+    let next = timeout(LIMIT, op.next()).await.unwrap();
+    assert!(next.is_none(), "expected EOF, got {next:?}");
+  }
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+  Direct,
+  Pooled,
+  Retry,
+  ExplicitRetry,
+  WrappedPool(usize),
+}
+
+async fn completion_reply(reply: Reply, delayed: bool, path: Path) {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let publication = matches!(reply, Reply::AcceptedPublish | Reply::RejectedPublish);
+  let ack = |first: applecider::relay::PublishAck| {
+    assert_eq!(first.accepted, !matches!(reply, Reply::RejectedPublish));
+    assert_eq!(
+      first.message,
+      if first.accepted {
+        ""
+      } else {
+        "rate-limited: later"
+      }
+    );
+  };
+  let end = |first| {
+    assert!(
+      matches!((&reply, &first), (Reply::Eose, RequestEvent::Eose))
+        || matches!((&reply, &first), (Reply::Closed, RequestEvent::Closed { message }) if message == "scripted closure")
+    )
+  };
+  if matches!(path, Path::Pooled | Path::WrappedPool(_)) {
+    let (pool, driver) = RelayPool::new(
+      CountingFactory {
+        reply,
+        commands: commands.clone(),
+      },
+      PoolConfig::default()
+        .with_operation_capacity(1)
+        .with_retry_attempts(match path {
+          Path::WrappedPool(n) => n,
+          _ => 1,
+        }),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let relay = pool.relay("wss://example.test/").unwrap();
+    if publication {
+      use applecider::relay::PooledRelayError;
+      let spec = relay.publish_with_timeout(event(), LIMIT);
+      let calls = Arc::new(AtomicUsize::new(0));
+      let count = calls.clone();
+      let spec = if matches!(path, Path::WrappedPool(_)) {
+        spec
+          .timeout(
+            LIMIT,
+            PooledRelayError::Relay(PublishError::Timeout { duration: LIMIT }),
+          )
+          .retry(1, move |error| {
+            count.fetch_add(1, Ordering::SeqCst);
+            matches!(error, PooledRelayError::Relay(PublishError::Timeout { .. }))
+          })
+      } else {
+        spec
+      };
+      check_completion(spec.activate(), delayed, ack).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 0);
+    } else {
+      check_completion(
+        relay
+          .request_with_timeout(vec![Filter::default()], LIMIT)
+          .activate(),
+        delayed,
+        end,
+      )
+      .await;
+    }
+    pool.shutdown();
+    driver.await.unwrap().unwrap();
+  } else {
+    let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    if publication {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let count = calls.clone();
+      let spec = if matches!(path, Path::ExplicitRetry) {
+        relay
+          .publish_attempt(event())
+          .timeout(LIMIT, PublishError::Timeout { duration: LIMIT })
+      } else {
+        relay.publish_with_timeout(event(), LIMIT)
+      };
+      let spec = if matches!(path, Path::Retry | Path::ExplicitRetry) {
+        spec.retry(1, move |error| {
+          count.fetch_add(1, Ordering::SeqCst);
+          matches!(error, PublishError::Timeout { .. })
+        })
+      } else {
+        spec
+      };
+      check_completion(spec.activate(), delayed, ack).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 0);
+    } else {
+      check_completion(
+        relay
+          .request_with_timeout(vec![Filter::default()], LIMIT)
+          .activate(),
+        delayed,
+        end,
+      )
+      .await;
+    }
+    lease
+      .send(SocketFrame::Text(
+        json!(["CLOSE", "completion-barrier"]).to_string(),
+      ))
+      .await
+      .unwrap();
+    if !publication {
+      let frames = commands.lock().unwrap();
+      let req = frames.iter().find(|frame| frame[0] == "REQ").unwrap();
+      assert_eq!(
+        frames
+          .iter()
+          .filter(|frame| **frame == json!(["CLOSE", req[1]]))
+          .count(),
+        usize::from(matches!(reply, Reply::Eose)),
+        "{frames:?}"
+      );
+    }
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+  let frames = commands.lock().unwrap();
+  assert_eq!(
+    frames
+      .iter()
+      .filter(|frame| frame[0] == "REQ" || frame[0] == "EVENT")
+      .count(),
+    1,
+    "{frames:?}"
+  );
+}
+
+macro_rules! completion_case {
+  ($name:ident, $reply:ident, $delayed:expr, $path:ident) => {
+    #[tokio::test(start_paused = true)]
+    async fn $name() {
+      completion_reply(Reply::$reply, $delayed, Path::$path).await;
+    }
+  };
+}
+completion_case!(completion_direct_eose_immediate, Eose, false, Direct);
+completion_case!(completion_direct_eose_delayed, Eose, true, Direct);
+completion_case!(completion_direct_closed_immediate, Closed, false, Direct);
+completion_case!(completion_direct_closed_delayed, Closed, true, Direct);
+completion_case!(
+  completion_direct_accepted_immediate,
+  AcceptedPublish,
+  false,
+  Direct
+);
+completion_case!(
+  completion_direct_accepted_delayed,
+  AcceptedPublish,
+  true,
+  Direct
+);
+completion_case!(
+  completion_direct_rejected_immediate,
+  RejectedPublish,
+  false,
+  Direct
+);
+completion_case!(
+  completion_direct_rejected_delayed,
+  RejectedPublish,
+  true,
+  Direct
+);
+completion_case!(completion_pooled_eose_delayed, Eose, true, Pooled);
+completion_case!(completion_pooled_closed_delayed, Closed, true, Pooled);
+completion_case!(
+  completion_pooled_accepted_delayed,
+  AcceptedPublish,
+  true,
+  Pooled
+);
+completion_case!(
+  completion_pooled_rejected_delayed,
+  RejectedPublish,
+  true,
+  Pooled
+);
+completion_case!(
+  completion_retry_after_ack_immediate,
+  AcceptedPublish,
+  false,
+  Retry
+);
+completion_case!(
+  completion_retry_after_ack_delayed,
+  AcceptedPublish,
+  true,
+  Retry
+);
+completion_case!(
+  completion_retry_after_rejected_immediate,
+  RejectedPublish,
+  false,
+  Retry
+);
+completion_case!(
+  completion_retry_after_rejected_delayed,
+  RejectedPublish,
+  true,
+  Retry
+);
+completion_case!(
+  completion_explicit_retry_after_accepted_immediate,
+  AcceptedPublish,
+  false,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_accepted_delayed,
+  AcceptedPublish,
+  true,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_rejected_immediate,
+  RejectedPublish,
+  false,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_rejected_delayed,
+  RejectedPublish,
+  true,
+  ExplicitRetry
+);
+
+async fn completion_terminal_error(delayed: bool) {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::FailFlush);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay.publish_with_timeout(event(), LIMIT).activate();
+  assert!(matches!(
+    timeout(LIMIT, op.next()).await.unwrap(),
+    Some(Err(PublishError::Indeterminate { .. }))
+  ));
+  if delayed {
+    tokio::time::advance(2 * LIMIT).await;
+  }
+  let next = timeout(LIMIT, op.next()).await.unwrap();
+  let repeated = timeout(LIMIT, op.next()).await.unwrap();
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(next.is_none(), "terminal error must be final: {next:?}");
+  assert!(repeated.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_unfinished_event_still_times_out() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::Event);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(matches!(
+    timeout(LIMIT, op.next()).await.unwrap(),
+    Some(Ok(RequestEvent::Event(_)))
+  ));
+  tokio::time::advance(2 * LIMIT).await;
+  assert!(
+    matches!(op.next().await, Some(Err(applecider::relay::RelayOperationError::Timeout { duration })) if duration == LIMIT)
+  );
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_genuine_timeout_retry_sends_two_events() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(2 * LIMIT, Reply::AcceptedPublish, Some(commands.clone()));
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .publish_with_timeout(event(), LIMIT)
+    .retry(1, |error| matches!(error, PublishError::Timeout { .. }))
+    .activate();
+  for expected in [1, 2] {
+    for _ in 0..64 {
+      assert!(op.next().now_or_never().is_none());
+      tokio::task::yield_now().await;
+      if commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame[0] == "EVENT")
+        .count()
+        == expected
+      {
+        break;
+      }
+    }
+    assert_eq!(
+      commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame[0] == "EVENT")
+        .count(),
+      expected
+    );
+    tokio::time::advance(LIMIT).await;
+  }
+  assert!(
+    matches!(op.next().await, Some(Err(PublishError::Timeout { duration })) if duration == LIMIT)
+  );
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|frame| frame[0] == "EVENT")
+      .count(),
+    2
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_terminal_error_immediate_eof() {
+  completion_terminal_error(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_terminal_error_delayed_eof() {
+  completion_terminal_error(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_retry_after_silence_accepts_second_ack_once() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(
+    Duration::ZERO,
+    Reply::AckSecondPublish,
+    Some(commands.clone()),
+  );
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .publish_attempt(event())
+    .timeout(LIMIT, PublishError::Timeout { duration: LIMIT })
+    .retry(
+      1,
+      |error| matches!(error, PublishError::Timeout { duration } if *duration == LIMIT),
+    )
+    .activate();
+  assert!(
+    timeout(3 * LIMIT, op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap()
+      .accepted
+  );
+  tokio::time::advance(2 * LIMIT).await;
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|cmd| cmd[0] == "EVENT")
+      .count(),
+    2
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pooled_ack_survives_outer_timeout_and_retry() {
+  for retries in [0, 1] {
+    for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+      completion_reply(reply, true, Path::WrappedPool(retries)).await;
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrapped_ack_cannot_trigger_timeout_retry() {
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for wrapper in [
+      "tap",
+      "retry",
+      "repeat0",
+      "repeat1",
+      "nested",
+      "unfinished",
+      "drop",
+    ] {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+      let driver = tokio::spawn(driver);
+      let relay = Relay::new(Nip01Codec::new(socket.clone()));
+      let callbacks = Arc::new(Mutex::new(Vec::new()));
+      let (n, c, x) = (callbacks.clone(), callbacks.clone(), callbacks.clone());
+      let attempt = relay.publish_attempt(event());
+      let wrapped = match wrapper {
+        "retry" => attempt.retry(1, |_| false),
+        "repeat0" => attempt.repeat(0),
+        "repeat1" => attempt.repeat(1),
+        _ => {
+          let tapped = attempt.tap(
+            move |_| n.lock().unwrap().push("next"),
+            move || c.lock().unwrap().push("complete"),
+            move || x.lock().unwrap().push("cancel"),
+          );
+          match wrapper {
+            "nested" | "drop" => tapped.retry(1, |_| false).repeat(0).timeout(
+              3 * LIMIT,
+              PublishError::Timeout {
+                duration: 3 * LIMIT,
+              },
+            ),
+            "unfinished" => tapped.repeat(1),
+            _ => tapped,
+          }
+        }
+      };
+      let spec = wrapped.timeout(LIMIT, PublishError::Timeout { duration: LIMIT });
+      let calls = Arc::new(Mutex::new(0));
+      let count = calls.clone();
+      let spec = if wrapper == "unfinished" {
+        spec
+      } else {
+        spec.retry(1, move |error| {
+          *count.lock().unwrap() += 1;
+          matches!(error, PublishError::Timeout { .. })
+        })
+      };
+      let mut op = spec.activate();
+      let writes = if wrapper == "repeat1" { 2 } else { 1 };
+      for _ in 0..writes {
+        assert_eq!(
+          op.next().await.unwrap().unwrap().accepted,
+          matches!(reply, Reply::AcceptedPublish)
+        );
+      }
+      let tapped = matches!(wrapper, "tap" | "nested" | "drop" | "unfinished");
+      if tapped {
+        let observed = callbacks.lock().unwrap().clone();
+        assert_eq!(observed, ["next"]);
+      }
+      tokio::time::advance(2 * LIMIT).await;
+      if wrapper == "unfinished" {
+        assert!(
+          matches!(op.next().await, Some(Err(PublishError::Timeout { duration })) if duration == LIMIT)
+        );
+      }
+      if wrapper != "drop" {
+        assert!(op.next().await.is_none(), "{wrapper}");
+        assert!(op.next().await.is_none());
+      }
+      drop(op);
+      if tapped {
+        let end = if matches!(wrapper, "drop" | "unfinished") {
+          "cancel"
+        } else {
+          "complete"
+        };
+        assert_eq!(*callbacks.lock().unwrap(), ["next", end]);
+      }
+      assert_eq!(*calls.lock().unwrap(), 0);
+      socket.shutdown();
+      driver.await.unwrap().unwrap();
+      assert_eq!(
+        commands
+          .lock()
+          .unwrap()
+          .iter()
+          .filter(|cmd| cmd[0] == "EVENT")
+          .count(),
+        writes
+      );
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_closed_ends_deadline_but_eose_keeps_it() {
+  use applecider::relay::RelayOperationError;
+  for reply in [Reply::Eose, Reply::Closed] {
+    let (socket, driver) = socket_with_reply(Duration::ZERO, reply);
+    let driver = tokio::spawn(driver);
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let mut op = relay
+      .subscribe(vec![Filter::default()])
+      .timeout(LIMIT, RelayOperationError::Timeout { duration: LIMIT })
+      .activate();
+    let first = op.next().await.unwrap().unwrap();
+    assert!(matches!(
+      (reply, first),
+      (Reply::Closed, SubscriptionEvent::Closed { .. }) | (Reply::Eose, SubscriptionEvent::Eose)
+    ));
+    tokio::time::advance(2 * LIMIT).await;
+    if matches!(reply, Reply::Eose) {
+      assert!(
+        matches!(op.next().await, Some(Err(RelayOperationError::Timeout { duration })) if duration == LIMIT)
+      );
+    }
+    assert!(op.next().await.is_none());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_ack_cannot_beat_elapsed_deadline() {
+  for (service_timer, elapsed) in [(true, 2 * LIMIT), (false, 2 * LIMIT), (false, LIMIT)] {
+    let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::AcceptedPublish);
+    let driver = tokio::spawn(driver);
+    let mut observer = socket.subscribe();
+    observer.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let mut op = relay.publish_with_timeout(event(), LIMIT).activate();
+    let start = tokio::time::Instant::now();
+    assert!(op.next().now_or_never().is_none());
+    assert_eq!(observed_reply(&mut observer).await[0], "OK");
+    let resume = async {
+      assert!(start.elapsed() >= elapsed);
+      op.next().await
+    };
+    let advance = tokio::time::advance(elapsed);
+    let next = if service_timer {
+      advance.await;
+      resume.await
+    } else {
+      tokio::join!(biased; advance, resume).1
+    };
+    assert!(
+      matches!(next, Some(Err(PublishError::Timeout { duration })) if duration == LIMIT),
+      "{next:?}"
+    );
+    assert!(op.next().await.is_none());
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Resume {
+  Immediate,
+  AfterTimer,
+  BeforeTimer,
+}
+
+impl Resume {
+  const ALL: [Self; 3] = [Self::Immediate, Self::AfterTimer, Self::BeforeTimer];
+
+  async fn next<S: Stream + Unpin>(self, op: &mut S) -> Option<S::Item> {
+    match self {
+      Self::Immediate => op.next().await,
+      Self::AfterTimer => {
+        tokio::time::advance(2 * LIMIT).await;
+        op.next().await
+      }
+      Self::BeforeTimer => {
+        let start = tokio::time::Instant::now();
+        tokio::join!(biased; tokio::time::advance(2 * LIMIT), async {
+          assert!(start.elapsed() >= 2 * LIMIT);
+          op.next().await
+        })
+        .1
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_condition_cannot_publish_after_ack_or_cancellation() {
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for cancel in [false, true] {
+      for attach_early in [false, true] {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+        let driver = tokio::spawn(driver);
+        let relay = Relay::new(Nip01Codec::new(socket.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut op = relay
+          .publish_attempt(event())
+          .complete_when(move |mut view| {
+            // A condition can poll before downstream or hand its view to a
+            // worker that first polls after the operation has gone away.
+            if attach_early {
+              assert!(view.next().now_or_never().is_none());
+            }
+            tx.send(view).unwrap();
+            futures_util::stream::pending::<Result<(), _>>()
+          })
+          .activate();
+        assert!(op.next().now_or_never().is_none());
+        let mut observer = rx.try_recv().unwrap();
+        if !cancel {
+          let ack = timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap();
+          assert_eq!(ack.accepted, matches!(reply, Reply::AcceptedPublish));
+        }
+        drop(op);
+        let seen = timeout(LIMIT, observer.next()).await.unwrap();
+        socket.shutdown();
+        driver.await.unwrap().unwrap();
+        let writes = commands
+          .lock()
+          .unwrap()
+          .iter()
+          .filter(|c| c[0] == "EVENT")
+          .count();
+        assert_eq!(
+          writes,
+          usize::from(!cancel),
+          "{reply:?} cancel={cancel} attach_early={attach_early}"
+        );
+        if attach_early && !cancel {
+          assert_eq!(
+            seen.unwrap().unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+          assert!(timeout(LIMIT, observer.next()).await.unwrap().is_none());
+        } else {
+          assert!(seen.is_none(), "{seen:?}");
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observed_publication_repeats_only_after_successful_callbacks() {
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  for fail in ["never", "ack", "complete"] {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (socket, driver) = scripted_socket(
+      Duration::ZERO,
+      Reply::AcceptedPublish,
+      Some(commands.clone()),
+    );
+    let driver = tokio::spawn(driver);
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    let acks = Arc::new(AtomicUsize::new(0));
+    let hits = acks.clone();
+    let mut op = relay
+      .publish_attempt(event())
+      .tap(
+        move |ack| {
+          assert!(ack.as_ref().unwrap().accepted);
+          if hits.fetch_add(1, SeqCst) == 0 && fail == "ack" {
+            std::panic::panic_any(fail);
+          }
+        },
+        move || {
+          if fail == "complete" {
+            std::panic::panic_any(fail);
+          }
+        },
+        || {},
+      )
+      .complete_when(move |_| {
+        count.fetch_add(1, SeqCst);
+        futures_util::stream::pending::<Result<(), _>>()
+      })
+      .repeat(1)
+      .activate();
+    if fail == "complete" {
+      let ack = timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap();
+      assert!(ack.accepted);
+    }
+    let result = timeout(LIMIT, tokio::spawn(op.collect::<Vec<_>>()))
+      .await
+      .unwrap();
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+
+    let expected = if fail == "never" { 2 } else { 1 };
+    let writes = commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|c| c[0] == "EVENT")
+      .count();
+    assert_eq!(writes, expected, "{fail}");
+    assert_eq!(starts.load(SeqCst), expected);
+    assert_eq!(acks.load(SeqCst), expected);
+    if fail == "never" {
+      let replies = result.unwrap();
+      assert_eq!(replies.len(), 2);
+      assert!(replies.into_iter().all(|reply| reply.unwrap().accepted));
+    } else {
+      let panic = result.unwrap_err().into_panic();
+      assert_eq!(panic.downcast_ref::<&str>(), Some(&fail));
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observed_publication_never_retries_after_last_ack() {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for condition in ["empty", "pending", "observe", "signal", "unfinished"] {
+      for resume in Resume::ALL {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+        let driver = tokio::spawn(driver);
+        let relay = Relay::new(Nip01Codec::new(socket.clone()));
+        let attempt = relay.publish_attempt(event());
+        let signals = Arc::new(AtomicUsize::new(0));
+        let hits = signals.clone();
+        let observed = match condition {
+          "empty" => attempt.complete_when(|_| futures_util::stream::empty::<Result<(), _>>()),
+          "pending" => attempt.complete_when(|_| futures_util::stream::pending::<Result<(), _>>()),
+          "observe" => attempt.complete_when(|view| view.map(|item| item.map(|_| ()))),
+          "signal" => attempt.repeat(1).complete_when(move |view| {
+            let hits = hits.clone();
+            view.skip(1).map(move |item| {
+              item.map(|_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+              })
+            })
+          }),
+          _ => attempt
+            .repeat(1)
+            .complete_when(|_| futures_util::stream::pending::<Result<(), _>>()),
+        };
+        let timed = observed.timeout(
+          LIMIT,
+          ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+        );
+        let retries = Arc::new(AtomicUsize::new(0));
+        let calls = retries.clone();
+        let unfinished = condition == "unfinished" && !matches!(resume, Resume::Immediate);
+        let mut op = if unfinished {
+          timed
+        } else {
+          timed.retry(1, move |error| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+          })
+        }
+        .activate();
+        let expected = if condition == "signal" || condition == "unfinished" && !unfinished {
+          2
+        } else {
+          1
+        };
+        for _ in 0..expected {
+          assert_eq!(
+            op.next().await.unwrap().unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+        }
+        assert_eq!(
+          signals.load(Ordering::SeqCst),
+          usize::from(condition == "signal")
+        );
+        let next = resume.next(&mut op).await;
+        if unfinished {
+          assert!(
+            matches!(next, Some(Err(ShareError::Source(PublishError::Timeout { duration }))) if duration == LIMIT)
+          );
+        } else {
+          assert!(next.is_none(), "{condition} {resume:?} {next:?}");
+        }
+        assert!(op.next().await.is_none());
+        assert_eq!(retries.load(Ordering::SeqCst), 0);
+        socket.shutdown();
+        driver.await.unwrap().unwrap();
+        let writes = commands
+          .lock()
+          .unwrap()
+          .iter()
+          .filter(|cmd| cmd[0] == "EVENT")
+          .count();
+        // A shared source can start the repeat before downstream resumes.
+        if unfinished {
+          assert!((1..=2).contains(&writes));
+        } else {
+          assert_eq!(writes, expected);
+        }
+      }
+    }
+  }
+}
+
+fn members(closed: bool) -> applecider::streams::OperationSpec<Vec<RelayIdentity>, (), ()> {
+  applecider::streams::OperationSpec::new(move || {
+    let first =
+      futures_util::stream::iter([Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()])]);
+    if closed {
+      Ok(((), Box::pin(first)))
+    } else {
+      Ok(((), Box::pin(first.chain(futures_util::stream::pending()))))
+    }
+  })
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeat_checks_observer_failure_after_ack() {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+  for fail in [false, true] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (socket, driver) = scripted_socket(
+        Duration::ZERO,
+        Reply::AcceptedPublish,
+        Some(commands.clone()),
+      );
+      let driver = tokio::spawn(driver);
+      let relay = Relay::new(Nip01Codec::new(socket.clone()));
+      let calls = Arc::new(AtomicUsize::new(0));
+      let retries = calls.clone();
+      let done = Arc::new(AtomicUsize::new(0));
+      let hits = done.clone();
+      let mut op = relay
+        .publish_attempt(event())
+        .tap(
+          |_| {},
+          move || {
+            if hits.fetch_add(1, SeqCst) == 0 && fail {
+              panic!("first EOF");
+            }
+          },
+          || {},
+        )
+        .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+        .repeat(1)
+        .timeout(
+          LIMIT,
+          ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+        )
+        .retry(1, move |error| {
+          calls.fetch_add(1, SeqCst);
+          matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+        })
+        .activate();
+      assert!(
+        timeout(LIMIT, op.next())
+          .await
+          .unwrap()
+          .unwrap()
+          .unwrap()
+          .accepted
+      );
+      assert_eq!(done.load(SeqCst), 1);
+
+      let result = timeout(
+        3 * LIMIT,
+        tokio::spawn(async move { resume.next(&mut op).await }),
+      )
+      .await
+      .unwrap();
+      socket.shutdown();
+      driver.await.unwrap().unwrap();
+      let count = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c[0] == "EVENT")
+        .count();
+      let observed = (count, retries.load(SeqCst));
+      if fail {
+        assert_eq!(observed, (1, 0), "{resume:?} {result:?}");
+        assert_eq!(
+          result.unwrap_err().into_panic().downcast_ref::<&str>(),
+          Some(&"first EOF")
+        );
+        assert_eq!(done.load(SeqCst), 1);
+      } else {
+        // A healthy repeat is unfinished. Only a real deadline may invoke retry.
+        assert_eq!(
+          observed,
+          (2, usize::from(!matches!(resume, Resume::Immediate))),
+          "{resume:?}"
+        );
+        assert!(result.unwrap().unwrap().unwrap().accepted);
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn membership_task_failure_after_ack_cannot_republish() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError};
+  use applecider::streams::OperationSpec;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  enum Failure {
+    Membership,
+    Share,
+    Publication,
+  }
+  for (observed, failure) in [
+    (false, Failure::Membership),
+    (true, Failure::Membership),
+    (false, Failure::Share),
+    (true, Failure::Publication),
+  ] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (pool, driver) = RelayPool::new(
+        CountingFactory {
+          reply: Reply::AcceptedPublish,
+          commands: commands.clone(),
+        },
+        PoolConfig::default().with_operation_capacity(1),
+      )
+      .unwrap();
+      let driver = tokio::spawn(driver);
+      let finish = Arc::new(tokio::sync::Notify::new());
+      let release = finish.clone();
+      let membership = OperationSpec::<_, (), ()>::new(move || {
+        let end = release.clone();
+        Ok((
+          (),
+          Box::pin(async_stream::stream! {
+            yield Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()]);
+            end.notified().await;
+          }),
+        ))
+      })
+      .tap(
+        |_| {},
+        move || {
+          if failure == Failure::Membership {
+            panic!("membership EOF panic")
+          }
+        },
+        || {},
+      )
+      .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+      .tap(
+        |_| {},
+        move || {
+          // A successful observer can still be followed by a failed share task.
+          if failure == Failure::Share {
+            panic!("share EOF panic")
+          }
+        },
+        || {},
+      );
+      let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
+      let calls = Arc::new(AtomicUsize::new(0));
+      let retries = calls.clone();
+      let publication = group.publish(event());
+      let ended = Arc::new(tokio::sync::Notify::new());
+      let signal = ended.clone();
+      let mut op: applecider::streams::BoxStream<bool> = if observed {
+        use applecider::streams::ShareError;
+        Box::pin(
+          publication
+            .tap(
+              |_| {},
+              move || {
+                if failure == Failure::Publication {
+                  signal.notify_one();
+                  panic!("publication EOF panic")
+                }
+              },
+              || {},
+            )
+            .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+            .timeout(
+              LIMIT,
+              ShareError::Source(GroupOperationError::Timeout { duration: LIMIT }),
+            )
+            .retry(1, move |error| {
+              retries.fetch_add(1, SeqCst);
+              matches!(
+                error,
+                ShareError::Source(GroupOperationError::Timeout { .. })
+              )
+            })
+            .activate()
+            .map(|item| item.unwrap().outcome.unwrap().accepted),
+        )
+      } else {
+        Box::pin(
+          publication
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+            .retry(1, move |error| {
+              retries.fetch_add(1, SeqCst);
+              matches!(error, GroupOperationError::Timeout { .. })
+            })
+            .activate()
+            .map(|item| item.unwrap().outcome.unwrap().accepted),
+        )
+      };
+      assert_eq!(op.next().await, Some(true));
+      finish.notify_one();
+      if failure == Failure::Publication {
+        timeout(LIMIT, ended.notified()).await.unwrap();
+      } else {
+        // Drain both source tasks before crossing the deadline.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+      let result = timeout(
+        3 * LIMIT,
+        tokio::spawn(async move { resume.next(&mut op).await }),
+      )
+      .await
+      .unwrap();
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+      let writes = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|cmd| cmd[0] == "EVENT")
+        .count();
+      assert_eq!(
+        (writes, calls.load(SeqCst)),
+        (1, 0),
+        "observed={observed} {failure:?} {resume:?} {result:?}"
+      );
+      assert_eq!(
+        result.unwrap_err().into_panic().downcast_ref::<&str>(),
+        Some(if failure == Failure::Publication {
+          &"publication EOF panic"
+        } else {
+          &"shared source task exited without a terminal result"
+        })
+      );
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ack_deadline_during_membership_unwind_cannot_retry() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError};
+  use applecider::streams::OperationSpec;
+  use std::sync::{
+    atomic::{AtomicUsize, Ordering::SeqCst},
+    mpsc,
+  };
+
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (pool, driver) = RelayPool::new(
+    CountingFactory {
+      reply: Reply::AcceptedPublish,
+      commands: commands.clone(),
+    },
+    PoolConfig::default().with_operation_capacity(1),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let finish = Arc::new(tokio::sync::Notify::new());
+  let release = finish.clone();
+  let (entered, unwinding) = mpsc::channel();
+  let (resume, wait) = mpsc::channel();
+  let wait = Mutex::new(wait);
+  let membership = OperationSpec::<_, (), ()>::new(move || {
+    let end = release.clone();
+    Ok((
+      (),
+      Box::pin(async_stream::stream! {
+        yield Ok(vec![RelayIdentity::try_new("wss://a.example").unwrap()]);
+        end.notified().await;
+      }),
+    ))
+  })
+  .tap(|_| {}, || panic!("membership EOF panic"), || {})
+  .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+  .tap(
+    |_| {},
+    || {},
+    move || {
+      // Freeze the shared task between joining the failed observer and recording
+      // its own failure. Never panic in this callback during unwinding.
+      if std::thread::panicking() {
+        let _ = entered.send(());
+        let _ = wait.lock().unwrap().recv_timeout(4 * LIMIT);
+      }
+    },
+  );
+  let group = DynamicRelayGroup::new(pool.clone(), membership, GroupConfig::default());
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let mut op = group
+    .publish(event())
+    .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+    .retry(1, move |_| {
+      retries.fetch_add(1, SeqCst);
+      true
+    })
+    .activate();
+  assert!(
+    timeout(LIMIT, op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap()
+      .outcome
+      .unwrap()
+      .accepted
+  );
+  finish.notify_one();
+  unwinding.recv_timeout(LIMIT).unwrap();
+  // The test thread owns downstream. Cross the deadline with the worker gated.
+  std::thread::sleep(LIMIT);
+  let result = std::panic::AssertUnwindSafe(op.next())
+    .catch_unwind()
+    .now_or_never();
+  resume.send(()).unwrap();
+  drop(op);
+  pool.shutdown();
+  timeout(LIMIT, driver).await.unwrap().unwrap().unwrap();
+  assert_eq!(calls.load(SeqCst), 0);
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|cmd| cmd[0] == "EVENT")
+      .count(),
+    1
+  );
+  assert_eq!(
+    result.unwrap().unwrap_err().downcast_ref::<&str>(),
+    Some(&"shared source task exited without a terminal result")
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_publication_ends_only_after_final_member_and_membership_eof() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError, RelayGroup};
+  for reply in [Reply::AcceptedPublish, Reply::RejectedPublish] {
+    for case in ["one", "two", "partial", "closed", "open"] {
+      for resume in Resume::ALL {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (pool, driver) = RelayPool::new(
+          CountingFactory {
+            reply,
+            commands: commands.clone(),
+          },
+          PoolConfig::default().with_operation_capacity(1),
+        )
+        .unwrap();
+        let driver = tokio::spawn(driver);
+        let count = if matches!(case, "two" | "partial") {
+          2
+        } else {
+          1
+        };
+        if matches!(case, "open" | "closed") {
+          let group = DynamicRelayGroup::new(
+            pool.clone(),
+            members(case == "closed"),
+            GroupConfig::default(),
+          );
+          let mut op = group
+            .publish(event())
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+            .activate();
+          assert_eq!(
+            op.next().await.unwrap().unwrap().outcome.unwrap().accepted,
+            matches!(reply, Reply::AcceptedPublish)
+          );
+          let next = resume.next(&mut op).await;
+          if case == "open" {
+            assert!(
+              matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+            );
+          } else {
+            assert!(next.is_none(), "{resume:?} {next:?}");
+          }
+          assert!(op.next().await.is_none());
+        } else {
+          let group = RelayGroup::new(
+            pool.clone(),
+            ["wss://a.example", "wss://b.example"]
+              .into_iter()
+              .take(count)
+              .map(|s| RelayIdentity::try_new(s).unwrap()),
+          )
+          .unwrap();
+          let partial = case == "partial" && !matches!(resume, Resume::Immediate);
+          let timed = group
+            .publish(event())
+            .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT });
+          let mut op = if partial {
+            timed
+          } else {
+            timed.retry(1, |_| panic!("unexpected retry predicate"))
+          }
+          .activate();
+          let mut seen = std::collections::BTreeSet::new();
+          for _ in 0..if partial { 1 } else { count } {
+            let item = op.next().await.unwrap().unwrap();
+            assert!(seen.insert(item.relay));
+            assert_eq!(
+              item.outcome.unwrap().accepted,
+              matches!(reply, Reply::AcceptedPublish)
+            );
+          }
+          let next = resume.next(&mut op).await;
+          if partial {
+            assert!(
+              matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+            );
+          } else {
+            assert!(next.is_none(), "{case} {resume:?} {next:?}");
+          }
+          assert!(op.next().await.is_none());
+        }
+        pool.shutdown();
+        driver.await.unwrap().unwrap();
+        assert_eq!(
+          commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "EVENT")
+            .count(),
+          count
+        );
+      }
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_live_closed_ends_but_eose_keeps_deadline() {
+  use applecider::relay::{DynamicRelayGroup, GroupConfig, GroupOperationError, RelayGroup};
+  async fn check<E, M>(
+    spec: applecider::streams::OperationSpec<
+      applecider::relay::RelayTagged<SubscriptionEvent, E>,
+      GroupOperationError<M>,
+      (),
+    >,
+    reply: Reply,
+    resume: Resume,
+  ) where
+    E: std::fmt::Debug + Send + 'static,
+    M: std::fmt::Debug + Clone + Send + 'static,
+  {
+    let mut op = spec
+      .timeout(LIMIT, GroupOperationError::Timeout { duration: LIMIT })
+      .activate();
+    let first = op.next().await.unwrap().unwrap().outcome.unwrap();
+    assert!(matches!(
+      (reply, first),
+      (Reply::Eose, SubscriptionEvent::Eose) | (Reply::Closed, SubscriptionEvent::Closed { .. })
+    ));
+    let next = resume.next(&mut op).await;
+    if matches!(reply, Reply::Closed) {
+      assert!(next.is_none(), "{resume:?} {next:?}");
+    } else {
+      assert!(
+        matches!(next, Some(Err(GroupOperationError::Timeout {duration})) if duration == LIMIT)
+      );
+    }
+    assert!(op.next().await.is_none());
+  }
+
+  for reply in [Reply::Eose, Reply::Closed] {
+    for resume in Resume::ALL {
+      let commands = Arc::new(Mutex::new(Vec::new()));
+      let (pool, driver) = RelayPool::new(
+        CountingFactory { reply, commands },
+        PoolConfig::default().with_operation_capacity(1),
+      )
+      .unwrap();
+      let driver = tokio::spawn(driver);
+      let fixed = RelayGroup::new(
+        pool.clone(),
+        [RelayIdentity::try_new("wss://a.example").unwrap()],
+      )
+      .unwrap();
+      let dynamic = DynamicRelayGroup::new(pool.clone(), members(true), GroupConfig::default());
+      check(fixed.subscribe(vec![Filter::default()]), reply, resume).await;
+      check(dynamic.subscribe(vec![Filter::default()]), reply, resume).await;
+      pool.shutdown();
+      driver.await.unwrap().unwrap();
+    }
+  }
+}
+// Paused, single-thread runtime. After notify, the worker finishes unwinding
+// before the test can resume. Downstream has received no delivery yet.
+async fn check_first_delivery(callback: Option<&'static str>, late: bool, wrapped: bool) {
+  use applecider::streams::ShareError;
+  use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+  let reply = if callback.is_some() {
+    Reply::AcceptedPublish
+  } else {
+    Reply::AckSecondPublish
+  };
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(Duration::ZERO, reply, Some(commands.clone()));
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let callback_done = Arc::new(tokio::sync::Notify::new());
+  let signalled = callback_done.clone();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let observed = hits.clone();
+  let fail_once = move |stage| {
+    if callback == Some(stage) && observed.fetch_add(1, SeqCst) == 0 {
+      signalled.notify_one();
+      std::panic::panic_any(stage);
+    }
+  };
+  let fail_ack = fail_once.clone();
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let attempt = relay
+    .publish_attempt(event())
+    .tap(
+      move |ack| {
+        assert!(ack.as_ref().unwrap().accepted);
+        fail_ack("ACK");
+      },
+      move || fail_once("EOF"),
+      || {},
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>());
+  let attempt = if wrapped {
+    attempt
+      .tap(|_| {}, || {}, || {})
+      .retry(1, |_| false)
+      .repeat(0)
+  } else {
+    attempt
+  };
+  let mut op = attempt
+    .timeout(
+      LIMIT,
+      ShareError::Source(PublishError::Timeout { duration: LIMIT }),
+    )
+    .retry(1, move |error| {
+      retries.fetch_add(1, SeqCst);
+      matches!(error, ShareError::Source(PublishError::Timeout { .. }))
+    })
+    .activate();
+  assert!(op.next().now_or_never().is_none());
+  if callback.is_some() {
+    timeout(LIMIT, callback_done.notified()).await.unwrap();
+    assert_eq!(hits.load(SeqCst), 1);
+    if late {
+      tokio::time::advance(2 * LIMIT).await;
+    }
+  }
+  let result = timeout(3 * LIMIT, tokio::spawn(op.collect::<Vec<_>>()))
+    .await
+    .unwrap();
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  let writes = commands
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|cmd| cmd[0] == "EVENT")
+    .count();
+  let retries = calls.load(SeqCst);
+  if let Some(stage) = callback {
+    assert_eq!((writes, retries), (1, 0));
+    assert_eq!(
+      result.unwrap_err().into_panic().downcast_ref::<&str>(),
+      Some(&stage)
+    );
+  } else {
+    assert_eq!((writes, retries), (2, 1));
+    let acks = result.unwrap();
+    assert_eq!(acks.len(), 1);
+    assert!(acks[0].as_ref().unwrap().accepted);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_ack_panic_across_deadline() {
+  check_first_delivery(Some("ACK"), true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_eof_panic_across_deadline() {
+  check_first_delivery(Some("EOF"), true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_panic_before_deadline() {
+  check_first_delivery(Some("ACK"), false, false).await;
+  check_first_delivery(Some("EOF"), false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_after_genuine_silence() {
+  check_first_delivery(None, false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_delivery_panic_survives_intervening_operators() {
+  check_first_delivery(Some("ACK"), true, true).await;
+  check_first_delivery(Some("EOF"), true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_observer_failure_before_first_delivery_cannot_republish() {
+  use applecider::streams::ShareError;
+  use std::sync::{
+    atomic::{AtomicUsize, Ordering::SeqCst},
+    mpsc,
+  };
+
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = scripted_socket(
+    Duration::ZERO,
+    Reply::AcceptedPublish,
+    Some(commands.clone()),
+  );
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let (entered, unwinding) = mpsc::channel();
+  let (resume, wait) = mpsc::channel();
+  let wait = Mutex::new(wait);
+  let calls = Arc::new(AtomicUsize::new(0));
+  let retries = calls.clone();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let observed = hits.clone();
+  let mut op = relay
+    .publish_attempt(event())
+    .tap(
+      move |ack| {
+        assert!(ack.as_ref().unwrap().accepted);
+        if observed.fetch_add(1, SeqCst) == 0 {
+          panic!("first ACK");
+        }
+      },
+      || {},
+      || {},
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+    .tap(
+      |_| {},
+      || {},
+      move || {
+        // Inner join consumed the failure. Outer worker is still unwinding.
+        if std::thread::panicking() {
+          let _ = entered.send(());
+          let _ = wait.lock().unwrap().recv_timeout(4 * LIMIT);
+        }
+      },
+    )
+    .complete_when(|_| futures_util::stream::pending::<Result<(), _>>())
+    .timeout(
+      LIMIT,
+      ShareError::Source(ShareError::Source(PublishError::Timeout {
+        duration: LIMIT,
+      })),
+    )
+    .retry(1, move |error| {
+      retries.fetch_add(1, SeqCst);
+      matches!(
+        error,
+        ShareError::Source(ShareError::Source(PublishError::Timeout { .. }))
+      )
+    })
+    .activate();
+  let started = tokio::time::Instant::now();
+  assert!(op.next().now_or_never().is_none());
+
+  // Poll downstream off-thread while the only runtime worker is gated.
+  let runtime = tokio::runtime::Handle::current();
+  let (done, result) = tokio::sync::oneshot::channel();
+  let reader = std::thread::spawn(move || {
+    unwinding.recv_timeout(LIMIT).unwrap();
+    let _guard = runtime.enter();
+    let _ = tokio::time::advance(2 * LIMIT).now_or_never();
+    assert!(started.elapsed() >= 2 * LIMIT);
+    let first = std::panic::AssertUnwindSafe(op.next())
+      .catch_unwind()
+      .now_or_never();
+    resume.send(()).unwrap();
+    assert!(done.send((op, first)).is_ok());
+  });
+  let (mut op, first) = result.await.unwrap();
+  reader.join().unwrap();
+  // If the deadline incorrectly retried, let the second publication finish.
+  let result = match first {
+    Some(result) => result,
+    None => timeout(
+      LIMIT,
+      std::panic::AssertUnwindSafe(op.next()).catch_unwind(),
+    )
+    .await
+    .unwrap(),
+  };
+  drop(op);
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  let writes = commands
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|cmd| cmd[0] == "EVENT")
+    .count();
+  let retries = calls.load(SeqCst);
+  let acks = hits.load(SeqCst);
+  assert_eq!((writes, acks, retries), (1, 1, 0));
+  assert_eq!(
+    result.unwrap_err().downcast_ref::<&str>(),
+    Some(&"shared source task exited without a terminal result")
+  );
 }

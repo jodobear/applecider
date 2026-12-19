@@ -3,6 +3,7 @@ import io
 import importlib.machinery
 import importlib.util
 import json
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +30,10 @@ class RunnerTests(unittest.TestCase):
         (self.root / 'tests/timeline.rs').write_text('')
         self.write_reference([self.row])
         self.write_requirements([self.native])
+        summary = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s'
+        self.outputs = {'ts': '{"shared-case":{"value":1}}',
+                        'rust': 'E5_OBSERVED={"shared-case":{"value":1}}\n' + summary,
+                        'native-case': 'test exact_name ... ok\n' + summary}
 
     def write_reference(self, rows):
         path = self.base / 'reference/cases.json'
@@ -43,12 +48,88 @@ class RunnerTests(unittest.TestCase):
     def args(self, **kw):
         return type('Args', (), dict(case=None, list=False, gaps=False, **kw))()
 
-    def run_report(self, args, outputs):
+    @contextmanager
+    def tools(self, outputs):
+        calls = []
+
         def run(executor, label, command, extra=None):
+            calls.append(label)
             executor.commands.append({'command': command, 'log': '/tmp/fixture.log'})
             return outputs[label]
+
         with patch.object(check.subprocess, 'check_output', return_value='a' * 40), patch.object(check.Executor, 'run', run):
+            yield calls
+
+    def run_report(self, args, outputs):
+        with self.tools(outputs):
             return check.report(self.root, args)
+
+    def cli(self, *args, calls=(), code=0):
+        stdout = io.StringIO()
+        with patch.object(check, 'ROOT', self.root), patch.object(sys, 'argv', ['check', *args]), \
+             self.tools(self.outputs) as attempted, patch('sys.stdout', stdout):
+            self.assertEqual(check.main(), code)
+        self.assertEqual(attempted, list(calls))
+        return json.loads(stdout.getvalue()) if '--json' in args else stdout.getvalue()
+
+    def test_case_selection(self):
+        for mode in ((), ('--list',), ('--gaps',)):
+            for value in ('', '  ', 'missing', ' native-case'):
+                with self.subTest(mode=mode, value=value):
+                    result = self.cli(*mode, '--case', value, '--json', code=1)
+                    self.assertFalse(result['ok'])
+                    self.assertTrue(result['error'])
+                    self.assertEqual(result['cases'], [])
+            for focus, ids, calls in [
+                ((), ['shared-case', 'native-case'], ['ts', 'rust', 'native-case']),
+                (('--case', 'shared-case'), ['shared-case'], ['ts', 'rust']),
+                (('--case', 'native-case'), ['native-case'], ['native-case']),
+            ]:
+                with self.subTest(mode=mode, focus=focus):
+                    result = self.cli(*mode, *focus, '--json', calls=[] if mode else calls)
+                    self.assertTrue(result['ok'])
+                    self.assertEqual([r['id'] for r in result['cases']], [] if '--gaps' in mode else ids)
+                    self.assertIs(result['reference_loaded'], 'shared-case' in ids)
+                    self.assertEqual(len(result['packages']), 13)
+                    self.assertEqual(len(result['commands']), 0 if mode else len(calls))
+
+    def test_native_scope(self):
+        (self.base / 'reference/cases.json').unlink()
+        native = self.cli('--list', '--case', 'native-case')
+        self.assertIn('native timeline exact_name --exact', native)
+        self.assertNotIn('--ignored', native)
+        self.assertNotIn('core', native)
+        self.assertIn('outside the gaps filter', self.cli('--gaps', '--case', 'native-case'))
+
+        (self.root / 'tests/profile_cli.rs').touch()
+        self.write_requirements([dict(self.native, suite='profile_cli')])
+        self.outputs['profile-build'] = json.dumps({'target': {'name': 'profile'}, 'executable': sys.executable})
+        profile = self.cli('--list', '--case', 'native-case')
+        self.assertIn('profile_cli exact_name --exact', profile)
+        self.assertIn('builds the profile example', profile)
+        self.assertIn('--ignored', profile)
+        result = self.cli('--case', 'native-case', '--json', calls=['profile-build', 'native-case'])
+        self.assertEqual(result['commands'][1]['command'][-2:], ['--exact', '--ignored'])
+
+    def test_reference_scope(self):
+        gap = dict(self.row, id='open', kind='gap')
+        del gap['rust']
+        self.outputs['ts'] = '{"shared-case":{"value":1},"open":{"value":1}}'
+        original = self.outputs['rust']
+        for kind, rust in (('parity', 1), ('deviation', 2)):
+            self.write_reference([dict(self.row, kind=kind, rust={'value': rust}), gap])
+            self.outputs['rust'] = original.replace('"value":1', f'"value":{rust}')
+            paired = self.cli('--case', 'shared-case', calls=['ts', 'rust'])
+            self.assertIn(f'[{kind}]: passed', paired)
+            self.assertIn('all TS cases and all paired Rust cases', paired)
+            self.assertIn('core 1/2', paired)
+        listing = self.cli('--gaps', '--case', 'open')
+        self.assertIn('No tests run', listing)
+        self.assertIn('core 0/2', listing)
+        focused = self.cli('--case', 'open', calls=['ts'])
+        self.assertIn('all TS cases only', focused)
+        self.assertIn('Exit 0 still means no Rust evidence', focused)
+        self.assertNotIn('paired Rust cases', focused)
 
     def test_strict_json(self):
         for value in ('{"x":1,"x":2}', 'NaN', 'Infinity', '{}\n{}', ''):
@@ -168,14 +249,10 @@ class RunnerTests(unittest.TestCase):
                 row = dict(id='unimplemented', phase='G', behavior='Required caller behavior.',
                            kind=kind, next='Add executable caller regression.')
                 self.write_requirements([row])
-                stdout = io.StringIO()
-                with patch.object(check, 'ROOT', self.root), patch.object(sys, 'argv', ['check', '--case', row['id'], '--json']), \
-                     patch.object(check.subprocess, 'check_output', return_value='abc'), \
-                     patch.object(check.Executor, 'run', side_effect=AssertionError('must not run')), \
-                     patch('sys.stdout', stdout):
-                    exit_code = check.main()
-                result = json.loads(stdout.getvalue())
-                self.assertNotEqual(exit_code, 0)
+                listing = self.cli('--gaps', '--case', row['id'])
+                self.assertIn('no executable test', listing)
+                self.assertIn(row['next'], listing)
+                result = self.cli('--case', row['id'], '--json', code=1)
                 self.assertFalse(result['ok'])
                 self.assertIn('no executable evidence', result['error'])
                 self.assertEqual(result['cases'][0]['status'], kind)
@@ -200,16 +277,17 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result['commands'][0]['command'][-1], '--exact')
 
     def test_full_report_joins_native_and_reference(self):
-        outputs = {'ts': '{"shared-case":{"value":1}}',
-                   'rust': 'E5_OBSERVED={"shared-case":{"value":1}}\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s',
-                   'native-case': 'test exact_name ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0s'}
+        outputs = self.outputs
         self.assertEqual(self.run_report(self.args(), outputs)['counts'], {'passed': 2})
         outputs['ts'] = '{"shared-case":{"value":999}}'
         red = self.run_report(self.args(), outputs)
         self.assertFalse(red['ok'])
         self.assertEqual(red['counts'], {'failed': 1, 'passed': 1})
         outputs['ts'] = '{}'
-        self.assertFalse(self.run_report(self.args(), outputs)['ok'])
+        failed = self.run_report(self.args(), outputs)
+        self.assertFalse(failed['ok'])
+        self.assertEqual(len(failed['commands']), 1)
+        self.assertEqual(failed['cases'], [])
 
     def test_gap_focus_only_runs_ts_and_never_counts_rust_pass(self):
         gap = dict(self.row, id='ts-only', kind='gap')

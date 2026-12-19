@@ -5,7 +5,7 @@ use applecider::streams::Capacity;
 #[tokio::test(start_paused = true)]
 async fn shared_follow_survives_partial_refresh_and_releases_last_reader() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1, R2]);
+    let (pool, mut remote, _driver) = relays(&[R1, R2]);
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(3).unwrap(), || NOW);
     let task = tokio::spawn(driver);
     let mut feed = client.observe(
@@ -98,7 +98,7 @@ async fn shared_follow_survives_partial_refresh_and_releases_last_reader() {
 
 #[tokio::test(start_paused = true)]
 async fn admission_is_bounded_and_shutdown_bypasses_the_queue() {
-  let (pool, mut remotes) = relays(&[R1]);
+  let (pool, mut remotes, _driver) = relays(&[R1]);
   let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
   // Leave the driver unpolled. An abandoned open and a full queue must
   // neither put REQ on the wire nor stop shutdown from taking effect.
@@ -127,7 +127,7 @@ async fn admission_is_bounded_and_shutdown_bypasses_the_queue() {
 #[tokio::test(start_paused = true)]
 async fn abandoned_open_saturation_and_terminal_status() {
   bounded_trace(async {
-    let (pool, mut remotes) = relays(&[R1]);
+    let (pool, mut remotes, _driver) = relays(&[R1]);
     let r = &mut remotes[0];
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
     assert!(
@@ -177,7 +177,7 @@ async fn abandoned_open_saturation_and_terminal_status() {
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_refresh_keeps_verified_data_and_rejects_late_frames() {
   bounded_trace(async {
-    let (pool, mut remotes) = relays(&[R1]);
+    let (pool, mut remotes, _driver) = relays(&[R1]);
     let r = &mut remotes[0];
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(2).unwrap(), || NOW);
     let task = tokio::spawn(driver);
@@ -222,7 +222,7 @@ async fn cancelling_a_refresh_keeps_verified_data_and_rejects_late_frames() {
 #[tokio::test(start_paused = true)]
 async fn eose_with_a_refused_insert_keeps_the_prior_revision() {
   bounded_trace(async {
-    let (pool, mut remotes) = relays(&[R1]);
+    let (pool, mut remotes, _driver) = relays(&[R1]);
     let size = Capacity::new(1).unwrap();
     let mut store = EventStore::new().with_event_capacity(size);
     store.insert(verified(OLD_41), None, NOW);
@@ -256,7 +256,7 @@ async fn eose_with_a_refused_insert_keeps_the_prior_revision() {
 #[tokio::test(start_paused = true)]
 async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
   bounded_trace(async {
-    let (pool, mut remote) = relays(&[R1]);
+    let (pool, mut remote, _driver) = relays(&[R1]);
     let r = &mut remote[0];
     let (client, driver) = Client::open(EventStore::new(), Capacity::new(2).unwrap(), || NOW);
     let task = tokio::spawn(driver);
@@ -295,7 +295,7 @@ async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
 #[tokio::test(start_paused = true)]
 async fn local_read_and_shutdown_make_progress_during_a_burst() {
   bounded_trace(async {
-    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 1024);
+    let (pool, mut remote, _driver) = buffered_relays(&[R1], PoolConfig::default(), 1024);
     let r = &mut remote[0];
     let size = Capacity::new(1).unwrap();
     let (client, driver) = Client::open(EventStore::new(), size, || NOW);
@@ -323,7 +323,7 @@ async fn driver_returns_control_during_a_verified_burst() {
   use std::sync::atomic::AtomicUsize;
 
   bounded_trace(async {
-    let (pool, mut remote) = buffered_relays(&[R1], PoolConfig::default(), 512);
+    let (pool, mut remote, _driver) = buffered_relays(&[R1], PoolConfig::default(), 512);
     let r = &mut remote[0];
     let applies = Arc::new(AtomicUsize::new(0));
     let clock_calls = applies.clone();
@@ -408,7 +408,7 @@ async fn measure_live_timeline() {
     assert!(store.insert(verified, None, NOW).stored);
   }
 
-  let (pool, mut remotes) = relays(&[R1, R2]);
+  let (pool, mut remotes, _driver) = relays(&[R1, R2]);
   let [notes, profiles] = &mut remotes[..] else {
     unreachable!()
   };

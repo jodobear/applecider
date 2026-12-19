@@ -14,7 +14,7 @@ Current structure checked against [exports](../src/lib.rs) and [manifest](../Car
 | Streams | [streams/](../src/streams/mod.rs): `Source`, `Sender`, `Duplex`, lazy `OperationSpec`/`Operation`, bounded views, sharing, operators, driver/shutdown contracts. |
 | Transport | [connection.rs](../src/transport/connection.rs): demand, lifecycle, command admission, cooldown, teardown. [websocket.rs](../src/transport/websocket.rs): finite WebSocket sessions. |
 | Relay protocol | [wire.rs](../src/relay/wire.rs) encodes and decodes NIP-01 JSON. [protocol.rs](../src/relay/protocol.rs) handles capabilities, subscriptions, requests, publication acknowledgments and parent events. |
-| Identity/pool | [identity.rs](../src/relay/identity.rs): canonical relay keys. [pool.rs](../src/relay/pool.rs): relay reuse, pooled handles, aggregate driver. |
+| Identity/pool | [identity.rs](../src/relay/identity.rs): canonical relay keys. [pool.rs](../src/relay/pool.rs): relay reuse, pooled handles, aggregate driver. Keep the driver alive when suspending I/O. Dropping it closes admission and signals pool shutdown, even before the first poll. Call `shutdown()` and await the driver for graceful cleanup. |
 | Groups | [group.rs](../src/relay/group.rs): fixed/dynamic membership, per-relay tagged outcomes, bounded deduplication, finite completion policies. Fan-out belongs here; pool has no pool-wide request/subscribe/publish methods. |
 | Hosts | [demo example](../examples/demo/main.rs), [demos/](../examples/demo/demos/mod.rs): assemble handles/drivers, poll ops, report outcomes, request/await shutdown. [Profile CLI](../examples/profile/main.rs): imports a file, fetches or follows one author's profile, prints JSON lines to stdout and diagnostics to stderr, and joins the pool driver on exit. |
 
@@ -73,6 +73,10 @@ Request cleanup is a move-only `SendCleanup` obligation. `TypedRelaySocket::send
 Raw backends now implement `RawRelaySocket::send_frame`, and typed backends return `RelaySendError<ParentEvent>` from `send_event`. `Unsent(SendError)` requires delivery to be ruled out; unknown or started writes return `Indeterminate(ParentEvent)`. The managed driver records phase per command before converting errors to generic send diagnostics. Readiness failures and queued commands stay unsent; start_send errors, failed flushes and lost acknowledgements may have reached the peer. The codec and Multiplex retain typed transport parents, and publication maps uncertain sends to `PublishIndeterminateCause::Transport`. Ordinary Sender sends remain diagnostic-only. Publication timeout remains distinct and may follow delivery; neither timeout nor uncertainty authorizes replay.
 
 Pool retry count defaults to zero. Enabling it retries reads and publications, potentially with fresh per-attempt timeout. Keep overall deadline outside retries. Post-admission publication loss can be indeterminate. `PublishAck.accepted == false` means explicit rejection, not transport failure.
+
+A direct or pooled relay operation releases its reply view on a final result. Both kinds of OK, finite EOSE, CLOSED and terminal errors end the attempt. Live EOSE and recoverable pool buffer lag leave work pending. An outer timeout respects these distinctions through `tap`, `retry` and `repeat`. Outstanding repeats still count as work. A tap calls `on_complete` when polled to EOF and `on_cancel` on earlier drop.
+
+On each poll, positive deadlines take precedence over unread replies, even before the timer driver wakes the task. Group requests use the earlier of the hard deadline and eligible grace expiry based on already observed items. The hard deadline wins ties.
 
 ### Broadcast buffer limits
 

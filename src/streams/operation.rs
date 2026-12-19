@@ -4,14 +4,83 @@ use crate::streams::BoxStream;
 use futures_util::Stream;
 use futures_util::stream::FusedStream;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::streams::operators::SharedOperationSpec;
+use crate::streams::share::SourceStatus;
 
-type Activator<T, E, L> =
-  dyn Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static;
+// Before any item reaches downstream, a deadline must still see a failed
+// observer. Sequential operators share a slot, replacing it on each attempt.
+// A worker may itself observe another source, so it gets a separate slot.
+#[derive(Default)]
+pub(super) struct DeadlineWatch(Mutex<Option<Arc<dyn SourceStatus>>>);
+
+impl DeadlineWatch {
+  pub(super) fn observe(&self, status: Arc<dyn SourceStatus>) {
+    let previous = self.0.lock().unwrap().replace(status);
+    drop(previous);
+  }
+}
+
+impl SourceStatus for DeadlineWatch {
+  fn check(&self) {
+    let status = self.0.lock().unwrap().clone();
+    if let Some(status) = status {
+      status.check();
+    }
+  }
+}
+
+type Activator<T, E, L> = dyn Fn(Option<Arc<DeadlineWatch>>) -> Result<(L, OperationStream<Result<T, E>>), E>
+  + Send
+  + Sync
+  + 'static;
+
+// Only the producer knows whether a value also ends demand. Ordinary streams
+// can recover from errors, so their items never imply completion.
+#[derive(Clone)]
+pub(crate) enum Step<T> {
+  More(T),
+  // More values are possible, but a background dependency can fail
+  // while the caller holds this delivery across a deadline.
+  Watching(T, Arc<dyn SourceStatus>),
+  Last(T),
+  // No further items, but a tap still needs to distinguish EOF from drop.
+  Finishing(T, Option<Arc<dyn SourceStatus>>),
+}
+
+impl<T> Step<T> {
+  pub(super) fn into_value(self) -> T {
+    self.into_parts().0
+  }
+
+  pub(crate) fn into_parts(self) -> (T, Option<Arc<dyn SourceStatus>>) {
+    match self {
+      Self::More(value) | Self::Last(value) => (value, None),
+      Self::Watching(value, source) => (value, Some(source)),
+      Self::Finishing(value, source) => (value, source),
+    }
+  }
+}
+
+enum OperationStream<T> {
+  Plain(BoxStream<T>),
+  Marked(BoxStream<Step<T>>),
+}
+
+impl<T> OperationStream<T> {
+  fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Step<T>>> {
+    match self {
+      Self::Plain(stream) => stream
+        .as_mut()
+        .poll_next(cx)
+        .map(|item| item.map(Step::More)),
+      Self::Marked(stream) => stream.as_mut().poll_next(cx),
+    }
+  }
+}
 
 /// An inert, cloneable specification for constructing independent operations.
 ///
@@ -70,14 +139,41 @@ impl<T, E, L> OperationSpec<T, E, L> {
     A: Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static,
   {
     Self {
-      activator: Arc::new(activator),
+      activator: Arc::new(move |_| {
+        activator().map(|(lease, stream)| (lease, OperationStream::Plain(stream)))
+      }),
+    }
+  }
+
+  pub(crate) fn from_steps<A>(activator: A) -> Self
+  where
+    A: Fn() -> Result<(L, BoxStream<Step<Result<T, E>>>), E> + Send + Sync + 'static,
+  {
+    Self::from_operator(move |_| activator())
+  }
+
+  pub(super) fn from_operator<A>(activator: A) -> Self
+  where
+    A: Fn(Option<Arc<DeadlineWatch>>) -> Result<(L, BoxStream<Step<Result<T, E>>>), E>
+      + Send
+      + Sync
+      + 'static,
+  {
+    Self {
+      activator: Arc::new(move |watch| {
+        activator(watch).map(|(lease, stream)| (lease, OperationStream::Marked(stream)))
+      }),
     }
   }
 
   /// Constructs a fresh single-consumer operation without acquiring its lease.
   pub fn activate(&self) -> Operation<T, E, L> {
+    self.activate_under(None)
+  }
+
+  pub(super) fn activate_under(&self, watch: Option<Arc<DeadlineWatch>>) -> Operation<T, E, L> {
     Operation {
-      state: OperationState::Unactivated(Some(Arc::clone(&self.activator))),
+      state: OperationState::Unactivated(Some(Arc::clone(&self.activator)), watch),
     }
   }
 
@@ -151,8 +247,15 @@ impl<T, E, L> OperationSpec<T, E, L> {
   /// emits its first successful item.
   ///
   /// The condition may consume ahead of downstream. Completion does not drain
-  /// that buffered prefix. See [`crate::streams::factory_complete_when`] for
-  /// the source-task cancellation contract.
+  /// that buffered prefix. A final downstream item ends the operation without
+  /// another condition poll. See [`crate::streams::factory_complete_when`] for
+  /// polling order and source cancellation.
+  ///
+  /// # Panics
+  ///
+  /// First poll requires a Tokio runtime. Polling for source completion
+  /// propagates source task panics and panics if its runtime shut down
+  /// while the source was active.
   pub fn complete_when<C, S, Signal>(
     self,
     condition: C,
@@ -200,18 +303,81 @@ pub struct Operation<T, E, L> {
 }
 
 enum OperationState<T, E, L> {
-  Unactivated(Option<Arc<Activator<T, E, L>>>),
+  Unactivated(Option<Arc<Activator<T, E, L>>>, Option<Arc<DeadlineWatch>>),
   Active {
     _lease: L,
-    stream: BoxStream<Result<T, E>>,
+    finishing: bool,
+    source: Option<Arc<dyn SourceStatus>>,
+    stream: OperationStream<Result<T, E>>,
   },
-  Terminal(Option<Result<T, E>>),
   Terminated,
 }
 
 // Inline values and leases are never pinned. The inner stream stays pinned
 // in its own allocation when this wrapper moves.
 impl<T, E, L> Unpin for Operation<T, E, L> {}
+
+impl<T, E, L> Operation<T, E, L> {
+  pub(crate) fn has_final_item(&self) -> bool {
+    matches!(
+      self.state,
+      OperationState::Terminated
+        | OperationState::Active {
+          finishing: true,
+          ..
+        }
+    )
+  }
+
+  // Retry and repeat terminate on errors even from recoverable streams.
+  // Release such a source before calling user policy. Preserve pending EOF
+  // callbacks when the producer already marked the error as its final item.
+  pub(super) fn stop_on_error(&mut self) {
+    if !self.has_final_item() {
+      self.state = OperationState::Terminated;
+    }
+  }
+
+  // Capture delivery status in the same poll as the item, before a merge
+  // or broadcast can separate it from the producing operation.
+  pub(crate) fn deliveries<D>(
+    mut self,
+    deliver: impl Fn(&Self, Result<T, E>) -> D,
+  ) -> impl Stream<Item = D> {
+    use futures_util::StreamExt;
+    async_stream::stream! {
+      while let Some(item) = self.next().await {
+        yield deliver(&self, item);
+      }
+    }
+  }
+
+  pub(super) fn source_status(&self) -> Option<&Arc<dyn SourceStatus>> {
+    match &self.state {
+      OperationState::Active { source, .. } => source.as_ref(),
+      _ => None,
+    }
+  }
+
+  pub(crate) fn forward_step<U>(&self, item: U) -> Step<U> {
+    if self.is_terminated() {
+      Step::Last(item)
+    } else if self.has_final_item() {
+      Step::Finishing(item, self.source_status().cloned())
+    } else {
+      self.more_step(item)
+    }
+  }
+
+  // Repeat changes whether this delivery ends demand, never its dependencies.
+  pub(super) fn more_step<U>(&self, item: U) -> Step<U> {
+    if let Some(source) = self.source_status() {
+      Step::Watching(item, Arc::clone(source))
+    } else {
+      Step::More(item)
+    }
+  }
+}
 
 impl<T, E, L> Stream for Operation<T, E, L> {
   type Item = Result<T, E>;
@@ -221,31 +387,52 @@ impl<T, E, L> Stream for Operation<T, E, L> {
 
     loop {
       match &mut this.state {
-        OperationState::Unactivated(activator) => {
+        OperationState::Unactivated(activator, watch) => {
           let activator = activator
             .take()
             .expect("an unactivated operation retains its activator");
-          this.state = match activator() {
+          this.state = match activator(watch.take()) {
             Ok((lease, stream)) => OperationState::Active {
               _lease: lease,
+              finishing: false,
+              source: None,
               stream,
             },
-            Err(error) => OperationState::Terminal(Some(Err(error))),
+            Err(error) => {
+              this.state = OperationState::Terminated;
+              return Poll::Ready(Some(Err(error)));
+            }
           };
         }
-        OperationState::Active { stream, .. } => match stream.as_mut().poll_next(cx) {
+        OperationState::Active {
+          stream,
+          finishing,
+          source,
+          ..
+        } => match stream.poll_next(cx) {
+          Poll::Ready(Some(Step::Finishing(item, status))) => {
+            *source = status;
+            *finishing = true;
+            return Poll::Ready(Some(item));
+          }
+          Poll::Ready(Some(Step::Last(item))) => {
+            this.state = OperationState::Terminated;
+            return Poll::Ready(Some(item));
+          }
           Poll::Ready(None) => {
             this.state = OperationState::Terminated;
             return Poll::Ready(None);
           }
-          Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+          Poll::Ready(Some(Step::Watching(item, status))) => {
+            *source = Some(status);
+            return Poll::Ready(Some(item));
+          }
+          Poll::Ready(Some(Step::More(item))) => {
+            *source = None;
+            return Poll::Ready(Some(item));
+          }
           Poll::Pending => return Poll::Pending,
         },
-        OperationState::Terminal(item) => {
-          let item = item.take();
-          this.state = OperationState::Terminated;
-          return Poll::Ready(item);
-        }
         OperationState::Terminated => return Poll::Ready(None),
       }
     }

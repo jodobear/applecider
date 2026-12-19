@@ -98,6 +98,11 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 /// A NIP-01 filter with NIP-91 AND tags used to select events.
 ///
+/// Each decoded field name may occur only once per filter. For compatibility,
+/// a single `null` for any of the six optional fields means omission. Tag
+/// selectors require string arrays. Decode JSON directly into this type
+/// to catch duplicates before a JSON map discards them.
+///
 /// Fields within one filter are combined with logical AND. Values within
 /// `ids`, `authors` and `kinds` are combined with logical OR. A NIP-91 `&t`
 /// key requires every listed value; an empty `&t` list adds no constraint.
@@ -126,8 +131,36 @@ pub struct Filter {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub limit: Option<usize>,
   /// NIP-01 and NIP-91 constraints keyed by `#<tag-name>` or `&<tag-name>`.
-  #[serde(flatten)]
+  #[serde(flatten, deserialize_with = "deserialize_tags")]
   pub tags: HashMap<String, Vec<String>>,
+}
+
+// Serde checks duplicate named fields. Check the remaining selectors before
+// collecting them into a map that would keep only the last value.
+fn deserialize_tags<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<HashMap<String, Vec<String>>, D::Error> {
+  use serde::de::{Error, MapAccess, Visitor};
+
+  struct Tags;
+  impl<'de> Visitor<'de> for Tags {
+    type Value = HashMap<String, Vec<String>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("unique filter selectors with string arrays")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+      let mut tags = HashMap::new();
+      while let Some((key, values)) = map.next_entry()? {
+        if tags.insert(key, values).is_some() {
+          return Err(A::Error::custom("duplicate filter selector"));
+        }
+      }
+      Ok(tags)
+    }
+  }
+  deserializer.deserialize_map(Tags)
 }
 
 impl Filter {

@@ -62,44 +62,68 @@ pub(super) fn validate_req_filters(filters: &[Filter]) -> Result<(), Nip01Encode
   Ok(())
 }
 
-/// Decode EVENT payloads before a JSON map can discard duplicate signed fields.
-/// Other message fields retain the existing Value-based structural checks.
-fn decode_frame(
-  raw: &str,
-  event_index: usize,
-) -> Result<(Vec<Value>, Option<Event>), serde_json::Error> {
-  struct Frame(usize);
-  impl<'de> Visitor<'de> for Frame {
-    type Value = (Vec<Value>, Option<Event>);
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("a NIP-01 message array")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let mut values = Vec::new();
-      let mut event = None;
-      loop {
-        if values.len() == self.0 && values.first().and_then(Value::as_str) == Some("EVENT") {
+struct Frame {
+  values: Vec<Value>,
+  event: Option<Event>,
+  filters: Vec<Filter>,
+}
+
+enum Sender {
+  Client,
+  Relay,
+}
+
+// Decode EVENT objects and REQ filters before a JSON map can discard duplicates.
+impl<'de> Visitor<'de> for Sender {
+  type Value = Frame;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a NIP-01 message array")
+  }
+  fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    let mut values = Vec::new();
+    let mut event = None;
+    let mut filters = Vec::new();
+    loop {
+      let label = values.first().and_then(Value::as_str);
+      match (&self, label, values.len()) {
+        (Sender::Client, Some("REQ"), 2) => {
+          while let Some(filter) = seq.next_element::<Filter>()? {
+            filters.push(filter);
+          }
+          break;
+        }
+        (Sender::Client, Some("EVENT"), 1) | (Sender::Relay, Some("EVENT"), 2) => {
           event = seq.next_element::<Event>()?;
           if event.is_none() {
             break;
           }
           values.push(Value::Null);
-        } else if let Some(value) = seq.next_element::<Value>()? {
-          values.push(value);
-        } else {
-          break;
         }
+        _ => match seq.next_element::<Value>()? {
+          Some(value) => values.push(value),
+          None => break,
+        },
       }
-      Ok((values, event))
     }
+    Ok(Frame {
+      values,
+      event,
+      filters,
+    })
   }
+}
+
+fn decode_frame(raw: &str, sender: Sender) -> Result<Frame, serde_json::Error> {
   let mut deserializer = serde_json::Deserializer::from_str(raw);
-  let frame = deserializer.deserialize_seq(Frame(event_index))?;
+  let frame = deserializer.deserialize_seq(sender)?;
   deserializer.end()?;
   Ok(frame)
 }
 
 /// Parses and structurally validates one client-to-relay JSON message.
+///
+/// REQ rejects repeated field names within any one [`Filter`]. Use separate
+/// filters for alternatives.
 pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeError> {
   fn failure(raw: &str, error: impl Into<String>) -> Nip01DecodeError {
     Nip01DecodeError {
@@ -108,7 +132,11 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
     }
   }
 
-  let (values, event) = decode_frame(raw, 1).map_err(|error| failure(raw, error.to_string()))?;
+  let Frame {
+    values,
+    event,
+    filters,
+  } = decode_frame(raw, Sender::Client).map_err(|error| failure(raw, error.to_string()))?;
   let label = values
     .first()
     .and_then(Value::as_str)
@@ -127,14 +155,6 @@ pub fn decode_client_message(raw: &str) -> Result<ClientMessage, Nip01DecodeErro
   match label {
     "REQ" => {
       let id = id_at(1)?;
-      if values.len() < 3 {
-        return Err(failure(raw, "REQ requires at least one filter"));
-      }
-      let filters = values[2..]
-        .iter()
-        .cloned()
-        .map(|value| serde_json::from_value(value).map_err(|error| failure(raw, error.to_string())))
-        .collect::<Result<Vec<_>, _>>()?;
       validate_req_filters(&filters).map_err(|error| failure(raw, error.to_string()))?;
       Ok(ClientMessage::Req { id, filters })
     }
@@ -298,7 +318,8 @@ pub fn decode_relay_message_with_metadata(
     }
   }
 
-  let (values, event) = decode_frame(raw, 2).map_err(|error| failure(raw, error.to_string()))?;
+  let Frame { values, event, .. } =
+    decode_frame(raw, Sender::Relay).map_err(|error| failure(raw, error.to_string()))?;
   let label = values
     .first()
     .and_then(Value::as_str)

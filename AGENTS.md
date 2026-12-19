@@ -35,7 +35,7 @@ Return result, evidence, material uncertainty. For local-only tasks, report acti
 
 ## Autonomous assignments
 
-When asked to complete a plan, continue through its authorized scope. Use the plan's order, review requirements and stopping point. For the SDK read path, see [implementation order](docs/READ-EXPERIMENTS.md#implementation-order).
+When asked to complete a plan, continue through its authorized scope. Use the plan's order, review requirements and stopping point. For application work, check [roadmap dependencies and closure evidence](docs/ROADMAP.md).
 
 - Resume from evidence. Check the active branch, diff, last verified commit and any open review before replaying work. Keep one writer per checkout. Leave unrelated work intact.
 - Pick the next unmet caller behavior. Preserve a failing input, fix the owner, rerun that case and its nearest positive control. Reuse local fixtures before more research.
