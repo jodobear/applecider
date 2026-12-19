@@ -10,8 +10,8 @@ use crate::relay::protocol::{
   TypedRelaySocket,
 };
 use crate::streams::{
-  Capacity, CapacityError, OperationSpec, ResetPolicy, ShareConfig, ShareError, Shared,
-  TaggedMerge, dedup_lru_by,
+  Capacity, CapacityError, OperationSpec, ResetPolicy, ShareConfig, ShareError, Shared, Step,
+  TaggedMerge, deadline_after, dedup_lru_by,
 };
 use async_stream::stream;
 use futures_util::StreamExt;
@@ -113,7 +113,8 @@ impl GroupConfig {
   pub fn request_eose_grace(&self) -> Duration {
     self.request_eose_grace
   }
-  /// Whole-operation deadline for finite requests.
+  /// Whole-operation deadline for finite requests. An eligible grace deadline
+  /// wins only if strictly earlier, even when the next poll follows both.
   pub fn request_timeout(&self) -> Duration {
     self.request_timeout
   }
@@ -336,7 +337,7 @@ impl ActiveGroupRequestCondition {
   fn ready_at(&self, now: tokio::time::Instant, grace: Duration) -> Option<tokio::time::Instant> {
     match self {
       // No representable deadline means this branch cannot become ready;
-      // the independent outer request timeout still bounds the operation.
+      // the hard request deadline still bounds the operation.
       Self::FirstEose { matched } => matched.values().min().and_then(|at| at.checked_add(grace)),
       Self::AllCurrentRelaysSettled { pending } => pending.is_empty().then_some(now),
       Self::Predicate { matched, .. } => matched.then_some(now),
@@ -453,18 +454,19 @@ type GroupRequestStream<F, P, E> = crate::streams::BoxStream<
   >,
 >;
 type GroupRequestValues<F, P, E> = crate::streams::BoxStream<
-  Result<
-    RelayTagged<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
-    GroupOperationError<E>,
+  Step<
+    Result<
+      RelayTagged<RequestEvent, GroupRelayError<F, RelayOperationError<P>>>,
+      GroupOperationError<E>,
+    >,
   >,
 >;
 
 fn request_completion<F, P, E>(
   mut source: GroupRequestStream<F, P, E>,
-  condition: GroupRequestCondition,
+  options: GroupRequestOptions,
   originals: Option<BTreeSet<RelayIdentity>>,
   failure_settlement: FailureSettlement,
-  grace: Duration,
 ) -> GroupRequestValues<F, P, E>
 where
   F: Send + Sync + 'static,
@@ -472,28 +474,49 @@ where
   E: Send + 'static,
 {
   Box::pin(stream! {
-    let mut active = originals.map(|members| RequestCompletionState::new(&condition, members));
-    loop {
-      let now = tokio::time::Instant::now();
-      let deadline = active.as_ref().and_then(|state| state.active.ready_at(now, grace));
-      if deadline.is_some_and(|deadline| deadline <= now) { return; }
+    let hard = deadline_after(options.timeout);
+    let mut active = originals.map(|members| RequestCompletionState::new(&options.condition, members));
+    // Freeze eligibility at each observation, before yielding to the caller.
+    // A later poll can cross both deadlines. The hard deadline wins ties.
+    let deadline_for = |active: &Option<RequestCompletionState>, observed| {
+      active.as_ref()
+        .and_then(|state| state.active.ready_at(observed, options.eose_grace))
+        .unwrap_or(hard)
+        .min(hard)
+    };
+    let mut deadline = deadline_for(&active, tokio::time::Instant::now());
+    while deadline > tokio::time::Instant::now() {
       let item = tokio::select! {
         biased;
-        _ = async { if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => return,
+        _ = tokio::time::sleep_until(deadline) => break,
         item = source.next() => match item { Some(item) => item, None => return },
       };
+      let observed = tokio::time::Instant::now();
       match item {
-        Err(error) => { yield Err(error); return; }
+        Err(error) => { yield Step::Last(Err(error)); return; }
         Ok(GroupItem::Members(members)) => {
-          if let Some(state) = &mut active { state.members_changed(&members); }
-          else if !members.is_empty() { active = Some(RequestCompletionState::new(&condition, members)); }
+          if let Some(state) = &mut active {
+            state.members_changed(&members);
+          } else if !members.is_empty() {
+            active = Some(RequestCompletionState::new(&options.condition, members));
+          }
+          deadline = deadline_for(&active, observed);
         }
         Ok(GroupItem::Relay(item)) => {
-          if let Some(state) = &mut active { state.observe(&item, tokio::time::Instant::now(), failure_settlement); }
-          // The item that satisfies a condition reaches the caller before EOF.
-          yield Ok(item);
+          if let Some(state) = &mut active {
+            state.observe(&item, observed, failure_settlement);
+          }
+          deadline = deadline_for(&active, observed);
+          if deadline < hard && deadline <= observed {
+            yield Step::Last(Ok(item));
+            return;
+          }
+          yield Step::More(Ok(item));
         }
       }
+    }
+    if deadline == hard {
+      yield Step::Last(Err(GroupOperationError::Timeout { duration: options.timeout }));
     }
   })
 }
@@ -762,7 +785,7 @@ where
     let pool = self.pool.clone();
     let members = self.members.clone();
     let completion_members = members.clone();
-    let source_options = options.clone();
+    let dedup_capacity = options.dedup_capacity;
     let source = OperationSpec::new(move || {
       let mut merged = TaggedMerge::new();
       for relay in members.clone() {
@@ -781,35 +804,24 @@ where
         };
         merged.insert(relay, child);
       }
-      let values = dedup_lru_by(merged, source_options.dedup_capacity, |item| {
-        match &item.value.outcome {
-          Ok(RequestEvent::Event(event)) => Some(event.id.clone()),
-          _ => None,
-        }
+      let values = dedup_lru_by(merged, dedup_capacity, |item| match &item.value.outcome {
+        Ok(RequestEvent::Event(event)) => Some(event.id.clone()),
+        _ => None,
       })
       .map(|item| Ok(GroupItem::Relay(item.value)));
       Ok(((), Box::pin(values) as crate::streams::BoxStream<_>))
     });
-    let condition = options.condition.clone();
-    let grace = options.eose_grace;
-    let completed = OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       Ok((
         (),
         request_completion(
           Box::pin(source.clone().activate()),
-          condition.clone(),
+          options.clone(),
           Some(completion_members.clone()),
           FailureSettlement::EoseOrClosed,
-          grace,
         ),
       ))
-    });
-    completed.timeout(
-      options.timeout,
-      GroupOperationError::Timeout {
-        duration: options.timeout,
-      },
-    )
+    })
   }
 
   /// Builds an inert merged publication operation without an aggregate summary.
@@ -980,9 +992,7 @@ where
   > {
     let source = self.dynamic_updates(move |relay| request_child(relay, filters.clone()));
     let dedup_capacity = options.dedup_capacity;
-    let condition = options.condition.clone();
-    let grace = options.eose_grace;
-    let completed = OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       let values = dedup_lru_by(
         source.clone().activate(),
         dedup_capacity,
@@ -998,19 +1008,12 @@ where
         (),
         request_completion(
           Box::pin(values),
-          condition.clone(),
+          options.clone(),
           None,
           FailureSettlement::Terminal,
-          grace,
         ),
       ))
-    });
-    completed.timeout(
-      options.timeout,
-      GroupOperationError::Timeout {
-        duration: options.timeout,
-      },
-    )
+    })
   }
 
   /// Builds an inert dynamic publication operation that forwards each tagged

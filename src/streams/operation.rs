@@ -11,7 +11,31 @@ use std::time::Duration;
 use crate::streams::operators::SharedOperationSpec;
 
 type Activator<T, E, L> =
-  dyn Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static;
+  dyn Fn() -> Result<(L, OperationStream<Result<T, E>>), E> + Send + Sync + 'static;
+
+// Only the producer knows whether a value also ends demand. Ordinary streams
+// can recover from errors, so their items never imply completion.
+pub(crate) enum Step<T> {
+  More(T),
+  Last(T),
+}
+
+enum OperationStream<T> {
+  Plain(BoxStream<T>),
+  Marked(BoxStream<Step<T>>),
+}
+
+impl<T> OperationStream<T> {
+  fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Step<T>>> {
+    match self {
+      Self::Plain(stream) => stream
+        .as_mut()
+        .poll_next(cx)
+        .map(|item| item.map(Step::More)),
+      Self::Marked(stream) => stream.as_mut().poll_next(cx),
+    }
+  }
+}
 
 /// An inert, cloneable specification for constructing independent operations.
 ///
@@ -70,7 +94,20 @@ impl<T, E, L> OperationSpec<T, E, L> {
     A: Fn() -> Result<(L, BoxStream<Result<T, E>>), E> + Send + Sync + 'static,
   {
     Self {
-      activator: Arc::new(activator),
+      activator: Arc::new(move || {
+        activator().map(|(lease, stream)| (lease, OperationStream::Plain(stream)))
+      }),
+    }
+  }
+
+  pub(crate) fn from_steps<A>(activator: A) -> Self
+  where
+    A: Fn() -> Result<(L, BoxStream<Step<Result<T, E>>>), E> + Send + Sync + 'static,
+  {
+    Self {
+      activator: Arc::new(move || {
+        activator().map(|(lease, stream)| (lease, OperationStream::Marked(stream)))
+      }),
     }
   }
 
@@ -203,9 +240,8 @@ enum OperationState<T, E, L> {
   Unactivated(Option<Arc<Activator<T, E, L>>>),
   Active {
     _lease: L,
-    stream: BoxStream<Result<T, E>>,
+    stream: OperationStream<Result<T, E>>,
   },
-  Terminal(Option<Result<T, E>>),
   Terminated,
 }
 
@@ -230,22 +266,24 @@ impl<T, E, L> Stream for Operation<T, E, L> {
               _lease: lease,
               stream,
             },
-            Err(error) => OperationState::Terminal(Some(Err(error))),
+            Err(error) => {
+              this.state = OperationState::Terminated;
+              return Poll::Ready(Some(Err(error)));
+            }
           };
         }
-        OperationState::Active { stream, .. } => match stream.as_mut().poll_next(cx) {
+        OperationState::Active { stream, .. } => match stream.poll_next(cx) {
+          Poll::Ready(Some(Step::Last(item))) => {
+            this.state = OperationState::Terminated;
+            return Poll::Ready(Some(item));
+          }
           Poll::Ready(None) => {
             this.state = OperationState::Terminated;
             return Poll::Ready(None);
           }
-          Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+          Poll::Ready(Some(Step::More(item))) => return Poll::Ready(Some(item)),
           Poll::Pending => return Poll::Pending,
         },
-        OperationState::Terminal(item) => {
-          let item = item.take();
-          this.state = OperationState::Terminated;
-          return Poll::Ready(item);
-        }
         OperationState::Terminated => return Poll::Ready(None),
       }
     }

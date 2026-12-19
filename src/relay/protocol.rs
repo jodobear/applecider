@@ -3,7 +3,7 @@
 use crate::event::{Event, Filter};
 use crate::streams::{
   BoxStream, Duplex, Multiplex, MultiplexParent, OperationSpec, SendCleanup, SendError, Source,
-  StreamError,
+  Step, StreamError,
 };
 use crate::transport::connection::{
   ConnectionEvent, ManagedSocket, ManagedSocketEvent, SocketFrame,
@@ -983,7 +983,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: Vec<Filter>,
   ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
       let capabilities = socket.capabilities();
       if filters.len() > 1 && !capabilities.multiple_filters {
@@ -1041,7 +1041,6 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
             RelayEvent::Message(RelayMessage::Eose { id }) if id == operation_id => {
               cleanup.attempt();
-              drop(events);
               yield Ok(RequestEvent::Eose);
               return;
             }
@@ -1059,7 +1058,11 @@ impl<S: TypedRelaySocket> Relay<S> {
         cleanup.attempt();
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
-      Ok(((), Box::pin(values)))
+      let steps = values.map(|item| match item {
+        Ok(RequestEvent::Event(_) | RequestEvent::UndecodableEvent(_)) => Step::More(item),
+        Ok(RequestEvent::Eose | RequestEvent::Closed { .. }) | Err(_) => Step::Last(item),
+      });
+      Ok(((), Box::pin(steps)))
     })
   }
 
@@ -1183,6 +1186,8 @@ impl<S: TypedRelaySocket> Relay<S> {
 
   /// Creates the atomic, deadline-free publish attempt used for explicit composition.
   ///
+  /// The attempt ends with its first acknowledgement or error. A timeout
+  /// wrapped around this attempt cannot expire after that result.
   /// Applying generic retry to this factory is intentionally possible, but may
   /// replay an EVENT whose prior admitted attempt has an indeterminate outcome.
   pub fn publish_attempt(
@@ -1190,7 +1195,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     event: Event,
   ) -> OperationSpec<PublishAck, PublishError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       if !socket.capabilities().publish_ack {
         return Err(PublishError::CapabilityMissing(RelayCapability::PublishAck));
       }
@@ -1199,13 +1204,15 @@ impl<S: TypedRelaySocket> Relay<S> {
       let socket = socket.operation_socket();
       let mut events = socket.relay_events();
       let operation_socket = socket.clone();
-      let values = stream! {
+      let ack = async move {
         operation_socket
           .send_event(event)
           .await
           .map_err(|error| match error {
             RelaySendError::Unsent(error) => PublishError::Admission(error),
-            RelaySendError::Indeterminate(parent) => PublishError::Indeterminate { cause: PublishIndeterminateCause::Transport(parent) },
+            RelaySendError::Indeterminate(parent) => PublishError::Indeterminate {
+              cause: PublishIndeterminateCause::Transport(parent),
+            },
           })?;
 
         while let Some(incoming) = events.next().await {
@@ -1215,41 +1222,39 @@ impl<S: TypedRelaySocket> Relay<S> {
                 Some(StreamError::Lagged { missed }) => missed,
                 None => unreachable!("guard established a stream error"),
               };
-              yield Err(PublishError::Lagged { missed });
-              return;
+              return Err(PublishError::Lagged { missed });
             }
             RelayEvent::Parent(parent) if parent.cancelled() => {
-              yield Err(PublishError::Cancelled(parent));
-              return;
+              return Err(PublishError::Cancelled(parent));
             }
             RelayEvent::Parent(parent) if parent.disconnected() => {
-              yield Err(PublishError::Indeterminate {
+              return Err(PublishError::Indeterminate {
                 cause: PublishIndeterminateCause::Transport(parent),
               });
-              return;
             }
             RelayEvent::Parent(parent)
               if parent.terminal() || parent.operation_finished(&event_id) =>
             {
-              yield Err(PublishError::Transport(parent));
-              return;
+              return Err(PublishError::Transport(parent));
             }
             RelayEvent::Message(RelayMessage::Ok {
               event_id: incoming_id,
               accepted,
               message,
             }) if incoming_id == event_id => {
-              yield Ok(PublishAck { accepted, message });
-              return;
+              return Ok(PublishAck { accepted, message });
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) | RelayEvent::Parent(_) => {}
           }
         }
-        yield Err(PublishError::Indeterminate {
+        Err(PublishError::Indeterminate {
           cause: PublishIndeterminateCause::ReplyViewExhausted,
-        });
+        })
       };
-      Ok(((), Box::pin(values)))
+      Ok((
+        (),
+        Box::pin(futures_util::stream::once(ack).map(Step::Last)),
+      ))
     })
   }
 
@@ -1375,10 +1380,15 @@ mod tests {
     Opened,
     Disconnected,
     Cancelled,
+    Lagged,
     Finished(String),
   }
 
   impl ParentSignal for TreeEvent {
+    fn stream_error(&self) -> Option<crate::streams::StreamError> {
+      matches!(self, Self::Lagged).then_some(crate::streams::StreamError::Lagged { missed: 3 })
+    }
+
     fn disconnected(&self) -> bool {
       matches!(self, Self::Disconnected)
     }
@@ -1883,6 +1893,11 @@ mod tests {
     assert_ne!(ids[0], ids[1]);
     assert_eq!(socket.view_calls.load(Ordering::Relaxed), 2);
     senders[1]
+      .send(RelayEvent::Message(RelayMessage::Eose { id: first_id }))
+      .await
+      .unwrap();
+    assert!(request.next().now_or_never().is_none());
+    senders[1]
       .send(RelayEvent::Message(RelayMessage::Event {
         id: ids[1].clone(),
         event: event("second"),
@@ -2010,6 +2025,19 @@ mod tests {
       Some(Err(PublishError::Transport(TreeEvent::Finished(id)))) if id == "finished"
     ));
 
+    let (lag_socket, lag_events) = finite_socket();
+    let mut lag = Relay::new(lag_socket).publish(event("lag")).activate();
+    activate_until_pending(&mut lag).await;
+    lag_events
+      .send(RelayEvent::Parent(TreeEvent::Lagged))
+      .await
+      .unwrap();
+    assert!(matches!(
+      lag.next().await,
+      Some(Err(PublishError::Lagged { missed: 3 }))
+    ));
+    assert!(lag_events.is_closed());
+
     let (lost_socket, lost_events) = finite_socket();
     let mut lost = Relay::new(lost_socket).publish(event("lost")).activate();
     activate_until_pending(&mut lost).await;
@@ -2023,6 +2051,12 @@ mod tests {
         cause: PublishIndeterminateCause::Transport(TreeEvent::Disconnected)
       }))
     ));
+
+    tokio::time::advance(2 * RelayConfig::default().publish_timeout).await;
+    for mut operation in [admission, timeout, cancelled, finished, lag, lost] {
+      assert!(operation.next().await.is_none());
+      assert!(operation.next().await.is_none());
+    }
   }
 
   #[tokio::test]
@@ -2680,6 +2714,95 @@ mod tests {
     assert!(matches!(request.next().await, Some(Ok(RequestEvent::Eose))));
     assert_eq!(socket.close_ids.lock().unwrap().as_slice(), &[id]);
     assert!(events.is_closed());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn terminal_request_and_publish_failures_survive_delayed_poll() {
+    let span = Duration::from_secs(2);
+    for disconnect in [false, true] {
+      let (socket, events) = finite_socket();
+      let mut request = Relay::new(socket.clone())
+        .request_with_timeout(vec![Filter::default()], span)
+        .activate();
+      activate_until_pending(&mut request).await;
+      if disconnect {
+        events
+          .send(RelayEvent::Parent(TreeEvent::Disconnected))
+          .await
+          .unwrap();
+      }
+      drop(events);
+      let first = request.next().await.unwrap().unwrap_err();
+      assert!(matches!(
+        (disconnect, first),
+        (
+          true,
+          RelayOperationError::Transport(TreeEvent::Disconnected)
+        ) | (false, RelayOperationError::ReplyViewExhausted)
+      ));
+      assert_eq!(
+        socket.close_ids.lock().unwrap().len(),
+        usize::from(!disconnect)
+      );
+      tokio::time::advance(2 * span).await;
+      assert!(request.next().await.is_none());
+      assert!(request.next().await.is_none());
+    }
+
+    let (socket, events) = finite_socket();
+    let mut publish = Relay::new(socket)
+      .publish_with_timeout(event("exhausted"), span)
+      .activate();
+    activate_until_pending(&mut publish).await;
+    drop(events);
+    assert!(matches!(
+      publish.next().await,
+      Some(Err(PublishError::Indeterminate {
+        cause: PublishIndeterminateCause::ReplyViewExhausted
+      }))
+    ));
+    tokio::time::advance(2 * span).await;
+    assert!(publish.next().await.is_none());
+    assert!(publish.next().await.is_none());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn observed_ack_releases_view_but_tap_waits_for_eof_or_drop() {
+    for poll_eof in [false, true] {
+      let (socket, events) = finite_socket();
+      let callbacks = Arc::new(Mutex::new(Vec::new()));
+      let complete = callbacks.clone();
+      let cancel = callbacks.clone();
+      let mut op = Relay::new(socket)
+        .publish(event("tap"))
+        .tap(
+          |_| {},
+          move || complete.lock().unwrap().push("complete"),
+          move || cancel.lock().unwrap().push("cancel"),
+        )
+        .activate();
+      activate_until_pending(&mut op).await;
+      events
+        .send(RelayEvent::Message(RelayMessage::Ok {
+          event_id: "tap".into(),
+          accepted: true,
+          message: String::new(),
+        }))
+        .await
+        .unwrap();
+      assert!(op.next().await.unwrap().unwrap().accepted);
+      assert!(events.is_closed());
+      assert!(callbacks.lock().unwrap().is_empty());
+      if poll_eof {
+        tokio::time::advance(2 * RelayConfig::default().publish_timeout).await;
+        assert!(op.next().await.is_none());
+      }
+      drop(op);
+      assert_eq!(
+        callbacks.lock().unwrap().as_slice(),
+        [if poll_eof { "complete" } else { "cancel" }]
+      );
+    }
   }
 
   #[tokio::test]

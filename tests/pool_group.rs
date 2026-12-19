@@ -398,6 +398,7 @@ struct LossSocket {
   frames: broadcast::Sender<RelayEvent<LossParent>>,
   id: Arc<Mutex<Option<String>>>,
   attempts: Arc<AtomicUsize>,
+  closes: Arc<AtomicUsize>,
   retry_eose: bool,
   fail_first: bool,
 }
@@ -407,6 +408,7 @@ impl LossSocket {
       frames: broadcast::channel(capacity).0,
       id: Arc::default(),
       attempts: Arc::default(),
+      closes: Arc::default(),
       retry_eose: false,
       fail_first: false,
     }
@@ -470,6 +472,7 @@ impl TypedRelaySocket for LossSocket {
     Box::pin(async move { Ok(cleanup) })
   }
   fn close_req(&self, _: String) -> Result<(), SendError> {
+    self.closes.fetch_add(1, Ordering::SeqCst);
     Ok(())
   }
   fn send_event(
@@ -1371,7 +1374,7 @@ async fn late_member_cannot_settle_silent_original() {
 
 #[tokio::test(start_paused = true)]
 async fn original_failure_is_forwarded_before_dynamic_settlement() {
-  for lookup_failure in [false, true] {
+  for (delayed, lookup_failure) in [(false, false), (false, true), (true, false), (true, true)] {
     let relay = RelayIdentity::try_new("wss://failed.example").unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
     let (pool, _) = RelayPool::new(
@@ -1425,6 +1428,9 @@ async fn original_failure_is_forwarded_before_dynamic_settlement() {
           applecider::relay::PooledRelayError::Removed
         ))
       ));
+    }
+    if delayed {
+      tokio::time::advance(2 * GroupConfig::default().request_timeout()).await;
     }
     assert!(
       tokio::time::timeout(Duration::from_secs(1), op.next())
@@ -2208,4 +2214,316 @@ async fn bench_relay_membership() {
   println!("replace 8 live relays: {:?}/update", start.elapsed() / 500);
   assert_eq!(creates.load(Ordering::SeqCst), 16);
   assert_eq!(requests.load(Ordering::SeqCst), 500 * 8);
+}
+
+async fn completion_group(dynamic: bool, predicate: bool, delayed: bool) {
+  let condition = if predicate {
+    // Nested readiness must commit just as a direct predicate does.
+    all_conditions([
+      GroupRequestCondition::Any(vec![
+        marker_condition(),
+        GroupRequestCondition::Predicate(Arc::new(|_, _| false)),
+      ]),
+      marker_condition(),
+    ])
+  } else {
+    applecider::relay::all_current_relays_settled()
+  };
+  let (mut op, sockets, _membership) = timed_group(
+    dynamic,
+    condition,
+    Duration::from_secs(2),
+    Duration::from_secs(1),
+  );
+  pending_loss(&mut op).await;
+  for socket in &sockets {
+    assert_eq!(socket.attempts.load(Ordering::SeqCst), 1);
+  }
+  if predicate {
+    marker(&sockets[0], "marker-terminal");
+    let trigger = tokio::time::timeout(Duration::from_secs(1), op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      trigger.relay,
+      RelayIdentity::try_new("wss://a.example").unwrap()
+    );
+    assert!(
+      matches!(trigger.outcome, Ok(RequestEvent::Event(event)) if event.id == "marker-terminal")
+    );
+  } else {
+    for (index, socket) in sockets.iter().enumerate() {
+      socket.reply(false);
+      let trigger = tokio::time::timeout(Duration::from_secs(1), op.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+      assert_eq!(
+        trigger.relay,
+        RelayIdentity::try_new(format!("wss://{}.example", ["a", "b", "c"][index])).unwrap()
+      );
+      assert!(matches!(trigger.outcome, Ok(RequestEvent::Eose)));
+      if index < 2 {
+        pending_loss(&mut op).await;
+      }
+    }
+  }
+  if delayed {
+    tokio::time::advance(Duration::from_secs(4)).await;
+  }
+  ends_now(&mut op).await;
+  ends_now(&mut op).await;
+  for socket in &sockets {
+    assert_eq!(socket.attempts.load(Ordering::SeqCst), 1);
+  }
+}
+
+macro_rules! completion_group_case {
+  ($name:ident, $dynamic:expr, $predicate:expr, $delayed:expr) => {
+    #[tokio::test(start_paused = true)]
+    async fn $name() {
+      completion_group($dynamic, $predicate, $delayed).await;
+    }
+  };
+}
+completion_group_case!(completion_fixed_settled_immediate, false, false, false);
+completion_group_case!(completion_fixed_settled_delayed, false, false, true);
+completion_group_case!(completion_dynamic_settled_immediate, true, false, false);
+completion_group_case!(completion_dynamic_settled_delayed, true, false, true);
+completion_group_case!(completion_fixed_predicate_immediate, false, true, false);
+completion_group_case!(completion_fixed_predicate_delayed, false, true, true);
+completion_group_case!(completion_dynamic_predicate_immediate, true, true, false);
+completion_group_case!(completion_dynamic_predicate_delayed, true, true, true);
+
+#[tokio::test(start_paused = true)]
+async fn held_request_releases_reply_view_on_eose_or_closed() {
+  for eose in [true, false] {
+    let socket = LossSocket::new(16);
+    let mut op = Relay::new(socket.clone())
+      .request(vec![Filter::default()])
+      .activate();
+    assert!(op.next().now_or_never().is_none());
+    assert_eq!(socket.frames.receiver_count(), 1);
+    if eose {
+      socket.reply(false);
+    } else {
+      socket
+        .frames
+        .send(RelayEvent::Message(RelayMessage::Closed {
+          id: socket.id.lock().unwrap().clone().unwrap(),
+          message: "done".into(),
+        }))
+        .unwrap();
+    }
+    let first = op.next().await.unwrap().unwrap();
+    assert!(matches!(
+      (first, eose),
+      (RequestEvent::Eose, true) | (RequestEvent::Closed { .. }, false)
+    ));
+    assert_eq!(socket.frames.receiver_count(), 0);
+    assert_eq!(socket.closes.load(Ordering::SeqCst), usize::from(eose));
+    assert!(op.next().await.is_none());
+    assert_eq!(socket.frames.receiver_count(), 0);
+    assert_eq!(socket.closes.load(Ordering::SeqCst), usize::from(eose));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_predicate_result_releases_all_children_and_membership() {
+  for dynamic in [false, true] {
+    let (mut op, sockets, membership) = timed_group(
+      dynamic,
+      marker_condition(),
+      Duration::from_secs(10),
+      Duration::from_secs(1),
+    );
+    pending_loss(&mut op).await;
+    let views = || {
+      sockets
+        .iter()
+        .map(|s| s.frames.receiver_count())
+        .sum::<usize>()
+    };
+    assert_eq!(views(), 3);
+    marker(&sockets[0], "marker-done");
+    assert!(
+      matches!(op.next().await.unwrap().unwrap().outcome, Ok(RequestEvent::Event(e)) if e.id == "marker-done")
+    );
+    for _ in 0..32 {
+      tokio::task::yield_now().await;
+    }
+    assert_eq!(views(), 0);
+    for socket in &sockets {
+      assert_eq!(socket.closes.load(Ordering::SeqCst), 1);
+    }
+    if dynamic {
+      assert!(membership.is_closed());
+    }
+    ends_now(&mut op).await;
+    assert_eq!(views(), 0);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_errors_remain_final_across_deadline() {
+  use applecider::relay::RelayOperationError as E;
+  let span = Duration::from_secs(5);
+  for delayed in [false, true] {
+    for case in ["invalid", "admission", "lag"] {
+      let mut socket = LossSocket::new(1);
+      socket.fail_first = case == "admission";
+      let filters = if case == "invalid" {
+        vec![]
+      } else {
+        vec![Filter::default()]
+      };
+      let mut op = Relay::new(socket.clone())
+        .request_with_timeout(filters, span)
+        .activate();
+      if case == "lag" {
+        assert!(op.next().now_or_never().is_none());
+        socket.reply(true);
+      }
+      let first = op.next().await.unwrap().unwrap_err();
+      assert!(matches!(
+        (case, &first),
+        ("invalid", E::InvalidInput(_))
+          | ("admission", E::Admission(SendError::Stopped))
+          | ("lag", E::Lagged { missed: 4 })
+      ));
+      assert_eq!(
+        socket.attempts.load(Ordering::SeqCst),
+        usize::from(case != "invalid")
+      );
+      if delayed {
+        tokio::time::advance(span * 2).await;
+      }
+      let second = op.next().await;
+      assert!(second.is_none(), "{case} after {first:?}: {second:?}");
+      assert!(op.next().await.is_none());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_sleep_across_deadlines_uses_observed_eligibility() {
+  use GroupRequestCondition::FirstEose;
+  for dynamic in [false, true] {
+    for (hard, grace, condition, send_marker, expect_timeout) in [
+      (1, 1, FirstEose, false, true),
+      (1, 10, FirstEose, false, true),
+      (
+        10,
+        1,
+        all_conditions([FirstEose, marker_condition()]),
+        false,
+        true,
+      ),
+      (10, 1, FirstEose, false, false),
+      (
+        10,
+        1,
+        all_conditions([
+          FirstEose,
+          GroupRequestCondition::Any(vec![marker_condition()]),
+        ]),
+        true,
+        false,
+      ),
+    ] {
+      let (mut op, sockets, _membership) = timed_group(
+        dynamic,
+        condition,
+        Duration::from_secs(hard),
+        Duration::from_secs(grace),
+      );
+      pending_loss(&mut op).await;
+      sockets[0].reply(false);
+      assert!(matches!(
+        op.next().await.unwrap().unwrap().outcome,
+        Ok(RequestEvent::Eose)
+      ));
+      if send_marker {
+        marker(&sockets[1], "marker-ready");
+        assert!(matches!(
+          op.next().await.unwrap().unwrap().outcome,
+          Ok(RequestEvent::Event(_))
+        ));
+      }
+      tokio::time::advance(Duration::from_secs(20)).await;
+      if expect_timeout {
+        assert!(
+          matches!(op.next().await, Some(Err(GroupOperationError::Timeout { duration })) if duration == Duration::from_secs(hard))
+        );
+      }
+      ends_now(&mut op).await;
+      ends_now(&mut op).await;
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unobserved_group_reply_cannot_beat_timeout() {
+  for dynamic in [false, true] {
+    let (mut op, sockets, _membership) = timed_group(
+      dynamic,
+      marker_condition(),
+      Duration::from_secs(10),
+      Duration::from_secs(1),
+    );
+    pending_loss(&mut op).await;
+    marker(&sockets[0], "marker-queued");
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert!(matches!(
+      op.next().await,
+      Some(Err(GroupOperationError::Timeout { .. }))
+    ));
+    ends_now(&mut op).await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn membership_failure_ends_request_before_deadline() {
+  let (pool, _, _) = pool(None);
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+  let config = GroupConfig::default();
+  let span = config.request_timeout();
+  let group = DynamicRelayGroup::new(pool, tracked_membership(rx, Arc::default()), config);
+  let mut op = group.request(vec![Filter::default()]).activate();
+  tx.send(Err(MembershipError)).unwrap();
+  assert!(matches!(
+    op.next().await,
+    Some(Err(GroupOperationError::Membership(
+      applecider::streams::ShareError::Source(MembershipError)
+    )))
+  ));
+  tokio::time::advance(2 * span).await;
+  assert!(op.next().await.is_none());
+  assert!(op.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn fixed_child_failure_does_not_settle_all_originals() {
+  let failed = RelayIdentity::try_new("wss://failed.example").unwrap();
+  let (pool, _, _) = pool(Some(failed.clone()));
+  let config = GroupConfig::default();
+  let span = config.request_timeout();
+  let options = GroupRequestOptions::from_config(&config)
+    .with_condition(GroupRequestCondition::AllCurrentRelaysSettled);
+  let group = RelayGroup::try_new(pool, [failed.clone()], config).unwrap();
+  let mut op = group
+    .request_with_options(vec![Filter::default()], options)
+    .activate();
+  let item = op.next().await.unwrap().unwrap();
+  assert_eq!(item.relay, failed);
+  assert!(matches!(item.outcome, Err(GroupRelayError::Pool(_))));
+  // Without another poll, source exhaustion has not been observed.
+  tokio::time::advance(2 * span).await;
+  assert!(
+    matches!(op.next().await, Some(Err(GroupOperationError::Timeout { duration })) if duration == span)
+  );
+  assert!(op.next().await.is_none());
 }

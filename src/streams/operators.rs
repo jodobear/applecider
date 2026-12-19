@@ -14,9 +14,10 @@
 
 use super::{
   BoxStream, Capacity, Driver, Multicast, OperationSpec, Replay, ResetPolicy, ShareConfig,
-  ShareError, Shared, SharedView, StreamError,
+  ShareError, Shared, SharedView, Step, StreamError,
 };
 use async_stream::stream;
+use futures_util::stream::FusedStream;
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream::iter};
 use lru::LruCache;
 use std::hash::Hash;
@@ -230,7 +231,7 @@ where
   L: Send + 'static,
 {
   let timeout_error = Arc::new(std::sync::Mutex::new(timeout_error));
-  OperationSpec::new(move || {
+  OperationSpec::from_steps(move || {
     let mut child = Box::pin(factory.activate());
     let error = timeout_error
       .lock()
@@ -244,11 +245,12 @@ where
           biased;
           _ = &mut deadline => {
             drop(child);
-            yield Err(error);
+            yield Step::Last(Err(error));
             return;
           }
           item = child.next() => match item {
-            Some(item) => yield item,
+            Some(item) if child.is_terminated() => yield Step::Last(item),
+            Some(item) => yield Step::More(item),
             None => return,
           }
         }
@@ -1277,6 +1279,26 @@ mod tests {
       repeated.activate().collect::<Vec<_>>().await,
       vec![Ok(7usize), Ok(7usize)]
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn timeout_preserves_recoverable_errors_and_unconsumed_deadlines() {
+    let span = Duration::from_secs(5);
+    for delayed in [false, true] {
+      let spec = crate::streams::OperationSpec::new(|| {
+        Ok(((), Box::pin(iter([Err("recoverable"), Ok(7)]))))
+      });
+      let mut op = spec.timeout(span, "timeout").activate();
+      assert_eq!(op.next().await, Some(Err("recoverable")));
+      if delayed {
+        tokio::time::advance(span * 2).await;
+      }
+      assert_eq!(
+        op.next().await,
+        Some(if delayed { Err("timeout") } else { Ok(7) })
+      );
+      assert_eq!(op.next().await, None);
+    }
   }
 
   #[tokio::test(start_paused = true)]

@@ -98,6 +98,7 @@ enum Reply {
   Event,
   Closed,
   ClosedParams,
+  AckSecondPublish,
   AcceptedPublish,
   RejectedPublish,
   EoseThenEof,
@@ -200,12 +201,27 @@ impl Sink<SocketFrame> for Peer {
         Reply::DropPublish
         | Reply::FailFlush
         | Reply::FailReady
+        | Reply::AckSecondPublish
         | Reply::AcceptedPublish
         | Reply::RejectedPublish => {
           panic!("expected publication")
         }
       },
       "EVENT" => {
+        if matches!(self.kind, Reply::AckSecondPublish)
+          && self
+            .commands
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "EVENT")
+            .count()
+            == 1
+        {
+          return Ok(());
+        }
         if matches!(self.kind, Reply::FailFlush) {
           return Ok(());
         }
@@ -1295,4 +1311,417 @@ async fn pooled_flush_failure_replays_only_under_explicit_policy() {
     pool.shutdown();
     driver.await.unwrap().unwrap();
   }
+}
+
+async fn check_completion<T: std::fmt::Debug, E: std::fmt::Debug>(
+  mut op: applecider::streams::Operation<T, E, ()>,
+  delayed: bool,
+  check: impl FnOnce(T),
+) {
+  check(timeout(LIMIT, op.next()).await.unwrap().unwrap().unwrap());
+  if delayed {
+    tokio::time::advance(2 * LIMIT).await;
+  }
+  for _ in 0..2 {
+    let next = timeout(LIMIT, op.next()).await.unwrap();
+    assert!(next.is_none(), "expected EOF, got {next:?}");
+  }
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+  Direct,
+  Pooled,
+  Retry,
+  ExplicitRetry,
+}
+
+async fn completion_reply(reply: Reply, delayed: bool, path: Path) {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let publication = matches!(reply, Reply::AcceptedPublish | Reply::RejectedPublish);
+  let ack = |first: applecider::relay::PublishAck| {
+    assert_eq!(first.accepted, !matches!(reply, Reply::RejectedPublish));
+    assert_eq!(
+      first.message,
+      if first.accepted {
+        ""
+      } else {
+        "rate-limited: later"
+      }
+    );
+  };
+  let end = |first| {
+    assert!(
+      matches!((&reply, &first), (Reply::Eose, RequestEvent::Eose))
+        || matches!((&reply, &first), (Reply::Closed, RequestEvent::Closed { message }) if message == "scripted closure")
+    )
+  };
+  if matches!(path, Path::Pooled) {
+    let (pool, driver) = RelayPool::new(
+      CountingFactory {
+        reply,
+        commands: commands.clone(),
+      },
+      PoolConfig::default()
+        .with_operation_capacity(1)
+        .with_retry_attempts(1),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let relay = pool.relay("wss://example.test/").unwrap();
+    if publication {
+      check_completion(
+        relay.publish_with_timeout(event(), LIMIT).activate(),
+        delayed,
+        ack,
+      )
+      .await;
+    } else {
+      check_completion(
+        relay
+          .request_with_timeout(vec![Filter::default()], LIMIT)
+          .activate(),
+        delayed,
+        end,
+      )
+      .await;
+    }
+    pool.shutdown();
+    driver.await.unwrap().unwrap();
+  } else {
+    let (socket, driver) = managed_socket_with_connector(
+      "wss://example.test",
+      ConnectionConfig::default(),
+      Arc::new(Script {
+        delay: Duration::ZERO,
+        reply,
+        commands: Some(commands.clone()),
+      }),
+    )
+    .unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let relay = Relay::new(Nip01Codec::new(socket.clone()));
+    if publication {
+      let calls = Arc::new(AtomicUsize::new(0));
+      let count = calls.clone();
+      let spec = if matches!(path, Path::ExplicitRetry) {
+        relay
+          .publish_attempt(event())
+          .timeout(LIMIT, PublishError::Timeout { duration: LIMIT })
+      } else {
+        relay.publish_with_timeout(event(), LIMIT)
+      };
+      let spec = if matches!(path, Path::Retry | Path::ExplicitRetry) {
+        spec.retry(1, move |error| {
+          count.fetch_add(1, Ordering::SeqCst);
+          matches!(error, PublishError::Timeout { .. })
+        })
+      } else {
+        spec
+      };
+      check_completion(spec.activate(), delayed, ack).await;
+      assert_eq!(calls.load(Ordering::SeqCst), 0);
+    } else {
+      check_completion(
+        relay
+          .request_with_timeout(vec![Filter::default()], LIMIT)
+          .activate(),
+        delayed,
+        end,
+      )
+      .await;
+    }
+    lease
+      .send(SocketFrame::Text(
+        json!(["CLOSE", "completion-barrier"]).to_string(),
+      ))
+      .await
+      .unwrap();
+    if !publication {
+      let frames = commands.lock().unwrap();
+      let req = frames.iter().find(|frame| frame[0] == "REQ").unwrap();
+      assert_eq!(
+        frames
+          .iter()
+          .filter(|frame| **frame == json!(["CLOSE", req[1]]))
+          .count(),
+        usize::from(matches!(reply, Reply::Eose)),
+        "{frames:?}"
+      );
+    }
+    socket.shutdown();
+    driver.await.unwrap().unwrap();
+  }
+  let frames = commands.lock().unwrap();
+  assert_eq!(
+    frames
+      .iter()
+      .filter(|frame| frame[0] == "REQ" || frame[0] == "EVENT")
+      .count(),
+    1,
+    "{frames:?}"
+  );
+}
+
+macro_rules! completion_case {
+  ($name:ident, $reply:ident, $delayed:expr, $path:ident) => {
+    #[tokio::test(start_paused = true)]
+    async fn $name() {
+      completion_reply(Reply::$reply, $delayed, Path::$path).await;
+    }
+  };
+}
+completion_case!(completion_direct_eose_immediate, Eose, false, Direct);
+completion_case!(completion_direct_eose_delayed, Eose, true, Direct);
+completion_case!(completion_direct_closed_immediate, Closed, false, Direct);
+completion_case!(completion_direct_closed_delayed, Closed, true, Direct);
+completion_case!(
+  completion_direct_accepted_immediate,
+  AcceptedPublish,
+  false,
+  Direct
+);
+completion_case!(
+  completion_direct_accepted_delayed,
+  AcceptedPublish,
+  true,
+  Direct
+);
+completion_case!(
+  completion_direct_rejected_immediate,
+  RejectedPublish,
+  false,
+  Direct
+);
+completion_case!(
+  completion_direct_rejected_delayed,
+  RejectedPublish,
+  true,
+  Direct
+);
+completion_case!(completion_pooled_eose_delayed, Eose, true, Pooled);
+completion_case!(completion_pooled_closed_delayed, Closed, true, Pooled);
+completion_case!(
+  completion_pooled_accepted_delayed,
+  AcceptedPublish,
+  true,
+  Pooled
+);
+completion_case!(
+  completion_pooled_rejected_delayed,
+  RejectedPublish,
+  true,
+  Pooled
+);
+completion_case!(
+  completion_retry_after_ack_immediate,
+  AcceptedPublish,
+  false,
+  Retry
+);
+completion_case!(
+  completion_retry_after_ack_delayed,
+  AcceptedPublish,
+  true,
+  Retry
+);
+completion_case!(
+  completion_retry_after_rejected_immediate,
+  RejectedPublish,
+  false,
+  Retry
+);
+completion_case!(
+  completion_retry_after_rejected_delayed,
+  RejectedPublish,
+  true,
+  Retry
+);
+completion_case!(
+  completion_explicit_retry_after_accepted_immediate,
+  AcceptedPublish,
+  false,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_accepted_delayed,
+  AcceptedPublish,
+  true,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_rejected_immediate,
+  RejectedPublish,
+  false,
+  ExplicitRetry
+);
+completion_case!(
+  completion_explicit_retry_after_rejected_delayed,
+  RejectedPublish,
+  true,
+  ExplicitRetry
+);
+
+async fn completion_terminal_error(delayed: bool) {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::FailFlush);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay.publish_with_timeout(event(), LIMIT).activate();
+  assert!(matches!(
+    timeout(LIMIT, op.next()).await.unwrap(),
+    Some(Err(PublishError::Indeterminate { .. }))
+  ));
+  if delayed {
+    tokio::time::advance(2 * LIMIT).await;
+  }
+  let next = timeout(LIMIT, op.next()).await.unwrap();
+  let repeated = timeout(LIMIT, op.next()).await.unwrap();
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(next.is_none(), "terminal error must be final: {next:?}");
+  assert!(repeated.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_unfinished_event_still_times_out() {
+  let (socket, driver) = socket_with_reply(Duration::ZERO, Reply::Event);
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .request_with_timeout(vec![Filter::default()], LIMIT)
+    .activate();
+  assert!(matches!(
+    timeout(LIMIT, op.next()).await.unwrap(),
+    Some(Ok(RequestEvent::Event(_)))
+  ));
+  tokio::time::advance(2 * LIMIT).await;
+  assert!(
+    matches!(op.next().await, Some(Err(applecider::relay::RelayOperationError::Timeout { duration })) if duration == LIMIT)
+  );
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_genuine_timeout_retry_sends_two_events() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: 2 * LIMIT,
+      reply: Reply::AcceptedPublish,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .publish_with_timeout(event(), LIMIT)
+    .retry(1, |error| matches!(error, PublishError::Timeout { .. }))
+    .activate();
+  for expected in [1, 2] {
+    for _ in 0..64 {
+      assert!(op.next().now_or_never().is_none());
+      tokio::task::yield_now().await;
+      if commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame[0] == "EVENT")
+        .count()
+        == expected
+      {
+        break;
+      }
+    }
+    assert_eq!(
+      commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame[0] == "EVENT")
+        .count(),
+      expected
+    );
+    tokio::time::advance(LIMIT).await;
+  }
+  assert!(
+    matches!(op.next().await, Some(Err(PublishError::Timeout { duration })) if duration == LIMIT)
+  );
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|frame| frame[0] == "EVENT")
+      .count(),
+    2
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_terminal_error_immediate_eof() {
+  completion_terminal_error(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn completion_terminal_error_delayed_eof() {
+  completion_terminal_error(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_retry_after_silence_accepts_second_ack_once() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    Arc::new(Script {
+      delay: Duration::ZERO,
+      reply: Reply::AckSecondPublish,
+      commands: Some(commands.clone()),
+    }),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relay = Relay::new(Nip01Codec::new(socket.clone()));
+  let mut op = relay
+    .publish_attempt(event())
+    .timeout(LIMIT, PublishError::Timeout { duration: LIMIT })
+    .retry(
+      1,
+      |error| matches!(error, PublishError::Timeout { duration } if *duration == LIMIT),
+    )
+    .activate();
+  assert!(
+    timeout(3 * LIMIT, op.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap()
+      .accepted
+  );
+  tokio::time::advance(2 * LIMIT).await;
+  assert!(op.next().await.is_none());
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert_eq!(
+    commands
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|cmd| cmd[0] == "EVENT")
+      .count(),
+    2
+  );
 }
