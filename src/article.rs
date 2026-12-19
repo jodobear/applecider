@@ -15,9 +15,10 @@ impl<'a> Article<'a> {
   /// Reads a kind-30023 event with a title value and nonempty content.
   ///
   /// The first tag of each name takes precedence. An empty title is a value.
-  /// Publication time uses the event timestamp when its tag is absent or
-  /// fails to parse as unsigned decimal seconds. For author and event ID
-  /// checks, use [`VerifiedEvent`](crate::VerifiedEvent).
+  /// The publication tag must contain decimal seconds within `u64` range,
+  /// with an optional leading `+`. A missing tag, negative value, radix
+  /// prefix, or trailing text falls back to the event timestamp. For author
+  /// and event ID checks, use [`VerifiedEvent`](crate::VerifiedEvent).
   pub fn parse(event: &'a Event) -> Option<Self> {
     if event.kind != LONG_FORM_ARTICLE || event.content.is_empty() {
       return None;

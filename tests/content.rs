@@ -61,6 +61,7 @@ fn article_projection_requires_kind_title_and_body() {
 fn article_uses_explicit_unsigned_seconds_or_falls_back() {
   for (tag, expected) in [
     ("123", 123),
+    ("+123", 123),
     ("0", 0),
     ("", 42),
     ("-1", 42),
@@ -108,4 +109,25 @@ fn media_attachment_urls_require_a_valid_http_url_and_path_hash() {
     &hash[..63]
   );
   assert_eq!(media_attachments(&invalid).count(), 0);
+}
+
+#[test]
+fn media_attachment_urls_split_at_semicolons() {
+  let first_hash = "ab".repeat(32);
+  let second_hash = "cd".repeat(32);
+  let first = format!("https://a.example/{first_hash}.png");
+  let second = format!("https://b.example/{second_hash}.jpg");
+  let text = format!("{first};{second}; then prose");
+  let attachments = media_attachments(&text).collect::<Vec<_>>();
+  let actual = attachments
+    .iter()
+    .map(|entry| (entry.url.as_str(), entry.sha256.as_str()))
+    .collect::<Vec<_>>();
+  assert_eq!(
+    actual,
+    [
+      (first.as_str(), first_hash.as_str()),
+      (second.as_str(), second_hash.as_str()),
+    ]
+  );
 }

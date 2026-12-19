@@ -15,9 +15,11 @@ pub struct MediaAttachment {
 
 /// Finds hash-addressed HTTP(S) links in content order.
 ///
-/// Whitespace, quotes, brackets, and common markup delimiters end a link.
-/// The URL parser canonicalizes each link. Hashes in the host, query, or
-/// fragment are ignored. The results are claims extracted from text.
+/// Scans for lowercase `http://` and `https://`. Whitespace, control
+/// characters, semicolons, quotes, brackets, backticks, backslashes,
+/// and vertical bars end a link. The URL parser canonicalizes each link.
+/// Hashes in the host, query, or fragment are ignored. The results are
+/// claims extracted from text.
 pub fn media_attachments(content: &str) -> impl Iterator<Item = MediaAttachment> + '_ {
   content
     .split(|ch: char| {
@@ -25,7 +27,7 @@ pub fn media_attachments(content: &str) -> impl Iterator<Item = MediaAttachment>
         || ch.is_control()
         || matches!(
           ch,
-          '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | '\\' | '{' | '}' | '|'
+          '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | '\\' | '{' | '}' | '|' | ';'
         )
     })
     .filter_map(|token| {
