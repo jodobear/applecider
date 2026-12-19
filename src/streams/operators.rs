@@ -17,7 +17,6 @@ use super::{
   ShareError, Shared, SharedView, Step, StreamError,
 };
 use async_stream::stream;
-use futures_util::stream::FusedStream;
 use futures_util::{FutureExt, Stream, StreamExt, pin_mut, stream::iter};
 use lru::LruCache;
 use std::hash::Hash;
@@ -238,19 +237,25 @@ where
       .expect("timeout error poisoned")
       .clone();
     let values = stream! {
-      let deadline = tokio::time::sleep(duration);
+      let expires = super::deadline_after(duration);
+      let deadline = async {
+        if duration.is_zero() {
+          tokio::time::sleep_until(expires).await;
+        } else {
+          super::wait_until(expires).await;
+        }
+      };
       tokio::pin!(deadline);
       loop {
         tokio::select! {
           biased;
-          _ = &mut deadline => {
+          _ = &mut deadline, if !child.has_final_item() => {
             drop(child);
             yield Step::Last(Err(error));
             return;
           }
           item = child.next() => match item {
-            Some(item) if child.is_terminated() => yield Step::Last(item),
-            Some(item) => yield Step::More(item),
+            Some(item) => yield child.forward_step(item),
             None => return,
           }
         }
@@ -273,29 +278,24 @@ where
   P: Fn(&E) -> bool + Send + Sync + 'static,
 {
   let retryable = Arc::new(retryable);
-  OperationSpec::new(move || {
+  OperationSpec::from_steps(move || {
     let factory = factory.clone();
     let retryable = Arc::clone(&retryable);
     let values = stream! {
       let mut remaining = retries;
-      loop {
-        let mut child = Box::pin(factory.activate());
-        let failure = loop {
-          match child.next().await {
-            Some(Ok(value)) => yield Ok(value),
-            Some(Err(error)) => break Some(error),
-            None => break None,
+      'attempt: loop {
+        let mut child = factory.activate();
+        while let Some(item) = child.next().await {
+          if let Err(error) = &item {
+            child.stop_on_error();
+            if remaining > 0 && retryable(error) {
+              remaining -= 1;
+              continue 'attempt;
+            }
           }
-        };
-        drop(child);
-        match failure {
-          None => return,
-          Some(error) if remaining > 0 && retryable(&error) => remaining -= 1,
-          Some(error) => {
-            yield Err(error);
-            return;
-          }
+          yield child.forward_step(item);
         }
+        return;
       }
     };
     Ok(((), Box::pin(values)))
@@ -312,20 +312,23 @@ where
   E: Send + 'static,
   L: Send + 'static,
 {
-  OperationSpec::new(move || {
+  OperationSpec::from_steps(move || {
     let factory = factory.clone();
     let values = stream! {
       let mut remaining = repeats;
       loop {
-        let mut child = Box::pin(factory.activate());
+        let mut child = factory.activate();
         while let Some(item) = child.next().await {
-          let failed = item.is_err();
-          yield item;
-          if failed {
-            return;
+          if item.is_err() {
+            child.stop_on_error();
+            remaining = 0;
+          }
+          if remaining == 0 {
+            yield child.forward_step(item);
+          } else {
+            yield Step::More(item);
           }
         }
-        drop(child);
         if remaining == 0 {
           return;
         }
@@ -354,17 +357,26 @@ where
   let on_next = Arc::new(on_next);
   let on_complete = Arc::new(on_complete);
   let on_cancel = Arc::new(on_cancel);
-  OperationSpec::new(move || {
+  OperationSpec::from_steps(move || {
     let next = Arc::clone(&on_next);
     let complete = Arc::clone(&on_complete);
     let cancel = Arc::clone(&on_cancel);
-    let tapped = tap(
+    let mut tapped = tap(
       factory.activate(),
       move |item| next(item),
       move || complete(),
       move || cancel(),
     );
-    Ok(((), Box::pin(tapped)))
+    let values = stream! {
+      while let Some(value) = tapped.next().await {
+        if tapped.source.has_final_item() {
+          yield Step::Finishing(value);
+        } else {
+          yield Step::More(value);
+        }
+      }
+    };
+    Ok(((), Box::pin(values)))
   })
 }
 
@@ -1297,6 +1309,52 @@ mod tests {
         op.next().await,
         Some(if delayed { Err("timeout") } else { Ok(7) })
       );
+      assert_eq!(op.next().await, None);
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn zero_follows_timer_readiness_and_extreme_deadlines_allow_ready_values() {
+    let first = |span| {
+      let spec = crate::streams::OperationSpec::new(|| Ok(((), Box::pin(iter([Ok(7)])))));
+      spec
+        .timeout(span, "timeout")
+        .activate()
+        .next()
+        .now_or_never()
+    };
+    // Tokio rounds deadlines up to the next millisecond between ticks.
+    assert_eq!(first(Duration::ZERO), Some(Some(Err("timeout"))));
+    tokio::time::advance(Duration::from_micros(1)).await;
+    assert_eq!(first(Duration::ZERO), Some(Some(Ok(7))));
+    assert_eq!(first(Duration::MAX), Some(Some(Ok(7))));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn terminating_operators_release_recoverable_sources_without_polling_ahead() {
+    for retry in [false, true] {
+      let drops = Arc::new(AtomicUsize::new(0));
+      let released = drops.clone();
+      let spec = crate::streams::OperationSpec::new(move || {
+        let values = iter([Err::<u8, _>("error")]).chain(futures_util::stream::poll_fn(|_| {
+          panic!("polled after error")
+        }));
+        Ok((Lease(released.clone()), Box::pin(values)))
+      });
+      let span = Duration::from_secs(1);
+      let stopped = if retry {
+        let count = drops.clone();
+        spec.retry(1, move |_| {
+          assert_eq!(count.load(Ordering::SeqCst), 1);
+          false
+        })
+      } else {
+        spec.repeat(1)
+      };
+      let mut op = stopped.timeout(span, "timeout").activate();
+      assert_eq!(op.next().await, Some(Err("error")));
+      assert_eq!(drops.load(Ordering::SeqCst), 1);
+      tokio::time::advance(2 * span).await;
       assert_eq!(op.next().await, None);
     }
   }

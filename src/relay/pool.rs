@@ -8,7 +8,7 @@ use crate::relay::protocol::{
 };
 use crate::streams::{
   BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
-  ShareError, Shared,
+  ShareError, Shared, Step,
 };
 use crate::transport::{ConnectionConfig, ConnectionConfigError, ManagedSocket, managed_socket};
 use async_stream::stream;
@@ -716,13 +716,13 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   {
     let entry = Arc::clone(&self.entry);
     let operation_capacity = self.operation_capacity;
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       if let Some(reason) = entry.termination.status() {
         return Err(PooledRelayError::from_termination(reason));
       }
       let mut child = Box::pin(operation.activate());
       let termination = entry.termination.clone();
-      let guarded: BoxStream<Result<T, PooledRelayError<E>>> = Box::pin(stream! {
+      let guarded: BoxStream<Result<(T, bool), PooledRelayError<E>>> = Box::pin(stream! {
         loop {
           if let Some(reason) = termination.status() {
             yield Err(PooledRelayError::from_termination(reason));
@@ -736,7 +736,11 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
               return;
             }
             value = child.next() => match value {
-              Some(Ok(value)) => yield Ok(value),
+              Some(Ok(value)) => {
+                let last = child.has_final_item();
+                yield Ok((value, last));
+                if last { return; }
+              }
               Some(Err(error)) => {
                 yield Err(PooledRelayError::Relay(error));
                 return;
@@ -764,9 +768,10 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
       )
       .expect("pooled operation capacity is validated for broadcast");
       let values = shared.events().map(|item| match item {
-        Ok(value) => Ok(value),
-        Err(ShareError::Source(error)) => Err(error),
-        Err(ShareError::Lagged { missed }) => Err(PooledRelayError::Lagged { missed }),
+        Ok((value, true)) => Step::Last(Ok(value)),
+        Ok((value, false)) => Step::More(Ok(value)),
+        Err(ShareError::Source(error)) => Step::Last(Err(error)),
+        Err(ShareError::Lagged { missed }) => Step::More(Err(PooledRelayError::Lagged { missed })),
       });
       Ok(((), Box::pin(values) as BoxStream<_>))
     })

@@ -5,6 +5,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -16,6 +17,21 @@ use tokio::time::Instant;
 /// would panic.
 pub(crate) fn deadline_after(delay: Duration) -> Instant {
   Instant::now() + delay.min(Duration::from_secs(86_400 * 365 * 30))
+}
+
+// A sibling future can advance the clock before Tokio services the timer.
+// Recheck on every poll, including resumes inside a pending select.
+pub(crate) async fn wait_until(deadline: Instant) {
+  let timer = tokio::time::sleep_until(deadline);
+  tokio::pin!(timer);
+  std::future::poll_fn(|cx| {
+    if Instant::now() >= deadline {
+      Poll::Ready(())
+    } else {
+      timer.as_mut().poll(cx)
+    }
+  })
+  .await
 }
 
 /// Type-erased future for a composed layer driver.

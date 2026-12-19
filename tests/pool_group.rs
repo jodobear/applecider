@@ -368,6 +368,8 @@ async fn pool_operation_capacity_is_runtime_effective_and_overridable() {
     Err(applecider::relay::PooledRelayError::Lagged { .. })
   )));
 
+  assert!(matches!(constrained.last(), Some(Ok(RequestEvent::Eose))));
+
   let roomy = overridden
     .request(vec![Filter::default()])
     .activate()
@@ -2468,20 +2470,53 @@ async fn group_sleep_across_deadlines_uses_observed_eligibility() {
 #[tokio::test(start_paused = true)]
 async fn unobserved_group_reply_cannot_beat_timeout() {
   for dynamic in [false, true] {
-    let (mut op, sockets, _membership) = timed_group(
-      dynamic,
-      marker_condition(),
-      Duration::from_secs(10),
-      Duration::from_secs(1),
-    );
-    pending_loss(&mut op).await;
-    marker(&sockets[0], "marker-queued");
-    tokio::time::advance(Duration::from_secs(20)).await;
-    assert!(matches!(
-      op.next().await,
-      Some(Err(GroupOperationError::Timeout { .. }))
-    ));
-    ends_now(&mut op).await;
+    for grace in [false, true] {
+      for service_timer in [true, false] {
+        let hard = Duration::from_secs(10);
+        let condition = if grace {
+          GroupRequestCondition::FirstEose
+        } else {
+          marker_condition()
+        };
+        let (mut op, sockets, _membership) =
+          timed_group(dynamic, condition, hard, Duration::from_secs(1));
+        pending_loss(&mut op).await;
+        if grace {
+          sockets[0].reply(false);
+          assert!(matches!(
+            op.next().await.unwrap().unwrap().outcome,
+            Ok(RequestEvent::Eose)
+          ));
+          pending_loss(&mut op).await;
+        }
+        marker(&sockets[1], "marker-queued");
+        for _ in 0..4 {
+          tokio::task::yield_now().await;
+        }
+        let start = tokio::time::Instant::now();
+        let resume = async {
+          assert!(start.elapsed() >= 2 * hard);
+          op.next().await
+        };
+        let advance = tokio::time::advance(2 * hard);
+        let next = if service_timer {
+          advance.await;
+          resume.await
+        } else {
+          // advance moves the clock before yielding to the timer driver.
+          tokio::join!(biased; advance, resume).1
+        };
+        if grace {
+          assert!(next.is_none(), "{next:?}");
+        } else {
+          assert!(
+            matches!(next, Some(Err(GroupOperationError::Timeout { duration })) if duration == hard),
+            "{next:?}"
+          );
+        }
+        ends_now(&mut op).await;
+      }
+    }
   }
 }
 
@@ -2526,4 +2561,52 @@ async fn fixed_child_failure_does_not_settle_all_originals() {
     matches!(op.next().await, Some(Err(GroupOperationError::Timeout { duration })) if duration == span)
   );
   assert!(op.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_terminal_error_releases_demand_before_nested_taps_finish() {
+  use applecider::relay::RelayOperationError;
+  let span = Duration::from_secs(1);
+  for cancel in [false, true] {
+    let socket = LossSocket::new(1);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let record = |name| {
+      let calls = calls.clone();
+      move || calls.lock().unwrap().push(name)
+    };
+    let inner = record("inner item");
+    let outer = record("outer item");
+    let mut op = Relay::new(socket.clone())
+      .subscribe(vec![Filter::default()])
+      .tap(move |_| inner(), record("inner EOF"), record("inner drop"))
+      .retry(1, |_| false)
+      .repeat(1)
+      .tap(move |_| outer(), record("outer EOF"), record("outer drop"))
+      .timeout(span, RelayOperationError::Timeout { duration: span })
+      .activate();
+    assert!(op.next().now_or_never().is_none());
+    socket.reply(true);
+    assert!(matches!(
+      op.next().await,
+      Some(Err(RelayOperationError::Lagged { missed: 4 }))
+    ));
+    assert_eq!(socket.frames.receiver_count(), 0);
+    assert_eq!(socket.closes.load(Ordering::SeqCst), 1);
+    let observed = calls.lock().unwrap().clone();
+    assert_eq!(observed, ["inner item", "outer item"]);
+    tokio::time::advance(2 * span).await;
+    if !cancel {
+      assert!(op.next().await.is_none());
+      assert!(op.next().await.is_none());
+    }
+    drop(op);
+    let expected = if cancel {
+      ["outer drop", "inner drop"]
+    } else {
+      ["inner EOF", "outer EOF"]
+    };
+    assert_eq!(&calls.lock().unwrap()[2..], expected);
+    assert_eq!(socket.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(socket.closes.load(Ordering::SeqCst), 1);
+  }
 }

@@ -18,6 +18,8 @@ type Activator<T, E, L> =
 pub(crate) enum Step<T> {
   More(T),
   Last(T),
+  // No further items, but a tap still needs to distinguish EOF from drop.
+  Finishing(T),
 }
 
 enum OperationStream<T> {
@@ -240,6 +242,7 @@ enum OperationState<T, E, L> {
   Unactivated(Option<Arc<Activator<T, E, L>>>),
   Active {
     _lease: L,
+    finishing: bool,
     stream: OperationStream<Result<T, E>>,
   },
   Terminated,
@@ -248,6 +251,38 @@ enum OperationState<T, E, L> {
 // Inline values and leases are never pinned. The inner stream stays pinned
 // in its own allocation when this wrapper moves.
 impl<T, E, L> Unpin for Operation<T, E, L> {}
+
+impl<T, E, L> Operation<T, E, L> {
+  pub(crate) fn has_final_item(&self) -> bool {
+    matches!(
+      self.state,
+      OperationState::Terminated
+        | OperationState::Active {
+          finishing: true,
+          ..
+        }
+    )
+  }
+
+  // Retry and repeat terminate on errors even from recoverable streams.
+  // Release such a source before calling user policy. Preserve pending EOF
+  // callbacks when the producer already marked the error as its final item.
+  pub(super) fn stop_on_error(&mut self) {
+    if !self.has_final_item() {
+      self.state = OperationState::Terminated;
+    }
+  }
+
+  pub(super) fn forward_step(&self, item: Result<T, E>) -> Step<Result<T, E>> {
+    if self.is_terminated() {
+      Step::Last(item)
+    } else if self.has_final_item() {
+      Step::Finishing(item)
+    } else {
+      Step::More(item)
+    }
+  }
+}
 
 impl<T, E, L> Stream for Operation<T, E, L> {
   type Item = Result<T, E>;
@@ -264,6 +299,7 @@ impl<T, E, L> Stream for Operation<T, E, L> {
           this.state = match activator() {
             Ok((lease, stream)) => OperationState::Active {
               _lease: lease,
+              finishing: false,
               stream,
             },
             Err(error) => {
@@ -272,7 +308,13 @@ impl<T, E, L> Stream for Operation<T, E, L> {
             }
           };
         }
-        OperationState::Active { stream, .. } => match stream.poll_next(cx) {
+        OperationState::Active {
+          stream, finishing, ..
+        } => match stream.poll_next(cx) {
+          Poll::Ready(Some(Step::Finishing(item))) => {
+            *finishing = true;
+            return Poll::Ready(Some(item));
+          }
           Poll::Ready(Some(Step::Last(item))) => {
             this.state = OperationState::Terminated;
             return Poll::Ready(Some(item));

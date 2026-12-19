@@ -870,7 +870,7 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: Vec<Filter>,
   ) -> OperationSpec<SubscriptionEvent, RelayOperationError<S::ParentEvent>, ()> {
     let socket = self.socket.clone();
-    OperationSpec::new(move || {
+    OperationSpec::from_steps(move || {
       validate_req_filters(&filters).map_err(RelayOperationError::InvalidInput)?;
       let capabilities = socket.capabilities();
       if filters.len() > 1 && !capabilities.multiple_filters {
@@ -942,7 +942,15 @@ impl<S: TypedRelaySocket> Relay<S> {
         }
         yield Err(RelayOperationError::ReplyViewExhausted);
       };
-      Ok(((), Box::pin(values)))
+      let steps = values.map(|item| match item {
+        Ok(SubscriptionEvent::Closed { .. }) | Err(_) => Step::Last(item),
+        Ok(
+          SubscriptionEvent::Event(_)
+          | SubscriptionEvent::Eose
+          | SubscriptionEvent::UndecodableEvent(_),
+        ) => Step::More(item),
+      });
+      Ok(((), Box::pin(steps)))
     })
   }
 

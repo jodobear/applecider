@@ -74,6 +74,10 @@ Raw backends now implement `RawRelaySocket::send_frame`, and typed backends retu
 
 Pool retry count defaults to zero. Enabling it retries reads and publications, potentially with fresh per-attempt timeout. Keep overall deadline outside retries. Post-admission publication loss can be indeterminate. `PublishAck.accepted == false` means explicit rejection, not transport failure.
 
+A direct or pooled relay operation releases its reply view on a final result. Both kinds of OK, finite EOSE, CLOSED and terminal errors end the attempt. Live EOSE and recoverable pool buffer lag leave work pending. An outer timeout respects these distinctions through `tap`, `retry` and `repeat`. Outstanding repeats still count as work. A tap calls `on_complete` when polled to EOF and `on_cancel` on earlier drop.
+
+On each poll, positive deadlines take precedence over unread replies, even before the timer driver wakes the task. Group requests use the earlier of the hard deadline and eligible grace expiry based on already observed items. The hard deadline wins ties.
+
 ### Broadcast buffer limits
 
 Broadcast capacities must be in `1..=Capacity::MAX_CHANNEL`, currently 2^20 slots. `Capacity::for_channel` owns this validation. Checked stream constructors, connection event buffers, pool operation buffers and group membership buffers reject larger values with `TooLarge` before allocating. Tokio rounds valid capacities up to a power of two. This bounds slot count, not total memory for arbitrary event sizes.

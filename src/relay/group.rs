@@ -11,7 +11,7 @@ use crate::relay::protocol::{
 };
 use crate::streams::{
   Capacity, CapacityError, OperationSpec, ResetPolicy, ShareConfig, ShareError, Shared, Step,
-  TaggedMerge, deadline_after, dedup_lru_by,
+  TaggedMerge, deadline_after, dedup_lru_by, wait_until,
 };
 use async_stream::stream;
 use futures_util::StreamExt;
@@ -485,10 +485,10 @@ where
         .min(hard)
     };
     let mut deadline = deadline_for(&active, tokio::time::Instant::now());
-    while deadline > tokio::time::Instant::now() {
+    loop {
       let item = tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(deadline) => break,
+        _ = wait_until(deadline) => break,
         item = source.next() => match item { Some(item) => item, None => return },
       };
       let observed = tokio::time::Instant::now();

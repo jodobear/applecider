@@ -58,8 +58,8 @@ pub mod share;
 mod transform;
 mod write;
 
-pub(crate) use driver::deadline_after;
 pub use driver::{Driver, DriverError, DriverStopped, Shutdown};
+pub(crate) use driver::{deadline_after, wait_until};
 pub(crate) use multicast::{Latest, Multicast, Replay};
 pub(crate) use operation::Step;
 pub use operation::{Operation, OperationSpec};
