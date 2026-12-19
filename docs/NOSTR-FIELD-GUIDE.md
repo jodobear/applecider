@@ -35,6 +35,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | relay, counts and reconciliation | Partial | [COUNT payload validation](../src/relay/count.rs) covers the count, approximation flag and sketch encoding. COUNT requests and reconciliation need caller and fallback policies. See lesson 43. |
 | loaders, timeline paging | Deviated | [Changing caps](READ-EXPERIMENTS.md#timeline) keep gaps visible in the [history cursor](../src/sdk/history.rs). |
 | loaders, automatic batching and address lookup | Unassessed | Check sharing, cancellation and source scope before choosing a policy. |
+| signers, read-only identity | Ported | [ReadOnlySigner](../src/event/readonly.rs) returns the supplied public key and denies signing through rust-nostr. See [readonly-signer](../tests/behavior_reference.rs). |
 | signers and accounts, active signer and multiple identities | Deferred | Establish grant and persistence rules first. See lessons 34 and 35. |
 | actions, follow, mute and bookmark writes | Deferred | Need an authorized signer and per-destination outcomes. |
 | react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#which-product-owns-a-feature). |
