@@ -21,7 +21,7 @@ Poll local watches/process callbacks in consuming task; drop stream at stop. Liv
 
 For a current view, replace the visible page on each snapshot. For an ordered insert log, register `watch_inserts()` before reading the initial snapshot. Keep the snapshot revision as a watermark. Discard queued inserts through that revision when updating the view. A revision jump alone does not establish loss because sightings also advance the revision.
 
-On `StreamError::Lagged`, keep the reader open and mark history unresolved. Rebuild the current view with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. The lag count includes missed store changes, including sightings. Preserve the gap in an audit log even after the view recovers. Any network repair needs explicit caller policy.
+On `StreamError::Lagged`, mark history unresolved. Keep the reader open to preserve its queued tail. A view-only caller can instead re-register before rebuilding, as in `Client::follow`. That discards pending changes on the old reader. Rebuild the current view with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Preserve the gap in an audit log even after the view recovers. Any network repair needs explicit caller policy.
 
 In the [slow reader test](../tests/profile_trace/sdk.rs), a reader starting at revision 0 misses two changes. The retained tail starts at 3. The view recovers at 3 and accepts 4, while revisions 1 and 2 remain unresolved in the log.
 
