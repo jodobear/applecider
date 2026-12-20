@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 /// A Nostr event whose encoding, ID and signature have been checked.
 ///
-/// The checked [`TryFrom<Event>`] conversion is the only constructor, and the
+/// The checked [`TryFrom<Event>`] conversion is the public constructor. The
 /// wrapped event cannot be mutated. Read it with [`VerifiedEvent::as_event`]
 /// or take it back with [`VerifiedEvent::into_event`]. Its fields are
 /// unchanged from the input [`Event`], including tag order, duplicate tags,
@@ -56,7 +56,17 @@ impl TryFrom<Event> for VerifiedEvent {
   ///
   /// On failure, the error returns `event` unchanged.
   fn try_from(event: Event) -> Result<Self, Self::Error> {
-    let header = match Header::parse(&event) {
+    Self::verify(event, None)
+  }
+}
+
+impl VerifiedEvent {
+  #[expect(
+    clippy::result_large_err,
+    reason = "Match TryFrom and return the rejected event without an extra allocation"
+  )]
+  pub(crate) fn verify(event: Event, author: Option<&Self>) -> Result<Self, VerifyError> {
+    let header = match Header::parse(&event, author) {
       Ok(header) => header,
       Err(kind) => return Err(VerifyError { kind, event }),
     };
@@ -79,7 +89,7 @@ struct Header {
 }
 
 impl Header {
-  fn parse(event: &Event) -> Result<Self, VerifyErrorKind> {
+  fn parse(event: &Event, author: Option<&VerifiedEvent>) -> Result<Self, VerifyErrorKind> {
     // One accepted spelling per ID and key keeps string comparisons in filters
     // and deduplication consistent with the verified bytes.
     let id = Some(&event.id)
@@ -89,7 +99,11 @@ impl Header {
     let pubkey = Some(&event.pubkey)
       .filter(|pubkey| is_lower_hex(pubkey, 64))
       .and_then(|pubkey| PublicKey::from_hex(pubkey).ok())
-      .filter(|pubkey| pubkey.xonly().is_ok())
+      // An exact retained key already passed the curve check. rust-nostr still
+      // verifies the incoming event's own ID and signature on every delivery.
+      .filter(|key| {
+        author.is_some_and(|row| row.as_event().pubkey == event.pubkey) || key.xonly().is_ok()
+      })
       .ok_or(VerifyErrorKind::MalformedPubkey)?;
     let sig = Some(&event.sig)
       .filter(|sig| is_lower_hex(sig, 128))
@@ -337,6 +351,32 @@ mod tests {
         "{name}"
       );
     }
+  }
+
+  #[test]
+  fn retained_author_does_not_vouch_for_incoming_events() {
+    let author = VerifiedEvent::try_from(parse(UNUSUAL_TAGS)).unwrap();
+    let cases: [(Tamper, VerifyErrorKind); 3] = [
+      (|e| e.content.push('!'), VerifyErrorKind::IdMismatch),
+      (
+        |e| e.sig = parse(UNUSUAL_TAGS).sig,
+        VerifyErrorKind::InvalidSignature,
+      ),
+      (
+        |e| {
+          e.pubkey = "f".repeat(64);
+          e.sig.clear();
+        },
+        VerifyErrorKind::MalformedPubkey,
+      ),
+    ];
+    for (tamper, expected) in cases {
+      let mut event = parse(MAX_KIND);
+      tamper(&mut event);
+      let error = VerifiedEvent::verify(event, Some(&author)).unwrap_err();
+      assert_eq!(error.kind(), expected);
+    }
+    VerifiedEvent::verify(parse(MAX_KIND), Some(&author)).unwrap();
   }
 
   #[test]

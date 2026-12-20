@@ -146,6 +146,14 @@ pub struct Timeline {
 }
 
 impl EventStore {
+  pub(crate) fn retained_by_author(&self, pubkey: &str) -> Option<VerifiedEvent> {
+    self
+      .by_time
+      .window(&Filter::default(), Some(pubkey))
+      .next()
+      .cloned()
+  }
+
   /// Reads local history without starting network work or pinning rows.
   ///
   /// Matches the full filter before applying the smaller of `size` and
@@ -272,6 +280,18 @@ mod tests {
       .map(|row| row.as_event().created_at)
       .collect();
     assert_eq!(rows, [42, 42]);
+  }
+
+  #[test]
+  fn only_retained_authors_supply_a_key() {
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(1).unwrap());
+    store.insert(verified(NOTE_60), None, NOW);
+    assert_eq!(
+      store.retained_by_author(ALICE).unwrap().as_event().pubkey,
+      ALICE
+    );
+    store.insert(verified(BOB_50), None, NOW);
+    assert!(store.retained_by_author(ALICE).is_none());
   }
 
   #[test]

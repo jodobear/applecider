@@ -127,7 +127,8 @@ impl<E> RelayFetch<E> {
       self.unmatched += 1;
       return;
     }
-    match VerifiedEvent::try_from(event) {
+    let author = store.retained_by_author(&event.pubkey);
+    match VerifiedEvent::verify(event, author.as_ref()) {
       Ok(event) => {
         let outcome = store.insert(event, Some(self.relay.clone()), now);
         if outcome.dropped {
