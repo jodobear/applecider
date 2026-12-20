@@ -126,6 +126,11 @@ async fn timeout_forgery_and_cancellation_preserve_the_request() {
       _ = pages.next_page(TIMEOUT) => panic!("premature reply"),
       _ = r.accept() => {}
     }
+    assert!(matches!(
+      pages.next_page(Duration::ZERO).await,
+      Err(ReadError::ZeroTimeout)
+    ));
+    assert!(r.reqs.try_recv().is_err());
     for timeout in [true, false] {
       let (result, ()) = tokio::join!(pages.next_page(TIMEOUT), async {
         assert_eq!(json!(r.accept().await), json!([original]));
@@ -140,7 +145,9 @@ async fn timeout_forgery_and_cancellation_preserve_the_request() {
       let page = result.unwrap().unwrap();
       assert_eq!(page.progress, PageProgress::Interrupted);
       assert_eq!(page.report.accepted, 1);
+      assert_eq!(page.report.is_timeout(), timeout);
       assert_eq!(page.report.invalid, usize::from(!timeout));
+      assert!(r.reqs.try_recv().is_err());
       assert_eq!(json!(pages.pending()), json!(original));
     }
     client.shutdown();

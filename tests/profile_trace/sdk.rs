@@ -54,15 +54,21 @@ async fn shared_follow_survives_partial_refresh_and_releases_last_reader() {
       assert_eq!(current_id(&bob.next().await.unwrap()), id(BOB_50));
       assert_eq!(current_id(&alice.next().await.unwrap()), id(HIGH_42));
     });
-    assert!(ok.unwrap().is_complete());
+    let ok = ok.unwrap();
+    assert!(ok.is_complete());
+    assert!(!ok.is_timeout());
+    let timeout = timeout.unwrap();
+    assert!(timeout.is_timeout());
+    assert_eq!(timeout.accepted, 0);
     assert!(matches!(
-      timeout.unwrap().end,
+      timeout.end,
       Some(FetchEnd::Failed(
         applecider::relay::PooledRelayError::Relay(
-          applecider::relay::RelayOperationError::Timeout { .. }
+          applecider::relay::RelayOperationError::Timeout { duration: elapsed }
         )
-      ))
+      )) if elapsed == duration
     ));
+    assert!(b.reqs.try_recv().is_err());
     drop(bob);
     assert!(!a.closed.lock().unwrap().contains(&live));
     a.send(event(LOW_42));
@@ -154,6 +160,7 @@ async fn abandoned_open_saturation_and_terminal_status() {
       Err(ReadError::Busy)
     ));
     assert!(r.reqs.try_recv().is_err());
+    assert!(!live.report().is_timeout());
     r.send(event(BOB_50));
     r.eose();
     while !live.report().is_complete() {
@@ -167,9 +174,34 @@ async fn abandoned_open_saturation_and_terminal_status() {
     assert!(
       matches!(live.report().end, Some(FetchEnd::Closed { message }) if message == "blocked")
     );
+    assert!(!live.report().is_timeout());
     assert_eq!(live.changed().await, Err(ReadError::Ended));
     client.shutdown();
     assert!(task.await.unwrap().is_empty());
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_deadline_keeps_accepted_rows_without_retry() {
+  bounded_trace(async {
+    let (pool, mut remotes, _driver) = relays(&[R1]);
+    let r = &mut remotes[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let budget = Duration::from_secs(3);
+    let start = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(client.refresh(&pool[0], alice_profiles(), budget), async {
+      r.accept().await;
+      r.send(event(OLD_41));
+    });
+    let report = result.unwrap();
+    assert_eq!(start.elapsed(), budget);
+    assert!(report.is_timeout());
+    assert_eq!((report.accepted, report.reconnects), (1, 0));
+    assert!(r.reqs.try_recv().is_err());
+    client.shutdown();
+    assert_eq!(seen_on(&task.await.unwrap(), OLD_41), [R1]);
   })
   .await
 }
@@ -320,6 +352,7 @@ async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
     }
     r.disconnect();
     while old.changed().await.is_ok() {}
+    assert!(!old.report().is_timeout());
     assert!(matches!(old.report().end, Some(FetchEnd::Failed(_))));
     assert!(r.reqs.try_recv().is_err());
     let retired = r.sub.clone();

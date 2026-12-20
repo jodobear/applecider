@@ -25,8 +25,8 @@
 //! even after EOSE because the store can refuse events.
 //!
 //! ```no_run
-//! use applecider::{Filter, client::FetchEnd, relay::{PooledRelayError, RelayOperationError,
-//!     WebSocketPool, WebSocketRelayFactory}, sdk::WebSocketClient, store::EventStore,
+//! use applecider::{Filter, relay::{WebSocketPool, WebSocketRelayFactory},
+//!     sdk::WebSocketClient, store::EventStore,
 //!     streams::Capacity};
 //! use std::time::{Duration, SystemTime, UNIX_EPOCH};
 //!
@@ -49,9 +49,7 @@
 //!     let store = stopped?;
 //!     drained??;
 //!     if let Some(page) = result? {
-//!         if matches!(&page.report.end, Some(FetchEnd::Failed(
-//!             PooledRelayError::Relay(RelayOperationError::Timeout { .. })
-//!         ))) {
+//!         if page.report.is_timeout() {
 //!             eprintln!("timeout, retained {} events", store.len());
 //!         }
 //!         println!("{:?} {:?}", page.progress, page.report);
@@ -391,6 +389,8 @@ where
   /// Refresh from one source. Poll independent refreshes together for
   /// multiple relays. Drop to cancel. Already committed events stay visible.
   /// Inspect counts as well as EOSE, which does not guarantee local retention.
+  /// Use [`RelayFetch::is_timeout`] for a relay deadline. A zero timeout
+  /// returns [`ReadError::ZeroTimeout`] before sending a request.
   /// If the driver stops after admission, returns the counts so far with
   /// `end: None`.
   pub async fn refresh(

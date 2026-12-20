@@ -20,6 +20,7 @@ pub enum PageProgress {
 #[derive(Debug)]
 pub struct HistoryPage<E> {
   /// Includes rejected frames, refusals and the relay's end reason.
+  /// [`RelayFetch::is_timeout`] distinguishes a deadline from other interruptions.
   pub report: RelayFetch<E>,
   /// What happened to the local cursor.
   pub progress: PageProgress,
