@@ -40,7 +40,8 @@ Each app has its own repo, uses public interfaces. Intended workflows:
 
 1. A [nak](https://github.com/fiatjaf/nak)-style CLI for humans, scripts and coding agents. Include scheduled publication and a small development relay for replaying failures. Distinguish signing now from requesting a signature later. Scheduling never grants permission to retry an uncertain write.
 2. A Ghostty-first timeline browser. Keep cached results usable while history loads, profiles change and relays disconnect. Closing a thread must preserve subscriptions still needed by the feed.
-3. [Oozel](APPLICATIONS.md#headless-uzel) (working name, Uzel in the backlog), a native Linux developer runtime for existing web napplets. Keep its Rust core independent of any display. Oozel owns sandboxing, authorization and lifecycle. Applecider provides verified Nostr operations. Start with two isolated callers and a local Debian/KDE client. A standalone service and remote clients come later. Test constrained devices separately before claiming support.
+
+[Independent consumers](APPLICATIONS.md#independent-consumers) own their applications and report concrete gaps through the SDK issue tracker.
 
 ## How we judge both products
 

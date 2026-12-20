@@ -43,6 +43,16 @@ class Selector(unittest.TestCase):
         return self.call('complete', '--owner', owner, '--task', task,
                          '--revision', 'a' * 40, '--check', 'tests passed', '--artifact', 'review:local')
 
+    def test_terminal_scope_and_retired_ownership(self):
+        tasks = {t['id']: t for t in self.data['tasks']}
+        self.assertNotIn('H', tasks)
+        self.assertEqual(tasks['I']['owns'], ['headless-timeline/'])
+        self.assertEqual(tasks['I']['depends_on'], ['E5'])
+        for task in tasks.values():
+            for path in task['owns']:
+                self.assertIn(path.split('/')[0],
+                              {'applecider', 'headless-timeline', 'nostr-cli', 'dev-relay'})
+
     def test_initial_order_and_restart(self):
         self.assertEqual(self.call('validate')['eligible'], ['D1', 'D2', 'D3'])
         self.assertEqual(self.call('next')['task']['id'], 'D1')
@@ -60,7 +70,7 @@ class Selector(unittest.TestCase):
         self.finish('b', 'D2')
         self.assertIsNone(self.call('next')['task'])
         self.finish('c', 'D3')
-        for task in ['E', 'E5', 'F', 'G', 'H', 'I']:
+        for task in ['E', 'E5', 'F', 'G', 'I']:
             self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
             self.finish('a', task)
         self.assertIsNone(self.call('next')['task'])
@@ -69,7 +79,7 @@ class Selector(unittest.TestCase):
         current = copy.deepcopy(self.data)
         self.data['tasks'] = [t for t in self.data['tasks'] if t['id'] != 'E5']
         next(t for t in self.data['tasks'] if t['id'] == 'F')['depends_on'] = ['E']
-        next(t for t in self.data['tasks'] if t['id'] == 'H')['depends_on'] = ['G']
+        next(t for t in self.data['tasks'] if t['id'] == 'I')['depends_on'] = ['G']
         self.write_backlog()
         for task in ['D1', 'D2', 'D3', 'E']:
             self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
@@ -94,14 +104,15 @@ class Selector(unittest.TestCase):
         self.assertEqual(self.call('claim', '--owner', 'gate')['task']['id'], 'E5')
         self.assertIsNone(self.call('claim', '--owner', 'f-worker')['task'])
         self.finish('gate', 'E5')
-        self.assertEqual(self.call('validate')['eligible'], ['F', 'H'])
+        self.assertEqual(self.call('validate')['eligible'], ['F', 'I'])
         self.assertEqual(self.call('claim', '--owner', 'f-worker')['task']['id'], 'F')
-        self.assertEqual(self.call('claim', '--owner', 'h-worker')['task']['id'], 'H')
+        self.assertEqual(self.call('claim', '--owner', 'timeline-worker')['task']['id'], 'I')
         self.assertIsNone(self.call('next')['task'])
         self.finish('f-worker', 'F')
         self.assertEqual(self.call('next')['task']['id'], 'G')
-        self.finish('h-worker', 'H')
-        self.assertEqual(self.call('validate')['eligible'], ['G', 'I'])
+        self.assertEqual(self.call('validate')['eligible'], ['G'])
+        self.finish('timeline-worker', 'I')
+        self.assertEqual(self.call('validate')['eligible'], ['G'])
         recovered = json.loads(self.state.read_text())['tasks']
         self.assertEqual({k: recovered[k] for k in done}, done)
         self.assertEqual((self.folder / 'state.json').read_bytes(), original)
@@ -111,14 +122,14 @@ class Selector(unittest.TestCase):
             self.assertEqual(self.call('claim', '--owner', 'a')['task']['id'], task)
             self.finish('a', task)
         self.call('claim', '--owner', 'f-worker')
-        self.call('claim', '--owner', 'h-worker')
+        self.call('claim', '--owner', 'timeline-worker')
         self.finish('f-worker', 'F')
         self.call('claim', '--owner', 'g-worker')
         original = self.state.read_bytes()
         archived = json.loads(original)
         next(t for t in self.data['tasks'] if t['id'] == 'F')['closure'].append('New acceptance')
         self.write_backlog()
-        for owner in ['g-worker', 'h-worker']:
+        for owner in ['g-worker', 'timeline-worker']:
             self.assertIn('backlog changed', self.call('claim', '--owner', owner, valid=False))
             self.assertEqual(self.state.read_bytes(), original)
         affected = {'F'}
@@ -134,7 +145,7 @@ class Selector(unittest.TestCase):
         self.state = self.folder / 'selective.json'
         self.state.write_text(json.dumps(self.state_data(**retained)))
         self.call('validate')
-        self.assertTrue(self.call('claim', '--owner', 'h-worker')['resumed'])
+        self.assertTrue(self.call('claim', '--owner', 'timeline-worker')['resumed'])
         self.assertEqual(json.loads(self.state.read_text())['tasks'], retained)
         self.assertEqual((self.folder / 'state.json').read_bytes(), original)
         self.assertEqual(archived['tasks']['F']['status'], 'done')

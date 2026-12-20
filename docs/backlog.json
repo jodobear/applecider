@@ -83,8 +83,7 @@
         "applecider/dev/consumer",
         "headless-timeline/",
         "nostr-cli/",
-        "dev-relay/",
-        "uzel/"
+        "dev-relay/"
       ],
       "closure": [
         "Application acceptance precedes implementation; pinned TS observations, Rust expectations, deviations and gaps remain distinct",
@@ -123,32 +122,17 @@
       ]
     },
     {
-      "id": "H",
-      "title": "Scoped two-grant headless Uzel",
+      "id": "I",
+      "title": "Ghostty timeline continuity",
       "depends_on": [
         "E5"
       ],
       "owns": [
-        "uzel/"
-      ],
-      "closure": [
-        "Separate repo, scoped cache and diagnostics, eviction and stale-rank isolation",
-        "Revoke in flight drops queued and late deliveries; reopen and sibling progress"
-      ]
-    },
-    {
-      "id": "I",
-      "title": "Ghostty TUI and Debian/KDE Uzel native host",
-      "depends_on": [
-        "H"
-      ],
-      "owns": [
-        "headless-timeline/",
-        "uzel/"
+        "headless-timeline/"
       ],
       "closure": [
         "TUI in timeline repo; thread close preserves feed demand",
-        "Debian/KDE host lifecycle plus target build/runtime evidence",
+        "Build the target and observe reconnect, feed continuity and terminal restoration in Ghostty",
         "Document exercised portable subsets without unsupported device claims"
       ]
     }
