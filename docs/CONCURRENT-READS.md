@@ -23,6 +23,11 @@ For a current view, replace the visible page on each snapshot. For an ordered in
 
 On `StreamError::Lagged`, mark history unresolved. Keep the reader open to preserve its queued tail. A view-only caller can instead re-register before rebuilding, as in `Client::follow`. That discards pending changes on the old reader. Rebuild the current view with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Preserve the gap in an audit log even after the view recovers. Any network repair needs explicit caller policy.
 
+Run [the loopback example](../examples/recovery.rs) with `cargo run --locked --example recovery`.
+Three inserts overflow two slots. The reader reports one overwritten change, rebuilds two rows at revision 3 and still records inserts 2 and 3. Neither record needs another view update.
+
+In a mixed stream, suppose the reader delivered insert 1 and silently consumed sighting 2. If insert 3 and sighting 4 then overflow, `missed` is 2. Adding it to the last insert would point to the wrong revisions. Only the [scripted trace](../tests/profile_trace/sdk.rs) knows the exact interval here because it also tracks every commit. Keep the loss unresolved. A relay disconnect concerns network delivery. An application's `output_gap` concerns records lost after reading the store. Neither measures this reader's lag.
+
 In the [slow reader test](../tests/profile_trace/sdk.rs), a reader starting at revision 0 misses two changes. The retained tail starts at 3. The view recovers at 3 and accepts 4, while revisions 1 and 2 remain unresolved in the log.
 
 The queue holds 32 pending commands. Direct calls such as `timeline` return `ReadError::Busy` when full. Keep polling the same `observe` stream through congestion. Once space opens, it can deliver a snapshot without another write.

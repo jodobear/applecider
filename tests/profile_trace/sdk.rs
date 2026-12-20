@@ -54,15 +54,21 @@ async fn shared_follow_survives_partial_refresh_and_releases_last_reader() {
       assert_eq!(current_id(&bob.next().await.unwrap()), id(BOB_50));
       assert_eq!(current_id(&alice.next().await.unwrap()), id(HIGH_42));
     });
-    assert!(ok.unwrap().is_complete());
+    let ok = ok.unwrap();
+    assert!(ok.is_complete());
+    assert!(!ok.is_timeout());
+    let timeout = timeout.unwrap();
+    assert!(timeout.is_timeout());
+    assert_eq!(timeout.accepted, 0);
     assert!(matches!(
-      timeout.unwrap().end,
+      timeout.end,
       Some(FetchEnd::Failed(
         applecider::relay::PooledRelayError::Relay(
-          applecider::relay::RelayOperationError::Timeout { .. }
+          applecider::relay::RelayOperationError::Timeout { duration: elapsed }
         )
-      ))
+      )) if elapsed == duration
     ));
+    assert!(b.reqs.try_recv().is_err());
     drop(bob);
     assert!(!a.closed.lock().unwrap().contains(&live));
     a.send(event(LOW_42));
@@ -154,6 +160,7 @@ async fn abandoned_open_saturation_and_terminal_status() {
       Err(ReadError::Busy)
     ));
     assert!(r.reqs.try_recv().is_err());
+    assert!(!live.report().is_timeout());
     r.send(event(BOB_50));
     r.eose();
     while !live.report().is_complete() {
@@ -167,9 +174,34 @@ async fn abandoned_open_saturation_and_terminal_status() {
     assert!(
       matches!(live.report().end, Some(FetchEnd::Closed { message }) if message == "blocked")
     );
+    assert!(!live.report().is_timeout());
     assert_eq!(live.changed().await, Err(ReadError::Ended));
     client.shutdown();
     assert!(task.await.unwrap().is_empty());
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_deadline_keeps_accepted_rows_without_retry() {
+  bounded_trace(async {
+    let (pool, mut remotes, _driver) = relays(&[R1]);
+    let r = &mut remotes[0];
+    let (client, driver) = Client::open(EventStore::new(), Capacity::new(1).unwrap(), || NOW);
+    let task = tokio::spawn(driver);
+    let budget = Duration::from_secs(3);
+    let start = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(client.refresh(&pool[0], alice_profiles(), budget), async {
+      r.accept().await;
+      r.send(event(OLD_41));
+    });
+    let report = result.unwrap();
+    assert_eq!(start.elapsed(), budget);
+    assert!(report.is_timeout());
+    assert_eq!((report.accepted, report.reconnects), (1, 0));
+    assert!(r.reqs.try_recv().is_err());
+    client.shutdown();
+    assert_eq!(seen_on(&task.await.unwrap(), OLD_41), [R1]);
   })
   .await
 }
@@ -320,6 +352,7 @@ async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
     }
     r.disconnect();
     while old.changed().await.is_ok() {}
+    assert!(!old.report().is_timeout());
     assert!(matches!(old.report().end, Some(FetchEnd::Failed(_))));
     assert!(r.reqs.try_recv().is_err());
     let retired = r.sub.clone();
@@ -656,6 +689,174 @@ async fn slow_insert_reader_recovers_current_rows_but_cannot_reconstruct_evicted
     drop(live);
     client.shutdown();
     assert_eq!(owner.await.unwrap().revision(), resumed.revision);
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_lag_counts_changes_while_recovery_keeps_ordered_evidence() {
+  use fixtures::{CAROL_50, CAROL_NOTE_2100, NOTE_60, STRAY_D_44};
+
+  bounded_trace(async {
+    let (pool, mut peers, _driver) = relays(&[R1, R2]);
+    let size = Capacity::new(2).unwrap();
+    let mut store = EventStore::new().with_event_capacity(size);
+    store.set_change_capacity(2).unwrap();
+    let (start, mut changes) = store.changes();
+    assert_eq!(start, 0);
+    let (client, driver) = Client::open(store, size, || NOW);
+    let owner = tokio::spawn(driver);
+    let mut slow = client.watch_inserts().await.unwrap();
+    let mut fast = client.watch_inserts().await.unwrap();
+    let mut view = client.watch_inserts().await.unwrap();
+    let mut latest = client.observe(Filter::default(), size);
+    assert_eq!(latest.next().await.unwrap().unwrap().revision, start);
+    let mut live = Vec::new();
+    for (relay, peer) in pool.iter().zip(&mut peers) {
+      live.push(client.follow(relay, Filter::default()).await.unwrap());
+      peer.accept().await;
+    }
+
+    // Each entry names one commit, including sightings filtered by watch_inserts.
+    let ledger = [
+      (0, OLD_41, true),
+      (1, OLD_41, false),
+      (0, BOB_50, true),
+      (1, BOB_50, false),
+      (0, NOTE_60, true),
+      (0, LOW_42, true),
+      (0, BROKEN_43, true),
+      (0, STRAY_D_44, true),
+      (0, CAROL_50, true),
+      (0, CAROL_NOTE_2100, true),
+      (1, NOTE_60, true),
+      (0, BOB_50, true),
+    ];
+    let mut history = Vec::new();
+    let mut watermark = start;
+    let mut applied = Vec::new();
+    for (index, (source, row, stored)) in ledger.into_iter().enumerate() {
+      let revision = index as u64 + 1;
+      peers[source].send(event(row));
+      let commit = changes.next().await.unwrap().unwrap();
+      assert_eq!((commit.revision, &commit.id), (revision, &id(row)));
+      assert_eq!(commit.relay.as_ref().unwrap().as_str(), [R1, R2][source]);
+      assert_eq!(commit.outcome.stored, stored);
+      if stored {
+        assert_eq!(fast.next().await.unwrap().unwrap(), commit);
+      } else {
+        assert!(fast.next().now_or_never().is_none());
+      }
+      match revision {
+        1 => {
+          assert_eq!(view.next().await.unwrap().unwrap(), commit);
+          history.push(slow.next().await.unwrap());
+          // A duplicate frame from the same relay produces no commit.
+          peers[0].send(event(row));
+          while live[0].report().accepted < 2 {
+            live[0].changed().await.unwrap();
+          }
+          assert!(changes.next().now_or_never().is_none());
+        }
+        2 => {
+          // Both readers consumed the sighting without yielding an insert.
+          for reader in [&mut slow, &mut view] {
+            assert!(reader.next().now_or_never().is_none());
+          }
+        }
+        6 | 10 => {
+          // At 6 the overwritten changes are 3 and 4, including a sighting.
+          // Last delivered insert + missed would incorrectly suggest 2 and 3.
+          let missed = if revision == 6 { 2 } else { 1 };
+          let lag = Err(StreamError::Lagged { missed });
+          assert_eq!(view.next().await.unwrap(), lag);
+          let gap = slow.next().await.unwrap();
+          assert_eq!(gap, lag);
+          history.push(gap);
+          history.push(slow.next().await.unwrap());
+          view = client.watch_inserts().await.unwrap();
+          if revision == 10 {
+            drop(live.remove(0));
+            while !peers[0].closed.lock().unwrap().contains(&peers[0].sub) {
+              tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+          }
+        }
+        7 | 11 => {
+          // A commit landed after re-registration and before this snapshot.
+          let page = client.timeline(&Filter::default(), size).await.unwrap();
+          let observed = latest.next().await.unwrap().unwrap();
+          let ids = |t: &applecider::store::Timeline| {
+            t.events
+              .iter()
+              .map(|v| v.as_event().id.clone())
+              .collect::<Vec<_>>()
+          };
+          let expected = if revision == 7 {
+            [BROKEN_43, LOW_42]
+          } else {
+            [CAROL_NOTE_2100, NOTE_60]
+          };
+          assert_eq!(ids(&page), expected.map(id));
+          assert_eq!(ids(&observed), ids(&page));
+          assert_eq!((page.revision, observed.revision), (revision, revision));
+          watermark = page.revision;
+          // The continuing reader still owes both records, even when the
+          // snapshot supersedes them for display.
+          history.push(slow.next().await.unwrap());
+          history.push(slow.next().await.unwrap());
+          if revision == 11 {
+            assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+            let old = peers[0].sub.clone();
+            live.push(client.follow(&pool[0], Filter::default()).await.unwrap());
+            peers[0].accept().await;
+            assert_ne!(peers[0].sub, old);
+          }
+        }
+        12 => history.push(slow.next().await.unwrap()),
+        _ => {}
+      }
+      if matches!(revision, 7 | 11 | 12) {
+        let record = view.next().await.unwrap().unwrap();
+        assert_eq!(record, commit);
+        if record.revision > watermark {
+          applied.push(record.revision);
+        }
+      }
+    }
+    assert_eq!(applied, [12]);
+    let audit: Vec<_> = history
+      .into_iter()
+      .map(|entry| {
+        entry
+          .map(|c| (c.revision, c.id))
+          .map_err(|StreamError::Lagged { missed }| missed)
+      })
+      .collect();
+    assert_eq!(
+      audit,
+      [
+        Ok((1, id(OLD_41))),
+        Err(2),
+        Ok((5, id(NOTE_60))),
+        Ok((6, id(LOW_42))),
+        Ok((7, id(BROKEN_43))),
+        Err(1),
+        Ok((9, id(CAROL_50))),
+        Ok((10, id(CAROL_NOTE_2100))),
+        Ok((11, id(NOTE_60))),
+        Ok((12, id(BOB_50))),
+      ]
+    );
+    assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    drop(live);
+    client.shutdown();
+    let store = owner.await.unwrap();
+    assert_eq!((store.revision(), store.len()), (12, 2));
+    drop(store);
+    for reader in [&mut fast, &mut slow, &mut view, &mut changes] {
+      assert!(reader.next().await.is_none());
+    }
   })
   .await
 }

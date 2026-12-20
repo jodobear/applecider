@@ -91,6 +91,21 @@ pub enum FetchEnd<E> {
   Failed(E),
 }
 
+impl<P> RelayFetch<PooledRelayError<RelayOperationError<P>>> {
+  /// Did the current relay operation reach its deadline?
+  ///
+  /// Transport I/O timeouts and earlier reconnect failures do not count.
+  /// Inspect [`Self::end`] for the original failure and deadline duration.
+  pub fn is_timeout(&self) -> bool {
+    matches!(
+      self.end,
+      Some(FetchEnd::Failed(PooledRelayError::Relay(
+        RelayOperationError::Timeout { .. }
+      )))
+    )
+  }
+}
+
 impl<E> RelayFetch<E> {
   pub(crate) fn new(relay: RelayIdentity) -> Self {
     Self {
@@ -431,6 +446,35 @@ mod tests {
   use crate::store::EventStore;
   use crate::streams::Capacity;
   use std::time::Duration;
+
+  #[test]
+  fn transport_timeout_and_reconnect_history_are_not_current_deadlines() {
+    use super::FetchEnd;
+    use crate::relay::{PooledRelayError::Relay, RelayOperationError};
+    use std::io::ErrorKind;
+
+    let mut report = RelayFetch::new("wss://relay.example".parse().unwrap());
+    let transport = Relay(RelayOperationError::Transport(ErrorKind::TimedOut));
+    report.end = Some(FetchEnd::Failed(transport));
+    assert!(!report.is_timeout());
+    assert!(matches!(
+      report.end,
+      Some(FetchEnd::Failed(Relay(RelayOperationError::Transport(
+        ErrorKind::TimedOut
+      ))))
+    ));
+    let duration = Duration::from_secs(3);
+    report.last_reconnect_error = Some(Relay(RelayOperationError::Timeout { duration }));
+    report.end = None;
+    assert!(!report.is_timeout());
+    report.end = Some(FetchEnd::Eose);
+    assert!(!report.is_timeout());
+    assert!(report.is_complete());
+    assert!(matches!(
+      report.last_reconnect_error,
+      Some(Relay(RelayOperationError::Timeout { duration: d })) if d == duration
+    ));
+  }
 
   #[test]
   fn reconnect_delays_double_up_to_the_maximum_then_run_out() {
