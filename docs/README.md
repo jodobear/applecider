@@ -17,8 +17,8 @@
 | Which test tool answers which question, local relays, network faults | [Testing](TESTING.md) |
 | Profile selection proofs, limits of Rust extraction and proposed SDK milestones | [Lean adoption plan](LEAN.md) |
 
-Historical rationale for Rust, C++ and Elixir tradeoffs and relay servers lives in [Language choice](LANGUAGE-CHOICE.md).
+Rust/C++/Elixir and relay-server rationale: [Language choice](LANGUAGE-CHOICE.md).
 
-See the [project overview](../README.md) for entry points and Rustdoc or source for exact signatures.
+[Project overview](../README.md) gives entry points; Rustdoc/source owns exact signatures.
 
-Design agreements belong to fork contributors. Upstream review independent. Proposed names describe intent, imply no implemented API or release commitment.
+Design agreements are fork decisions; upstream review independent. Proposed names imply no implemented API/release commitment.

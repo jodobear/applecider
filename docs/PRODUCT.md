@@ -1,16 +1,16 @@
 # Applecider
 
-Applecider has two products for building Nostr software in Rust. The **library** lets callers use individual Nostr capabilities in their own systems. The **SDK** combines those capabilities into application workflows with explicit, configurable defaults. We design both for coding agents and human developers.
+Applecider has two Rust products for Nostr software. **Library** supplies individual capabilities; **SDK** combines them into application workflows with explicit, configurable defaults. Both serve coding agents and human developers.
 
-We start with applications. A relay, indexer or constrained device should be able to reuse the same protocol rules. We add infrastructure and platform support when a concrete consumer needs it. See [current capabilities](../README.md#current-api) and [implementation limits](ARCHITECTURE.md#current-contract-limits) before relying on any design below.
+Applications first; relays, indexers and constrained devices should reuse protocol rules. Add infrastructure/platform support for concrete consumers. Check [current capabilities](../README.md#current-api) and [implementation limits](ARCHITECTURE.md#current-contract-limits) before relying on designs below.
 
-Use maintained libraries for all cryptography. Use established signer implementations for signing. We own input validation, verification policy, signer permissions and how failures reach applications. Never implement cryptographic primitives here.
+Use maintained crypto libraries and established signers. We own input validation, verification policy, signer permissions and error reporting to apps. Never implement cryptographic primitives here.
 
 ## Incremental delivery
 
-Choose the next missing behavior in a real application. Establish [executable acceptance](TESTING.md#executable-behavior) independently before implementation. Name the caller, expected result, failure it must expose and work it must stop. Deliver one usable path through the public API. Exercise it alongside existing workflows before expanding scope. Keep each merged step usable on its own.
+Choose next missing behavior in a real application. Define independent [executable acceptance](TESTING.md#executable-behavior) first: caller, result, failure to expose, work to stop. Deliver one usable public-API path; exercise alongside existing workflows before expanding scope. Each merged step must work independently.
 
-When replacing working code, establish the current behavior first. Switch callers and retire the old path together. Review redesign and optimization separately against that baseline. For a deliberate behavior change, show the old result, the intended difference and the migration in the same PR.
+Before replacing working code, establish baseline behavior. Switch callers and retire old path together. Review redesign and optimization separately against baseline. Intentional behavior changes need old result, intended difference and migration in same PR.
 
 ## Relationship to Applesauce
 
@@ -22,7 +22,7 @@ Use **Applecider** for the library and SDK. [Decision 09](DECISIONS.md#foundatio
 
 ## Which product owns a feature?
 
-Put a rule or operation in the library when another program can use it independently. Put coordination in the SDK when several callers would otherwise have to get the same sequence right. The host decides what it authorizes and how it presents the result.
+Library owns independently reusable rules/operations. SDK owns coordination several callers would otherwise repeat. Host owns authorization and presentation.
 
 | Task | Library | SDK | Host application |
 |---|---|---|---|
@@ -30,13 +30,13 @@ Put a rule or operation in the library when another program can use it independe
 | Browse a timeline | Match filters, order events, project a view, report missed changes | Load history, resolve profiles, share compatible work, release unused subscriptions | Choose feeds, preserve scroll position and render updates |
 | Schedule publication | Construct and verify signed events, represent intent, attempt delivery, distinguish rejection from uncertain delivery | Persist authorized work, restore it, check permissions when due and report attempts | Choose time, destinations, signing mode and missed-deadline policy. Supply a running executor |
 
-The SDK uses supported library interfaces. A custom projection should have the same access to snapshots and changes as a built-in one. Callers can start with the SDK and take control of one operation without creating a second store or pool. These are product responsibilities. Crate layout follows actual dependency and platform needs.
+SDK uses supported library interfaces. Custom/built-in projections need equal snapshot/change access. Callers must be able to take control of one SDK operation without a second store/pool. Crate layout follows actual dependency/platform needs.
 
-A relay illustrates the scope. A client and a relay both need to know whether an event matches a filter. The relay also selects historical results and enforces admission policy. Sharing the matcher does not commit us to shipping a production relay.
+Clients and relays share filter matching; relays also select history and enforce admission. Sharing matcher implies no production-relay commitment.
 
 ## First applications
 
-Each application belongs in its own repository and exercises the public interfaces. These examples describe the intended workflows.
+Each app has its own repo, uses public interfaces. Intended workflows:
 
 1. A [nak](https://github.com/fiatjaf/nak)-style CLI for humans, scripts and coding agents. Include scheduled publication and a small development relay for replaying failures. Distinguish signing now from requesting a signature later. Scheduling never grants permission to retry an uncertain write.
 2. A Ghostty-first timeline browser. Keep cached results usable while history loads, profiles change and relays disconnect. Closing a thread must preserve subscriptions still needed by the feed.

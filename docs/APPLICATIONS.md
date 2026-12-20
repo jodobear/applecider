@@ -4,13 +4,13 @@ Use [concurrent reads](CONCURRENT-READS.md#available-now) for current SDK operat
 
 ## What broke in a second view
 
-The [profile CLI](../examples/profile/main.rs) can open a local watch before calling [`follow_into`](../src/client.rs). During the follow, another call borrowing the same store fails with E0499. The pending future owns `&mut EventStore` even when the network is idle. Holding a mutex across that wait would block the second view.
+The [profile CLI](../examples/profile/main.rs) can open a local watch before calling [`follow_into`](../src/client.rs). During follow, another borrow of same store fails with E0499: pending future owns `&mut EventStore` even during network idle. Holding a mutex across that wait blocks second view.
 
-The first two-view experiment borrowed the store only during verified insertion. Both relay loops could then progress while local readers stayed open. The [SDK driver](../src/sdk.rs) owns the store. Callers open local views, refresh or follow through cloned handles. The [public tests](../tests/profile_trace/sdk.rs) exercise a shared follow during partial refresh, cancellation with late frames and shutdown under load. See the [experiments](READ-EXPERIMENTS.md) for the original design tradeoffs.
+First two-view experiment borrowed store only for verified insertion; both relay loops progressed with local readers open. The [SDK driver](../src/sdk.rs) owns the store. Callers open local views, refresh or follow through cloned handles. The [public tests](../tests/profile_trace/sdk.rs) exercise a shared follow during partial refresh, cancellation with late frames and shutdown under load. See the [experiments](READ-EXPERIMENTS.md) for the original design tradeoffs.
 
 ## Timeline needs three answers
 
-A second replay pinned Alice's current profile in a one-event store. Bob's valid profile arrived, then EOSE. [`RelayFetch::is_complete()`](../src/client.rs) returned true, `accepted = 0`, `dropped = 1`. Bob was absent locally. The relay finished its response. An app inferring "Bob has no profile" would be wrong.
+A second replay pinned Alice's current profile in a one-event store. Bob's valid profile arrived, then EOSE. [`RelayFetch::is_complete()`](../src/client.rs) returned true, `accepted = 0`, `dropped = 1`. Bob was absent locally despite completed relay response. Inferring "Bob has no profile" would be wrong.
 
 - **Visible now.** Return a bounded local snapshot and revision. An empty result means no local match. Keep parse errors distinct from missing events.
 - **Relay outcome.** Keep per-source EOSE, timeout, rejection, lag, invalid frames and drops accessible alongside the data. A live subscription continues after EOSE.
@@ -28,7 +28,7 @@ Compare Applesauce's [timeline model](https://github.com/hzrd149/applesauce/blob
 
 In an early experiment, opening and dropping 10,000 watches left 10,000 idle entries before sweeping and 16 with a prototype sweep. The [current store](../src/store.rs) bases the next sweep on live authors and valid registrations.
 
-An event limit cannot bound active views. Hosts still need to limit concurrent readers and measure registration latency and retained bytes after a burst.
+Event limits cannot bound active views. Hosts must bound concurrent readers; measure registration latency and retained bytes after bursts.
 
 ## Two more application tests
 
@@ -36,7 +36,7 @@ An event limit cannot bound active views. Hosts still need to limit concurrent r
 
 Start with one signed event, one due time and explicit destinations. Persist that exact event. Expose signing later as a distinct mode requiring an authorized signer at execution. Never silently replace a signed timestamp. Delegate cryptographic operations to [existing libraries and signers](PRODUCT.md).
 
-Use existing verification and publication operations. Extend reusable SDK coordination as callers need it, per [product ownership](PRODUCT.md#which-product-owns-a-feature).
+Reuse verification/publication operations; extend SDK coordination for callers per [product ownership](PRODUCT.md#which-product-owns-a-feature).
 
 1. Host runs the CLI executor. The executor claims each due job exclusively. Recheck cancellation, permissions, destination policy and missed deadlines before dispatch.
 2. Durably record the attempt per destination before sending. Use [publish outcomes](../src/relay/protocol.rs) to distinguish failure before admission, accepted, rejected and unknown. Persist each result.
@@ -46,7 +46,7 @@ Use a local scripted relay, virtual time and two competing executors. Also crash
 
 ### Headless Uzel
 
-Uzel issues capabilities. Give each napplet a scoped handle. Start with separate views and requests. Never hand a napplet the host's raw store, pool or signer.
+Uzel issues scoped napplet handles. Start with separate views/requests. Never expose host's raw store, pool or signer.
 
 Test two napplets requesting Alice. A may read R1. B may read R2. R1 returns a newer profile. R2 stays silent. Under a source-restricted read policy, B must see neither A's cached result nor R1 metadata. A network-only restriction has different semantics. Require the host to specify which applies. A global current winner cannot answer both scoped queries. Keep restricted stores separate until [scoped eviction](READ-EXPERIMENTS.md#scoped-reads) works across distinct permission sets.
 
@@ -54,7 +54,7 @@ Revoke A while a response is in flight. Invalidate A's handle and queued deliver
 
 ## Packaging evidence
 
-Scratch tests used Rust 1.100.1 and production sources from `bb443fb`. These changes stay in scratch copies. The public API remains unchanged.
+Scratch tests: Rust 1.100.1, production sources `bb443fb`. Changes remain in scratch copies; public API unchanged.
 
 - **Concurrency.** Baseline [profile traces](../tests/profile_trace.rs), [verified fetch](../tests/verified_fetch.rs) and [convergence](../tests/store_convergence.rs) passed 19 tests. The short-borrow variant passed those plus the two-view replay. One manual benchmark stayed ignored in both. No multithreaded throughput claim.
 - **Offline library.** In one package, an experimental default `network` feature enabled the client, transport, relay operations, pool, groups, WebSockets, TLS and Tokio networking. Relay identity stayed available offline. Adjusting links to disabled modules and gating an unused method let strict offline rustdoc pass. All 116 offline library unit tests passed.
