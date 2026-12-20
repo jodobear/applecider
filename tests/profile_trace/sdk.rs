@@ -254,6 +254,57 @@ async fn eose_with_a_refused_insert_keeps_the_prior_revision() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn profile_eose_distinguishes_refusal_from_retention() {
+  bounded_trace(async {
+    for slots in [1, 2] {
+      let (pool, mut remotes, _driver) = relays(&[R1]);
+      let one = Capacity::new(1).unwrap();
+      let mut store = EventStore::new().with_event_capacity(Capacity::new(slots).unwrap());
+      assert!(store.insert(verified(BOB_50), None, NOW).stored);
+      let (client, driver) = Client::open(store, one, || NOW);
+      let task = tokio::spawn(driver);
+      let bob = event(BOB_50).pubkey;
+      let _pin = client.watch_profile(&bob).await.unwrap();
+
+      let (report, ()) = tokio::join!(
+        client.refresh(&pool[0], alice_profiles(), Duration::from_secs(5)),
+        async {
+          let remote = &mut remotes[0];
+          assert_eq!(
+            serde_json::json!(remote.accept().await),
+            serde_json::json!([{"authors": [ALICE], "kinds": [0]}])
+          );
+          remote.send(event(OLD_41));
+          remote.eose();
+        }
+      );
+      let report = report.unwrap();
+      assert!(report.is_complete());
+      let page = client.timeline(&alice_profiles(), one).await.unwrap();
+      client.shutdown();
+      let store = task.await.unwrap();
+      assert!(store.get(&id(BOB_50)).is_some());
+      assert_eq!(store.revision(), page.revision);
+      let current = store.profile(ALICE).and_then(|slot| slot.current());
+      if slots == 1 {
+        assert_eq!((report.accepted, report.dropped), (0, 1));
+        assert_eq!(page.revision, 1);
+        assert!(page.events.is_empty());
+        assert!(current.is_none());
+        assert!(store.seen_on(&id(OLD_41)).is_none());
+      } else {
+        assert_eq!((report.accepted, report.dropped), (1, 0));
+        assert_eq!(page.revision, 2);
+        assert_eq!(current.unwrap().as_event().id, id(OLD_41));
+        assert_eq!(page.events[0].as_event().id, id(OLD_41));
+        assert_eq!(seen_on(&store, OLD_41), [R1]);
+      }
+    }
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn reconnect_is_explicit_and_retired_frames_cannot_fill_the_gap() {
   bounded_trace(async {
     let (pool, mut remote, _driver) = relays(&[R1]);

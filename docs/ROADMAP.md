@@ -20,14 +20,19 @@ Direction, not shipped app support. [Product](PRODUCT.md), [application cases](A
 
 Oozel is the working name for Uzel. Retain the selector IDs and `uzel/` ownership. Use the [caller contract](APPLICATIONS.md#headless-uzel) when evaluating SDK changes. Preserve the H and I evidence requirements above. Check existing results before scheduling more work.
 
-1. **H** exercises two grants without a display. Check both cache and network permissions, refusal, expiry, late callbacks and sibling progress. Distinguish synthetic checker controls from observed host execution.
-2. **I** verifies local native lifecycle on Debian/KDE. Exercise suspend, reconnect and close under load. Record target build, UI observations and process cleanup separately. Keep the Ghostty feed checks independent. Web compatibility needs separate evidence.
+In the Oozel checkout, start with `docs/DELIVERY.md` and its linked replay inventory. For each H and I requirement, record which layer ran, what the observer saw and what remains untested. A checker rejecting a fabricated trace proves the checker works. Only an observed run can establish host behavior.
+
+| Gate | Evidence to preserve | Next observation |
+|---|---|---|
+| H, restricted reads | Separate sources, cached profiles, diagnostics and rank history. Reopen a revoked grant with no inherited state. | Expire A during a signed burst with queued input and a held result. Reject both even after fresh approval. B must retain its own state and make progress. Distinguish approval expiry from a read timeout. |
+| H, retention | Keep the single-author refusal and eviction cases. | Check eviction and forgotten ranks across authors separately. The [SDK profile control](APPLICATIONS.md#headless-uzel) cannot establish host behavior after a drop. |
+| I, desktop | Keep the scripted Qt panels as a lifecycle baseline. Exercise Ghostty feed continuity independently. | On Debian/KDE Wayland, observe expiry, suspend, reconnect and close under load. Verify the visible decision, sibling progress and child cleanup. Distinguish a host suspend command from OS sleep. Record other compositors separately. |
 
 After those host checks, the application plan continues outside the current selector. These steps add no release claim or authorization to resume paused work.
 
-1. Pin the web contracts and freeze positive and negative cases. Compare engines on the same signed build, denied I/O, stale document messages and cleanup. Require independent sandbox evidence before choosing the desktop stack.
-2. Run one compatible web napplet unchanged. Inspect capabilities, deny unsupported requests, reload with a fresh binding and close cleanly. Compare with Paja on shared behavior.
-3. Exercise a scoped SDK read against a controlled relay. Add domains individually as real callers require them. Defer a standalone daemon and remote clients until execution placement, authentication and disconnect policy have independent tests.
+1. **Web trial.** Freeze the pinned launch cases before choosing an engine. Start with a signed kind-35129 manifest and one local HTML artifact requiring no domains. A changed byte must prevent execution. Require independent evidence for source and port binding, denied I/O, isolated browser state and cleanup. If no engine qualifies, keep the scripted host.
+2. **Developer workflow.** Run an existing compatible build unchanged. Show its identity and available domains in trusted native controls. Retire the old document before verifying a reload. A failed reload leaves no live grant. Check close and clean reopen. Compare only shared behavior with the selected Paja mode. Test optional shell readiness separately.
+3. **Host read.** Exercise an approved profile read against a controlled relay and refuse an unapproved destination before I/O. This does not expose a web domain. Add domains individually as callers require them. Defer a service until a detached client needs one and execution placement, authentication and disconnect policy have independent tests.
 
 ## Behavioral and measurement gates
 
