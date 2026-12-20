@@ -19,6 +19,12 @@ Use [`sdk::Client`](../src/sdk.rs) for concurrent reads: one host-polled driver 
 
 Poll local watches/process callbacks in consuming task; drop stream at stop. Live siblings continue independently. Insert records describe their commits even after eviction. An exact-ID timeline query can read a currently retained event. Lag counts missed store changes, including any sightings.
 
+For a current view, replace the visible page on each snapshot. For an ordered insert log, register `watch_inserts()` before reading the initial snapshot. Keep the snapshot revision as a watermark. Discard queued inserts through that revision when updating the view. A revision jump alone does not establish loss because sightings also advance the revision.
+
+On `StreamError::Lagged`, mark history unresolved. Keep the reader open to preserve its queued tail. A view-only caller can instead re-register before rebuilding, as in `Client::follow`. That discards pending changes on the old reader. Rebuild the current view with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Preserve the gap in an audit log even after the view recovers. Any network repair needs explicit caller policy.
+
+In the [slow reader test](../tests/profile_trace/sdk.rs), a reader starting at revision 0 misses two changes. The retained tail starts at 3. The view recovers at 3 and accepts 4, while revisions 1 and 2 remain unresolved in the log.
+
 The queue holds 32 pending commands. Direct calls such as `timeline` return `ReadError::Busy` when full. Keep polling the same `observe` stream through congestion. Once space opens, it can deliver a snapshot without another write.
 
 `max_reads` limits active relay reads. A new read returns `ReadError::Busy` if all slots are in use. To switch feeds, drop the last clone of the old lease before calling `follow` again. That frees its local slot for the next call. The relay may still be processing the close. Dropping a refresh also cancels local demand. Committed events remain. EOSE ends a finite request. Live demand continues through EOSE. The SDK disables retries for these operations.

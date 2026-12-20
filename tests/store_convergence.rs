@@ -434,3 +434,69 @@ proptest! {
     prop_assert_eq!(actual.seen_on, delivered);
   }
 }
+
+#[test]
+fn discovery_uses_only_the_authors_retained_profile_sightings() {
+  fn candidates(store: &EventStore) -> BTreeSet<&RelayIdentity> {
+    store
+      .profiles_of(fixtures::ALICE)
+      .flat_map(|profile| store.seen_on(&profile.as_event().id))
+      .flatten()
+      .collect()
+  }
+  let relay = |url| RelayIdentity::try_new(url).unwrap();
+  let r1 = "wss://one.example/";
+  let r2 = "wss://two.example/";
+  let r3 = "wss://three.example/";
+  let other = "wss://other.example/";
+  let arrivals = [
+    (OLD_41, r1),
+    (OLD_41, r2),
+    (OLD_41, r2),
+    (LOW_42, r3),
+    (BOB_50, other),
+    (NOTE_60, other),
+  ];
+  for reverse in [false, true] {
+    let mut store = EventStore::new();
+    let mut rows = arrivals;
+    if reverse {
+      rows.reverse();
+    }
+    for (json, source) in rows {
+      store.insert(
+        verified(json),
+        Some(RelayIdentity::try_new(source).unwrap()),
+        NOW,
+      );
+    }
+    let before = observe(&store);
+    assert_eq!(
+      candidates(&store),
+      BTreeSet::from([&relay(r1), &relay(r2), &relay(r3)])
+    );
+    assert_eq!(observe(&store), before);
+    let winner = store.profile(fixtures::ALICE).unwrap().current().unwrap();
+    assert_eq!(winner.as_event().id, fixtures::id(LOW_42));
+    assert_eq!(
+      store.seen_on(&winner.as_event().id).unwrap(),
+      &BTreeSet::from([RelayIdentity::try_new(r3).unwrap()])
+    );
+  }
+  let mut store = EventStore::new().with_event_capacity(Capacity::new(2).unwrap());
+  store.insert(
+    verified(OLD_41),
+    Some(RelayIdentity::try_new(r1).unwrap()),
+    NOW,
+  );
+  store.insert(verified(LOW_42), None, NOW);
+  assert_eq!(candidates(&store), BTreeSet::from([&relay(r1)]));
+  store.insert(
+    verified(NOTE_60),
+    Some(RelayIdentity::try_new(other).unwrap()),
+    NOW,
+  );
+  assert!(store.get(&fixtures::id(OLD_41)).is_none());
+  assert!(store.get(&fixtures::id(LOW_42)).is_some());
+  assert!(candidates(&store).is_empty());
+}
