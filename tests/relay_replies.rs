@@ -33,6 +33,8 @@ const LIMIT: Duration = Duration::from_secs(2);
 
 #[path = "relay_replies/backfill.rs"]
 mod backfill;
+#[path = "relay_replies/decoder.rs"]
+mod decoder;
 
 #[tokio::test]
 async fn invalid_subscription_ids_never_reach_managed_transport() {

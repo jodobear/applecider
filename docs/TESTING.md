@@ -367,10 +367,19 @@ cargo install --locked cargo-nextest cargo-llvm-cov cargo-mutants cargo-semver-c
 rustup component add llvm-tools
 ```
 
+## Decoder property test
+
+Run `cargo test --locked --test relay_replies decoder::`. The test uses proptest
+on stable Rust with seed 27 and 128 cases. It checks a signed event with
+generated extension strings through direct, client and relay decoding. It
+also checks the subscription ID, escaped duplicate fields and truncated frames.
+Keep the minimized input from any failure and commit the regression file.
+This bounded check does not measure code coverage.
+
 ## Not set up yet
 
 - Deterministic network simulation, for example with turmoil.
-- Fuzzing. cargo-fuzz needs a nightly toolchain, and this project pins one stable toolchain.
+- Coverage-guided fuzzing. cargo-fuzz needs a nightly toolchain, and this project pins one stable toolchain.
 - Snapshot tests for CLI and TUI output, for example with insta. These come with the terminal client.
 - Android in an emulator, and CI runners for macOS, Windows and Linux on ARM.
 - Recording frames from public relays and replaying them in tests.
