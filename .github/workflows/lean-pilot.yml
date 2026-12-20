@@ -1,6 +1,5 @@
 name: Lean model pilot (advisory)
 on:
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read

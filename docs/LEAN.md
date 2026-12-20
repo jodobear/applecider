@@ -26,7 +26,7 @@ The [Lean model](../proofs/lean/README.md) selects the newest timestamp, then th
 
 To reproduce the checks, follow the [setup instructions](../proofs/lean/README.md#run) and run `proofs/lean/check --rust-negative` from the repo root. Expect 14 audited claims, 16 signed event pairs and 367 histories. The checks compare the model and Rust on those examples. They also reverse the tie-break separately in the model and a disposable Rust copy. Both reversals must fail and the restored Rust test must pass.
 
-The [advisory workflow](../.github/workflows/lean-pilot.yml) runs on pull requests. Promotion still needs a maintainer and evidence from a real refactor. The original pilot budget was five engineering days for setup and the comparator. Stop extraction if the tool needs a public API change or an assumption that already asserts the desired result.
+The [advisory workflow](../.github/workflows/lean-pilot.yml) runs on manual dispatch. Promotion still needs a maintainer and evidence from a real refactor. The original pilot budget was five engineering days for setup and the comparator. Stop extraction if the tool needs a public API change or an assumption that already asserts the desired result.
 
 [Client ingestion](../src/client.rs) filters and verifies candidates. [Store insertion](../src/store.rs) controls admission. [ProfileSlot::offer](../src/profile.rs) checks the slot key, then calls [candidate_wins](../src/event/mod.rs). Start at the comparator.
 
@@ -64,7 +64,7 @@ In the [extraction trial](../proofs/lean/extraction.md), Charon translated all t
 
 ### Decide when CI should block
 
-- Start with an advisory job on every PR. Regenerate and build all indexed theorems with Lake. Fail the job on missing declarations or empty coverage. Narrow triggers only when transitive inputs are tracked.
+- Keep the pilot advisory. Run the [local checks](../proofs/lean/README.md#run) for PR review. Regenerate and build all indexed theorems with Lake. Fail the job on missing declarations or empty coverage. Keep full coverage until transitive inputs are tracked.
 - [Audit transitive axioms](https://lean-lang.org/doc/reference/latest/Axioms/) with `#print axioms` for each claim. Allow only `propext`, `Classical.choice` and `Quot.sound` for required proofs. Reject `sorryAx`, unchecked claims and unreviewed external models.
 - Record source revision, tool versions, assumptions, cold and warm timings and repair effort. Target five minutes on warm CI. These timings measure proof cost. Performance claims about Rust still need the caller's [release workload](TESTING.md#which-tool-for-which-question).
 - Promote a claim only after a clean build, rejection of the deliberate bug and one real refactor within the agreed maintenance budget. Name a maintainer and add the adopted check to Contributing. Defer expansion if upkeep outweighs the failures caught.

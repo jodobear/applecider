@@ -56,6 +56,8 @@ Reassess compatibility and support commitment before releasing `1.0.0`. Publishe
 
 ## Checks
 
+Run the relevant checks locally. Record the base and head revisions, commands, results and gaps in the GitHub PR. Have an independent reviewer check the diff and evidence before merging on GitHub. If either revision changes, recheck the resulting tree. Pushes and PRs do not start hosted checks. Maintainers can request them manually. The release candidate workflow still calls the checks workflow.
+
 Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean profile pilot](docs/LEAN.md#first-pilot) runs separately in advisory CI. Normal Rust builds and checks need no Lean setup.
 
 | Change | Required evidence |
@@ -85,7 +87,7 @@ Trace changed lifecycles through [cancellation and cleanup](docs/TESTING.md#beha
 
 Keep existing caller tests independent of replacements. Flag removed coverage, weaker assertions, regenerated snapshots, changed benchmark inputs or baselines, and check exceptions in the PR. Show old and new results on the same input. Require independent review of material changed expectations, weakened safeguards and check exceptions before merge. Never auto-refresh expectations to make failures pass or waive required verification or CI. An intentional API break remains allowed under [API compatibility](#api-compatibility). Preserve its behavioral checks through the migration.
 
-Make one simplification pass over the whole PR. Prefer a fresh reviewer. Where independent review is optional, self-review for trivial changes or when no reviewer is available. Give the reviewer the outcome, affected callers and one failure worth trying. Can the existing API suffice? Does each rule have one owner? Remove redundancy while preserving validation and distinct contracts. Recheck affected behavior after edits.
+Make one simplification pass over the whole PR. Prefer a fresh reviewer. Give the reviewer the outcome, affected callers and one failure worth trying. Can the existing API suffice? Does each rule have one owner? Remove redundancy while preserving validation and distinct contracts. Recheck affected behavior after edits.
 
 ### Findings and follow-up
 
