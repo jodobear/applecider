@@ -46,11 +46,19 @@ Use a local scripted relay, virtual time and two competing executors. Also crash
 
 ### Headless Uzel
 
-Uzel issues scoped napplet handles. Start with separate views/requests. Never expose host's raw store, pool or signer.
+Oozel is the working name for Uzel. The first product goal is to let a developer open one signed web napplet locally, inspect requested and available capabilities, reload a changed build and observe cleanup. Keep the original artifact intact. Use [Paja](https://github.com/kehto/web/blob/cce65053597a0145130761c2a3689e3a4649d55d/packages/paja/README.md) for workflow comparisons. Record the mode and version. Paja's development settings do not define Oozel permissions.
+
+The display-independent Rust core issues scoped handles. The planned trusted adapter binds a verified build to its document and message port. Only native controls may collect approval. The [web draft](https://github.com/nostr-protocol/nips/blob/c56ab13d448b9995db58885813e9901569a96218/5D.md) defines the launch and transport target. [NAP domains](https://github.com/napplet/naps/blob/005a70fd3e3f80f8221219c298c3a74170735b82/README.md) describe available services. Declarations and readiness grant no authority. Reject missing required domains before execution. Omit unavailable optional ones.
+
+The host limits sources, lifetime and delivery, including cache reads. Applecider verifies events, tracks provenance and rank, and provides cancellable relay operations. Keep separate views and requests initially. Never expose a raw store, pool, signer or native command interface to a napplet.
 
 Test two napplets requesting Alice. A may read R1. B may read R2. R1 returns a newer profile. R2 stays silent. Under a source-restricted read policy, B must see neither A's cached result nor R1 metadata. A network-only restriction has different semantics. Require the host to specify which applies. A global current winner cannot answer both scoped queries. Keep restricted stores separate until [scoped eviction](READ-EXPERIMENTS.md#scoped-reads) works across distinct permission sets.
 
 Revoke A while a response is in flight. Invalidate A's handle and queued deliveries. Reopening under a new grant must reject late replies from the old grant. B keeps running. Share work only after proving equivalent permissions, filters, endpoints and lifecycle. Test these rules independently of any desktop UI.
+
+For a real read, compare a permitted result with denial before I/O. Follow a refused insert with EOSE and check the reported drop, unchanged revision and empty local view. Distinguish partial results, timeout and history loss. Stop the request and observe driver cleanup. Keep this host exercise separate from full [relay domain support](https://github.com/napplet/naps/blob/9f30b3505335a52c574ff570576687d6467021ff/naps/NAP-RELAY.md), which includes signing and encryption.
+
+If a public operation cannot enforce these limits, preserve the failing input and nearest success. Fix the owning SDK behavior separately and run [downstream replay](TESTING.md#downstream-replay) against the pin and candidate. Keep browser, UI and remote control dependencies in the application.
 
 ## Packaging evidence
 
