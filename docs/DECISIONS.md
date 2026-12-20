@@ -1,6 +1,6 @@
 # Design decisions
 
-30 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
+31 fork-contributor agreements. Agreed direction, independent of implementation status. Upstream review independent. [Architecture](ARCHITECTURE.md) distinguishes existing client from target design. API names, unlisted defaults, release dates remain open.
 
 Goal: answer question from file of events, keep same answer current over live relays. CLI, TUI, browser, Android should agree on winner and missing evidence.
 
@@ -53,6 +53,7 @@ Goal: answer question from file of events, keep same answer current over live re
 | 27 | Newest verified profile stays current when its content is unreadable; reading it returns a typed parse error. Callers may show an older readable profile marked stale, found through `EventStore::profiles_of`; the library never substitutes one. | Broken content cannot roll back a newer signed event, and staleness stays visible. |
 | 28 | The store holds a bounded number of events (65,536 by default). Past it, the earliest-stored events are evicted with their sightings, regardless of `created_at`. A current profile someone is watching is never evicted; evicting an unwatched one clears its author's slot but remembers its rank. Equal or better ranks can reopen the slot; older ranks cannot while that cutoff remains. Rank memory holds at most as many authors as event capacity, forgetting the oldest recorded first. After forgetting, an older profile may become current. When only watched profiles remain, the new event is dropped and reported. A dropped profile can update rank memory and displace another cutoff, without changing retained events, sightings, current profiles or revision, or publishing notifications. | Event retention has a count bound, watched current profiles stay put, and eviction cannot roll a profile back while its rank is kept. This bounds neither event bytes nor watch registrations. |
 | 29 | A new profile ID dated more than 900 seconds after the caller's `now` is refused at insert, sighting included, and counted. Exactly 900 seconds ahead is allowed. An already stored verified ID may gain a sighting after clock rollback; this credits only that exact ID, never another event by its author. Every insert takes `now` from the caller, so file import and network fetch apply the same cutoff and tests control the clock. Other kinds are not checked. | A far-future profile would otherwise stay current over every later real update. The slack allows ordinary clock skew. |
+| 31 | Record relay sightings per verified event ID. Replacing a profile preserves each retained version's own sightings. | A relay that supplied an older version is a [discovery candidate](NOSTR-FIELD-GUIDE.md#1-profile-identity-and-sightings). Only receipt of the winning ID counts as a sighting of that version. |
 
 ## Clarifications and open choices
 
