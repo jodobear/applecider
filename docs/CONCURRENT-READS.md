@@ -2,7 +2,7 @@
 
 ## Available now
 
-Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver owns one store. Use `WebSocketClient` for the built-in WebSocket pool. The host owns the pool driver separately. Bind both return values from `RelayPool::new`. Discarding the driver with `_` shuts down the pool immediately. Run the driver during I/O, then call `pool.shutdown()` and await it. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
+Use [`sdk::Client`](../src/sdk.rs) for concurrent reads: one host-polled driver owns one store. `WebSocketClient` uses built-in WebSocket pool; host separately owns pool driver. Bind both `RelayPool::new` return values. Discarding driver with `_` shuts pool down immediately. Run it during I/O; call `pool.shutdown()`, then await driver. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
 
 | Caller action | Behavior |
 |---|---|
@@ -17,7 +17,7 @@ Use [`sdk::Client`](../src/sdk.rs) for concurrent reads. One host-polled driver 
 | `client.history(&relay, filter, size)` | Create a [per-source history cursor](../src/sdk/history.rs). Each `next_page(timeout)` makes at most one request. |
 | `client.shutdown()` | Signal stop outside the command queue. Await the driver to reclaim the store. Keep a client alive while using a live lease. |
 
-Poll local watches in the task that consumes updates. For callbacks, process items in that task and drop the stream at stop. A live sibling continues independently. Insert records describe their commits even after eviction. An exact-ID timeline query can read a currently retained event. Lag counts missed store changes, including any sightings.
+Poll local watches/process callbacks in consuming task; drop stream at stop. Live siblings continue independently. Insert records describe their commits even after eviction. An exact-ID timeline query can read a currently retained event. Lag counts missed store changes, including any sightings.
 
 The queue holds 32 pending commands. Direct calls such as `timeline` return `ReadError::Busy` when full. Keep polling the same `observe` stream through congestion. Once space opens, it can deliver a snapshot without another write.
 
@@ -48,9 +48,9 @@ See the [two-source repair test](../tests/profile_trace/sdk/history.rs). The mod
 
 ## Further design
 
-The remaining sections describe proposals. Preserve the [library and SDK roles](PRODUCT.md). See [experiments](READ-EXPERIMENTS.md) for evidence and limitations.
+Remaining sections are proposals. Preserve [library and SDK roles](PRODUCT.md); [experiments](READ-EXPERIMENTS.md) supply evidence/limits.
 
-A future convenience call can combine observation and live demand. Keep the distinct lifetimes available underneath.
+Future convenience call may combine observation/live demand; retain distinct underlying lifetimes.
 
 - **Observe.** Read only the authorized local store. Return the initial snapshot and subsequent revisions without an intervening gap. Empty means no local match. Offline library callers can use the same query synchronously.
 - **Follow.** Return an owned lease after local admission. Expose connecting, stored-prefix end, live, reconnecting and terminal states per relay. Opening a handle proves neither connection nor remote acknowledgment. Holding it keeps demand even when rendering pauses.
@@ -63,7 +63,7 @@ A custom projection needs the same snapshot and change cursor as a built-in view
 
 Current [fetch and follow](../src/client.rs) each borrow the store until completion. The [two-view replay](APPLICATIONS.md#what-broke-in-a-second-view) showed shorter borrows suffice. A lock around each commit could also work for direct imports. It would leave each application coordinating leases, revisions, stale replies and shutdown. Giving each view its own store duplicates ingestion and lets two screens disagree. Start with a single driver per authorized sharing domain and measure its queue delay.
 
-Keep existing relay operations, [pool](../src/relay/pool.rs) and [session cleanup](../src/transport/connection.rs). The SDK owns logical demand. The pool owns connections. A pool entry can serve several distinct subscriptions. Existing [shared streams](../src/streams/share.rs) handle subscriber lifetimes. They cannot decide whether two grants authorize the same request.
+Keep existing relay operations, [pool](../src/relay/pool.rs) and [session cleanup](../src/transport/connection.rs). SDK owns logical demand; pool owns connections. One pool entry may serve distinct subscriptions. Existing [shared streams](../src/streams/share.rs) handle subscriber lifetimes. They cannot decide whether two grants authorize the same request.
 
 ### Owner turn
 

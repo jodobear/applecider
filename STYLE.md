@@ -14,11 +14,11 @@ Follow owning module, edition in [Cargo.toml](Cargo.toml), two-space indentation
 | Meaning of relay reply? | [src/relay/protocol.rs](src/relay/protocol.rs): wire decoding, relay ops. Single-relay EOSE ends finite request; live subscription continues. |
 | Which relay or member? | [identity.rs](src/relay/identity.rs): identity. [pool.rs](src/relay/pool.rs): reuse. [group.rs](src/relay/group.rs): merging member ops. |
 
-Search literals by meaning, spelling, units, nearby conditions. If one requirement changes two uses together, give rule one owner. Both NIP-01 decoders should count subscription ID characters consistently. Queue capacity 64 and 64-character limit unrelated. Independent boundary test may use literal 64.
+Search literals by meaning, spelling, units, nearby conditions. One owner for uses that must change together. Both NIP-01 decoders should count subscription ID characters consistently. Queue capacity 64 and 64-character limit unrelated. Independent boundary test may use literal 64.
 
 ## Naming and modules
 
-- Follow owning API and familiar Nostr terms. One clear name per operation. Short names such as `id`/`url` when obvious; include units for ambiguous numeric values.
+- Follow owning API/Nostr terms. One name per operation. Use `id`/`url` when obvious; units for ambiguous numbers.
 - `snake_case` for Rust files, modules, functions, variables; `UpperCamelCase` for types/traits; `SCREAMING_SNAKE_CASE` for constants/statics.
 - Prefer `new` for construction, `with_*` for config. Use `try_new` to distinguish checked constructor from existing `new`. Fallible `new` fine. Follow the [API compatibility policy](CONTRIBUTING.md#api-compatibility) when renaming public items.
 - Choose natural predicates such as `matches`, `contains`, `has_tag_value`, `is_open`. Prefer `*Error` for errors, `*Event` for event enums when suffix clarifies role.
@@ -62,7 +62,7 @@ Keep comments beside protected invariant. Explain why registration order, capaci
 
 Name tests for assertions proved. Default grace duration check proves configured value only. To prove request stays open during grace, observe it while another relay remains pending.
 
-Keep unit tests beside implementation. Large suites may move to sibling `tests.rs`. Use `tests/` for public-API cross-module behavior.
+Unit tests beside implementation; large suites may use sibling `tests.rs`. `tests/` for public-API cross-module behavior.
 
 Test pure rules with a small table of independent expected results. Include both permitted and forbidden cases for shared rules. Exercise races through the real manager with a scripted peer. See [Testing](docs/TESTING.md#choosing-where-a-test-goes) for tool selection.
 
