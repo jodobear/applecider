@@ -50,9 +50,9 @@ For trivial changes, combine sections and drop empty headings. Keep the reason a
 
 ## API compatibility
 
-Before `0.5.0`, breaking API changes are welcome when they solve a concrete problem. No separate approval is needed for the break. Explain the problem and how callers should adapt in the PR. Update affected callers, examples, tests and docs together. Avoid wrappers kept solely for backward compatibility.
+Before `1.0.0`, breaking API changes are welcome when they solve a concrete problem. No separate approval is needed for the break. Explain the problem and how callers should adapt in the PR. Update affected callers, examples, tests and docs together. Avoid wrappers kept solely for backward compatibility.
 
-Reassess this policy before releasing `0.5.0`.
+Reassess compatibility and support commitment before releasing `1.0.0`. Published `0.y.z` breaks increment `y`; compatible changes increment `z`. Use [release process](docs/RELEASING.md).
 
 ## Checks
 
@@ -104,3 +104,5 @@ Keep temporary audits, research artifacts, patches, handoff instructions outside
 ## Preparing a release
 
 Check version/compatibility impact, package metadata, license files, changelog, public docs/examples. Inspect `cargo package --locked --list` for missing files and accidental inclusions. Build/test packaged crate; run relevant release checks and review CI for claimed targets. Report unverified targets/blockers before publishing.
+
+Use [release process](docs/RELEASING.md) for candidate and publication workflows.

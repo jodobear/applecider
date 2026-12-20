@@ -1,6 +1,7 @@
 name: Checks
 
 on:
+  workflow_call:
   push:
   pull_request:
   workflow_dispatch:
@@ -22,6 +23,8 @@ jobs:
       # rustup reads the version and components from rust-toolchain.toml.
       - name: Install pinned toolchain
         run: rustup show
+      - name: Release candidate controls
+        run: python3 -B dev/test-release.py
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy

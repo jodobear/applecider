@@ -49,3 +49,5 @@ Group discovery checks original request filter and event signature before readin
 See the [docs index](docs/README.md) for project guides and proposals. For changes, see [Contributing](CONTRIBUTING.md) and [Rust style](STYLE.md).
 
 Applecider continues [Rustic Applesauce by hzrd149](https://github.com/hzrd149/rustic-applesauce). [TypeScript Applesauce](https://github.com/hzrd149/applesauce) supplies the primary behavioral reference.
+
+Release policy, candidate workflow and publication setup: [Releases](docs/RELEASING.md).
