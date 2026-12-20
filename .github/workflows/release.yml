@@ -1,0 +1,50 @@
+name: Release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version already committed in Cargo.toml and CHANGELOG.md
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-candidate-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate release metadata
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: python3 dev/release.py "$RELEASE_VERSION" --check
+  checks:
+    needs: preflight
+    uses: ./.github/workflows/checks.yml
+  candidate:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Prepare local artifacts
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: python3 dev/release.py "$RELEASE_VERSION" "$RUNNER_TEMP/release"
+      - name: Save candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 30

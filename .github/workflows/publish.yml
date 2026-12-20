@@ -1,0 +1,90 @@
+name: Publish release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing annotated tag vVERSION must match candidate
+        required: true
+        type: string
+      candidate_run:
+        description: Successful Release candidate run ID from this repository
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: vars.RELEASE_PUBLISH_ENABLED == 'true'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate candidate and existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+        run: |
+          python3 - <<'PYVERIFY'
+          import json, os, re, subprocess
+          version = os.environ['RELEASE_VERSION']
+          run_id = os.environ['CANDIDATE_RUN']
+          if not re.fullmatch(r'[0-9]+', run_id):
+              raise SystemExit('Invalid candidate run ID')
+          run = json.loads(subprocess.check_output(['gh', 'api', 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + run_id]))
+          if run['conclusion'] != 'success' or run['path'] != '.github/workflows/release.yml' or run['event'] != 'workflow_dispatch':
+              raise SystemExit('Expected successful Release candidate run')
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)\.[0-9]+)?', version):
+              raise SystemExit('Invalid release version')
+          tag = 'refs/tags/v' + version
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+          if git('cat-file', '-t', tag) != 'tag' or git('rev-parse', tag + '^{commit}') != run['head_sha']:
+              raise SystemExit('Annotated tag must match candidate commit')
+          subprocess.run(['git', 'checkout', '--detach', run['head_sha']], check=True)
+          PYVERIFY
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - name: Verify artifact identity and checksums
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          cd "$RUNNER_TEMP/release"
+          sha256sum --check SHA256SUMS
+          python3 - <<'PYIDENTITY'
+          import json, os, subprocess, tomllib
+          identity = json.load(open('release.json'))
+          manifest = tomllib.load(open(os.environ['GITHUB_WORKSPACE'] + '/Cargo.toml', 'rb'))
+          sha = subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'rev-parse', 'HEAD'], text=True).strip()
+          if identity['commit'] != sha or identity['version'] != os.environ['RELEASE_VERSION'] or identity['package'] != manifest['package']['name']:
+              raise SystemExit('Candidate artifact identity mismatch')
+          PYIDENTITY
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --registry crates-io
+      - name: Create GitHub release from existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          flags=()
+          if [[ "$RELEASE_VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "v$RELEASE_VERSION" --verify-tag --title "v$RELEASE_VERSION" \
+            --notes-file "$RUNNER_TEMP/release/notes.md" "${flags[@]}" "$RUNNER_TEMP/release/"*
