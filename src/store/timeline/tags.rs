@@ -1,7 +1,7 @@
 //! Ordered postings for single-letter NIP-01 tags.
-use super::{Filter, VerifiedEvent, page, replacement_rank};
+use super::{Filter, VerifiedEvent, author_page, page, replacement_rank};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 // Bound insertion and eviction work for large contact and relay lists.
 // The zero byte sorts before every single ASCII letter.
@@ -142,15 +142,7 @@ impl Index {
     if authors.len() == 1 {
       return None;
     }
-    // Spend at most one tag candidate per requested author. If a popular
-    // tag still hasn't filled the page, restart from the author ranges.
-    let selected: HashSet<_> = authors.iter().map(String::as_str).collect();
-    let candidates = rows
-      .by_ref()
-      .take(authors.len())
-      .filter(|row| selected.contains(row.as_event().pubkey.as_str()));
-    let found = page(candidates, filter, limit);
-    (found.len() == limit || rows.next().is_none()).then_some(found)
+    author_page(rows, authors, filter, limit)
   }
 }
 
