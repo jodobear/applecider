@@ -26,7 +26,7 @@ The [Lean model](../proofs/lean/README.md) selects the newest timestamp, then th
 
 To reproduce the checks, follow the [setup instructions](../proofs/lean/README.md#run) and run `proofs/lean/check --rust-negative` from the repo root. Expect 14 audited claims, 16 signed event pairs and 367 histories. The checks compare the model and Rust on those examples. They also reverse the tie-break separately in the model and a disposable Rust copy. Both reversals must fail and the restored Rust test must pass.
 
-The [advisory workflow](../.github/workflows/lean-pilot.yml) runs on pull requests. Promotion still needs a maintainer and evidence from a real refactor. The original pilot budget was five engineering days for setup and the comparator. Stop extraction if the tool needs a public API change or an assumption that already asserts the desired result.
+The [advisory workflow](../.github/workflows/lean-pilot.yml) runs on manual dispatch. Promotion still needs a maintainer and evidence from a real refactor. The original pilot budget was five engineering days for setup and the comparator. Stop extraction if the tool needs a public API change or an assumption that already asserts the desired result.
 
 [Client ingestion](../src/client.rs) filters and verifies candidates. [Store insertion](../src/store.rs) controls admission. [ProfileSlot::offer](../src/profile.rs) checks the slot key, then calls [candidate_wins](../src/event/mod.rs). Start at the comparator.
 
