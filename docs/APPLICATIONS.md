@@ -46,7 +46,7 @@ Use a local scripted relay, virtual time and two competing executors. Also crash
 
 ### Independent consumers
 
-Koodu maintains its own roadmap, acceptance tests, release decisions and SDK pin. Applecider owns reusable SDK behavior. Keep application-specific policy and UI dependencies in the consumer. The SDK's [scoped cache guidance](CONCURRENT-READS.md#restricted-reads-and-the-shared-cache) applies to any host.
+Koodu (`koodu` in Cargo) is a native Linux runtime under development for signed web napplets. It uses Applecider's public SDK and owns its roadmap, acceptance tests, releases and SDK pin. Applecider owns reusable SDK behavior. Keep application-specific policy and UI dependencies in the consumer. The SDK's [scoped cache guidance](CONCURRENT-READS.md#restricted-reads-and-the-shared-cache) applies to any host.
 
 When a change needs action in the other repository, either team may open **one issue where the fix belongs**. Search first. Use [Applecider issues](https://github.com/jodobear/rustic-applesauce/issues) for public SDK defects or missing operations and Koodu's issue tracker for application changes. Share only a minimal, sanitized reproducer, exact revisions, expected and actual effects, a working control and what this blocks. Never copy private traces or private repository details into a public issue. Use a private channel for sensitive reports.
 
