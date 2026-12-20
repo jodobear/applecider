@@ -26,6 +26,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 |---|---|---|
 | core, collapse repeated relay path slashes | Ported | [Identity tests](../src/relay/identity.rs) preserve this [normalization rule](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/url.ts#L229-L251). |
 | core, store and reactive models | Partial | [Local snapshots and watches](CONCURRENT-READS.md#available-now) cover profiles and bounded timelines. [Insert and parsed profile replays](../tests/behavior_reference/core.rs) exercise independent consumers and stopping callbacks. Insert reports carry IDs and commit details. General model composition remains open. |
+| core, profile relay sightings | Deviated | [Discovery across retained profiles](#1-profile-identity-and-sightings) leaves the winning ID’s own sightings intact. |
 | core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
 | core, unsigned profile draft | Ported | [Profile content](../src/profile.rs) edits fields and builds a kind-0 draft at a caller-supplied time. [Draft replay](../tests/behavior_reference/core.rs) checks fields, kind, tags and timestamp. |
 | core, general event factory and common, other typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
@@ -61,7 +62,17 @@ Historical scripted peer answered REQ before initiating operation polled its rec
 
 Relays R1 and R2 supplied profile X. R3 supplied a newer profile Y. Under [decision 31](DECISIONS.md#profiles-and-store), `seen_on(Y.id)` contains only R3. Replaying X changes no sightings for Y. The [store regression](../src/store.rs) and [arrival-order test](../tests/store_convergence.rs) check per-ID sightings while the events remain stored.
 
-To find candidates for a refresh, iterate `EventStore::profiles_of(pubkey)` and union the relays from `seen_on` for each retained ID. While both versions remain, this gives R1, R2 and R3. Local imports add no relay. Eviction removes that event's sightings. Candidates carry no guarantee of current availability. Decision 22 still requires application network policy before contact.
+To find candidates for a refresh, iterate `EventStore::profiles_of(pubkey)` and union the relays from `seen_on` for each retained ID. While both versions remain, this gives R1, R2 and R3. Local imports add no relay. Eviction removes that event's sightings. An empty set means no retained sightings for this author. It says nothing about other relay copies. Candidates carry no guarantee of current availability. Decision 22 still requires application network policy before contact.
+
+The [public API test](../tests/store_convergence.rs) exercises this local query in both arrival orders, including duplicates, an unrelated author, a note and eviction.
+
+```rust
+let candidates: std::collections::BTreeSet<_> = store
+    .profiles_of(pubkey)
+    .flat_map(|profile| store.seen_on(&profile.as_event().id))
+    .flatten()
+    .collect();
+```
 
 The pinned TypeScript store [copies relay sightings](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/event-store/event-store.ts#L293-L317) onto the winner when it rejects an older profile with `keepOldVersions` disabled. [Upstream's metadata change](https://github.com/hzrd149/applesauce/commit/200d9a857eeb6049103c9b8bdf702e3f9e5d9ecb) explicitly retained that behavior. Applecider keeps discovery separate so callers can tell which relay actually sent each version.
 

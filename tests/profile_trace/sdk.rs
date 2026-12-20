@@ -592,3 +592,70 @@ async fn measure_live_timeline() {
     latency[63]
   );
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_insert_reader_recovers_current_rows_but_cannot_reconstruct_evicted_history() {
+  bounded_trace(async {
+    let (pool, mut remotes, _driver) = relays(&[R1]);
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(2).unwrap());
+    store.set_change_capacity(1).unwrap();
+    let (client, driver) = Client::open(store, Capacity::new(4).unwrap(), || NOW);
+    let owner = tokio::spawn(driver);
+    let size = Capacity::new(2).unwrap();
+    let mut slow = client.watch_inserts().await.unwrap();
+    let mut latest = client.observe(Filter::default(), size);
+    let start = latest.next().await.unwrap().unwrap().revision;
+    assert_eq!(start, 0);
+    let mut fast = client.watch_inserts().await.unwrap();
+    let live = client.follow(&pool[0], Filter::default()).await.unwrap();
+    let peer = &mut remotes[0];
+    peer.accept().await;
+    for row in [OLD_41, BOB_50, fixtures::NOTE_60] {
+      peer.send(event(row));
+      assert_eq!(fast.next().await.unwrap().unwrap().id, id(row));
+    }
+    let Some(Err(StreamError::Lagged { missed })) = slow.next().await else {
+      panic!("expected explicit insert lag");
+    };
+    assert_eq!(missed, 2);
+    // This trace starts before any changes and has no sighting-only commits.
+    // Record missing revisions independently of the view's recovery watermark.
+    let mut audit = vec![Err(start + 1..=start + missed)];
+    let current = latest.next().await.unwrap().unwrap();
+    assert_eq!(current.revision, 3);
+    let ids = |page: &applecider::store::Timeline| {
+      page
+        .events
+        .iter()
+        .map(|v| v.as_event().id.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&current), [id(fixtures::NOTE_60), id(BOB_50)]);
+    let recovery = client.timeline(&Filter::default(), size).await.unwrap();
+    assert_eq!(ids(&recovery), ids(&current));
+    let tail = slow.next().await.unwrap().unwrap();
+    assert_eq!(tail.revision, recovery.revision);
+    audit.push(Ok((tail.revision, tail.id)));
+    assert!(!ids(&recovery).contains(&id(OLD_41)));
+    peer.send(event(LOW_42));
+    let resumed = slow.next().await.unwrap().unwrap();
+    assert_eq!(resumed.revision, recovery.revision + 1);
+    audit.push(Ok((resumed.revision, resumed.id)));
+    let next = latest.next().await.unwrap().unwrap();
+    assert_eq!(next.revision, 4);
+    assert_eq!(ids(&next), [id(fixtures::NOTE_60), id(LOW_42)]);
+    assert_eq!(
+      audit,
+      [
+        Err(1..=2),
+        Ok((3, id(fixtures::NOTE_60))),
+        Ok((4, id(LOW_42)))
+      ]
+    );
+    assert!(peer.reqs.try_recv().is_err());
+    drop(live);
+    client.shutdown();
+    assert_eq!(owner.await.unwrap().revision(), resumed.revision);
+  })
+  .await
+}
