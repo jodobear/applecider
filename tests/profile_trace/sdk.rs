@@ -592,3 +592,56 @@ async fn measure_live_timeline() {
     latency[63]
   );
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_insert_reader_recovers_current_rows_but_cannot_reconstruct_evicted_history() {
+  bounded_trace(async {
+    let (pool, mut remotes, _driver) = relays(&[R1]);
+    let mut store = EventStore::new().with_event_capacity(Capacity::new(2).unwrap());
+    store.set_change_capacity(1).unwrap();
+    let (client, driver) = Client::open(store, Capacity::new(4).unwrap(), || NOW);
+    let owner = tokio::spawn(driver);
+    let size = Capacity::new(2).unwrap();
+    let mut latest = client.observe(Filter::default(), size);
+    assert_eq!(latest.next().await.unwrap().unwrap().revision, 0);
+    let mut slow = client.watch_inserts().await.unwrap();
+    let mut fast = client.watch_inserts().await.unwrap();
+    let live = client.follow(&pool[0], Filter::default()).await.unwrap();
+    let peer = &mut remotes[0];
+    peer.accept().await;
+    for row in [OLD_41, BOB_50, fixtures::NOTE_60] {
+      peer.send(event(row));
+      assert_eq!(fast.next().await.unwrap().unwrap().id, id(row));
+    }
+    assert!(matches!(
+      slow.next().await,
+      Some(Err(StreamError::Lagged { missed: 2 }))
+    ));
+    let current = latest.next().await.unwrap().unwrap();
+    assert_eq!(current.revision, 3);
+    let ids = |page: &applecider::store::Timeline| {
+      page
+        .events
+        .iter()
+        .map(|v| v.as_event().id.clone())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&current), [id(fixtures::NOTE_60), id(BOB_50)]);
+    let recovery = client.timeline(&Filter::default(), size).await.unwrap();
+    assert_eq!(ids(&recovery), ids(&current));
+    assert_eq!(
+      slow.next().await.unwrap().unwrap().revision,
+      recovery.revision
+    );
+    assert!(!ids(&recovery).contains(&id(OLD_41)));
+    peer.send(event(LOW_42));
+    let resumed = slow.next().await.unwrap().unwrap();
+    assert_eq!(resumed.revision, recovery.revision + 1);
+    assert_eq!(resumed.id, id(LOW_42));
+    assert!(peer.reqs.try_recv().is_err());
+    drop(live);
+    client.shutdown();
+    assert_eq!(owner.await.unwrap().revision(), resumed.revision);
+  })
+  .await
+}
