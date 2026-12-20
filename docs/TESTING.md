@@ -87,7 +87,7 @@ For a port, replacement or host change, pick the applicable cases below. Compare
 
 ## Downstream replay
 
-Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. Timeline, CLI, development relay and Uzel each provide a replay suite. The application owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
+Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. For independent consumers such as Koodu, coordinate with the maintainer through [one issue or PR](APPLICATIONS.md#independent-consumers). Koodu maintains its own `dev/check-sdk` and version checks. Use its documented commands separately from the three-app helper below. Each consumer owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
 
 Use the application's documented checks and `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA`. Verify Cargo selected the candidate, keep the app pin intact and fail empty selections. Record both revisions, counts, failures and skipped cases. Publish only non-sensitive summaries. A missing run stays unverified. For a planned break, preserve the before result and replay the reviewed caller migration against the candidate.
 

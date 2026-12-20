@@ -4,7 +4,7 @@
 |---|---|
 | Library and SDK responsibilities, first applications, success criteria | [Product](PRODUCT.md) |
 | Existing client, limits, runtime boundaries, proposed call patterns | [Architecture](ARCHITECTURE.md) |
-| First applications, Oozel host contract, scheduled delivery, resource limits | [Application architecture and experiments](APPLICATIONS.md) |
+| First applications, independent consumers, scheduled delivery, resource limits | [Application architecture and experiments](APPLICATIONS.md) |
 | Driver ownership, feed snapshots, paging and cache permissions | [Concurrent reads](CONCURRENT-READS.md) |
 | Phases D through I, closure evidence, local next-task command | [Application roadmap](ROADMAP.md) |
 | Historical TS comparisons, local probes and performance measurements | [Read experiments](READ-EXPERIMENTS.md) |

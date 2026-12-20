@@ -2,7 +2,7 @@
 
 Direction, not shipped app support. [Product](PRODUCT.md), [application cases](APPLICATIONS.md) and [read experiments](READ-EXPERIMENTS.md) own behavior and boundaries.
 
-[backlog.json](backlog.json) owns task IDs, dependencies, ownership and closure evidence. Array order breaks ties. D1, D2 and D3 have no dependencies and disjoint ownership. E waits for all three. E5 follows E. F and H become independently eligible after E5; G requires F, I requires H. Selection grants no permission; future features remain paused until direction after E5 report. Independent tasks may run concurrently in separate checkouts. Ownership uses repository-prefixed relative paths; directory prefixes overlap descendants. Components allow ASCII letters, digits, `_`, `-` and `.`; `.` and `..` components, empty components and repeated slashes fail validation. One trailing slash marks a directory. `repo/path` and `repo/path/` share ownership and cannot appear twice in one task. Paths are case-sensitive. These are declared scopes, not filesystem enforcement. Expand scope before editing outside it. Shared library fixes need their own scoped task and regression.
+[backlog.json](backlog.json) owns task IDs, dependencies, ownership and closure evidence. Array order breaks ties. D1, D2 and D3 have no dependencies and disjoint ownership. E waits for all three. E5 follows E. F and I become independently eligible after E5. G requires F. Selection grants no permission; future features remain paused until direction after E5 report. Independent tasks may run concurrently in separate checkouts. Ownership uses repository-prefixed relative paths; directory prefixes overlap descendants. Components allow ASCII letters, digits, `_`, `-` and `.`; `.` and `..` components, empty components and repeated slashes fail validation. One trailing slash marks a directory. `repo/path` and `repo/path/` share ownership and cannot appear twice in one task. Paths are case-sensitive. These are declared scopes, not filesystem enforcement. Expand scope before editing outside it. Shared library fixes need their own scoped task and regression.
 
 | Task | Caller outcome | Closure evidence |
 |---|---|---|
@@ -13,26 +13,23 @@ Direction, not shipped app support. [Product](PRODUCT.md), [application cases](A
 | E5 | Executable application acceptance and pinned parity, [#90](https://github.com/jodobear/rustic-applesauce/issues/90) | [Behavior command](TESTING.md#executable-behavior), independent acceptance/drift checks, visible deviations/gaps, selector ordering and safe recovery; reviewed integrated evidence report before resuming F |
 | F | Scripts and agents use nak-style CLI | Machine-readable results, help and exit codes, deterministic dev relay, finite/live reads, publication rejection versus unknown, offline replay. CLI and dev relay in separate repos |
 | G | Host executes durable authorized scheduled publication | Exact signed event or distinct sign-later mode, explicit destinations/deadline policy, exclusive claims, durable attempt before send, permission recheck. Crash before send and after acceptance, mixed destination outcomes, unknown requires explicit retry authorization |
-| H | Two headless Uzel grants stay isolated | Separate scoped handles, R1/R2 cache and diagnostic isolation, revoke in flight, discard queued/late old-grant delivery, reopen, sibling continues, eviction/rank-history cases. Separate Uzel repo |
-| I | Ghostty TUI and Debian/KDE Uzel host use public SDK | TUI in E's timeline repo; Uzel native-host work in H's Uzel repo. Preserve feed while closing thread, host suspend/reconnect/close, target build plus runtime evidence. Advertise only exercised capabilities |
+| I | Ghostty TUI in the Timeline repository | Build for the target. Observe feed continuity across thread close and reconnect, then restore the terminal. Document only exercised platforms. |
 
-## Oozel delivery order
+## Next Applecider work
 
-Oozel is the working name for Uzel. Retain the selector IDs and `uzel/` ownership. Use the [caller contract](APPLICATIONS.md#headless-uzel) when evaluating SDK changes. Preserve the H and I evidence requirements above. Check existing results before scheduling more work.
+Use the selector for prerequisite evidence. Check merged work before assigning a task. The list below guides planning and grants no implementation authority.
 
-In the Oozel checkout, start with `docs/DELIVERY.md` and its linked replay inventory. For each H and I requirement, record which layer ran, what the observer saw and what remains untested. A checker rejecting a fabricated trace proves the checker works. Only an observed run can establish host behavior.
+1. Validate a reachable SDK candidate in the CLI, Timeline and development relay. Reuse [paired replay](TESTING.md#downstream-replay), then check the actual Git pins, lockfiles and active documentation in separate consumer changes. Preserve historical measurement revisions.
+2. Reconcile [ingestion #16](https://github.com/jodobear/rustic-applesauce/issues/16), [relay follow-ups #27](https://github.com/jodobear/rustic-applesauce/issues/27) and [discovery #50](https://github.com/jodobear/rustic-applesauce/issues/50) against current tests. Verify the dependency update window in #16. Check the existing [backfill](../tests/relay_replies/backfill.rs) and [group lag](../tests/pool_group.rs) cases before adding work. For #50 start with a caller using retained profile versions. Keep relay candidates separate from sightings of the winning event.
+3. Exercise ordered delivery under slow readers. Compare a latest-view consumer with an ordered consumer. Require explicit lag, recovery from a bounded snapshot and a visible unresolved interval when history is unavailable. Never infer missing event counts from skipped snapshots.
+4. Replay a real external signing adapter against cancellation, competing jobs and process restart. Observe child cleanup, sibling progress and no automatic retry of uncertain writes. Keep public CLI networking a separate policy decision.
+5. Reassess SDK usability with a fresh consumer and reproduce remaining live-feed measurement gaps before optimizing. Prepare a new [candidate](RELEASING.md) only for a reviewed revision. Publication needs separate authority.
 
-| Gate | Evidence to preserve | Next observation |
-|---|---|---|
-| H, restricted reads | Separate sources, cached profiles, diagnostics and rank history. Reopen a revoked grant with no inherited state. | Expire A during a signed burst with queued input and a held result. Reject both even after fresh approval. B must retain its own state and make progress. Distinguish approval expiry from a read timeout. |
-| H, retention | Keep the single-author refusal and eviction cases. | Check eviction and forgotten ranks across authors separately. The [SDK profile control](APPLICATIONS.md#headless-uzel) cannot establish host behavior after a drop. |
-| I, desktop | Keep the scripted Qt panels as a lifecycle baseline. Exercise Ghostty feed continuity independently. | On Debian/KDE Wayland, observe expiry, suspend, reconnect and close under load. Verify the visible decision, sibling progress and child cleanup. Distinguish a host suspend command from OS sleep. Record other compositors separately. |
+## Independent consumers
 
-After those host checks, the application plan continues outside the current selector. These steps add no release claim or authorization to resume paused work.
+Applecider owns library and SDK behavior. [Consumer feedback](APPLICATIONS.md#independent-consumers) can trigger an SDK regression or a paired replay. Each independent project schedules its own work.
 
-1. **Web trial.** Freeze the pinned launch cases before choosing an engine. Start with a signed kind-35129 manifest and one local HTML artifact requiring no domains. A changed byte must prevent execution. Require independent evidence for source and port binding, denied I/O, isolated browser state and cleanup. If no engine qualifies, keep the scripted host.
-2. **Developer workflow.** Run an existing compatible build unchanged. Show its identity and available domains in trusted native controls. Retire the old document before verifying a reload. A failed reload leaves no live grant. Check close and clean reopen. Compare only shared behavior with the selected Paja mode. Test optional shell readiness separately.
-3. **Host read.** Exercise an approved profile read against a controlled relay and refuse an unapproved destination before I/O. This does not expose a web domain. Add domains individually as callers require them. Defer a service until a detached client needs one and execution placement, authentication and disconnect policy have independent tests.
+For selector state from before the split, follow [state recovery](#restart-and-state-recovery). Archive the former H records without transferring completion credit. Revalidate E5 and its dependents F, G and I. Only Timeline evidence applies to I. The old grant and combined desktop inventory entries are retired. Use `required-timeline-lifecycle` for terminal checks. Historical behavior phases, including the readonly signer fixture, do not allocate work.
 
 ## Behavioral and measurement gates
 

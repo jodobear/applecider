@@ -30,7 +30,7 @@ In an early experiment, opening and dropping 10,000 watches left 10,000 idle ent
 
 Event limits cannot bound active views. Hosts must bound concurrent readers; measure registration latency and retained bytes after bursts.
 
-## Two more application tests
+## Application responsibilities
 
 ### Scheduled CLI publication
 
@@ -44,25 +44,13 @@ Reuse verification/publication operations; extend SDK coordination for callers p
 
 Use a local scripted relay, virtual time and two competing executors. Also crash before send, revoke a queued grant and take the signer offline. Compare [NMP's durable attempt handling](https://github.com/pablof7z/nmp/blob/2b471610824460aadc8a734f0f8d061ebea6d94a/crates/nmp-engine/src/outbox/mod.rs#L46-L103). Keep the development relay a test tool.
 
-### Headless Uzel
+### Independent consumers
 
-Oozel is the working name for Uzel. The first product goal is to let a developer open one signed web napplet locally, inspect requested and available capabilities, reload a changed build and observe cleanup. Keep the original artifact intact. Use [Paja](https://github.com/kehto/web/blob/cce65053597a0145130761c2a3689e3a4649d55d/packages/paja/README.md) for workflow comparisons. Record the mode and version. Paja's development settings do not define Oozel permissions.
+Koodu maintains its own roadmap, acceptance tests, release decisions and SDK pin. Applecider owns reusable SDK behavior. Keep application-specific policy and UI dependencies in the consumer. The SDK's [scoped cache guidance](CONCURRENT-READS.md#restricted-reads-and-the-shared-cache) applies to any host.
 
-The display-independent Rust core issues scoped handles. The planned trusted adapter binds a verified build to its document and message port. Only native controls may collect approval. The [web draft](https://github.com/nostr-protocol/nips/blob/c56ab13d448b9995db58885813e9901569a96218/5D.md) defines the launch and transport target. [NAP domains](https://github.com/napplet/naps/blob/005a70fd3e3f80f8221219c298c3a74170735b82/README.md) describe available services. Declarations and readiness grant no authority. Reject missing required domains before execution. Omit unavailable optional ones.
+When a change needs action in the other repository, either team may open **one issue where the fix belongs**. Search first. Use [Applecider issues](https://github.com/jodobear/rustic-applesauce/issues) for public SDK defects or missing operations and Koodu's issue tracker for application changes. Share only a minimal, sanitized reproducer, exact revisions, expected and actual effects, a working control and what this blocks. Never copy private traces or private repository details into a public issue. Use a private channel for sensitive reports.
 
-For the [planned web trial](ROADMAP.md#oozel-delivery-order), bind the publisher, manifest and exact artifact to a fresh document generation. Check the grant at admission, cache commit and delivery. Invalidate it before cancelling work on expiry, revocation or suspension. Discard late prompt decisions and callbacks. A read timeout can leave cached data visible only while the grant remains valid.
-
-Applecider verifies events, tracks provenance and rank, and provides cancellable relay operations. Start with a separate store per restricted grant. Never expose a raw store, pool, signer or native command interface to a napplet.
-
-Test two napplets requesting Alice. A may read R1. B may read R2. R1 returns a newer profile. R2 stays silent. Under a source-restricted read policy, B must see neither A's cached result nor R1 metadata. A network-only restriction has different semantics. Require the host to specify which applies. A global current winner cannot answer both scoped queries. Keep restricted stores separate until [scoped eviction](READ-EXPERIMENTS.md#scoped-reads) works across distinct permission sets.
-
-Revoke A while a response is in flight. Invalidate A's handle and queued deliveries. Reopening under a new grant must reject late replies from the old grant. B keeps running. Share work only after proving equivalent permissions, filters, endpoints and lifecycle. Test these rules independently of any desktop UI.
-
-Run `dev/check profile_trace profile_eose_distinguishes_refusal_from_retention` for the [scripted SDK control](../tests/profile_trace/sdk.rs). Both requests receive the same signed kind-0 profile and EOSE. A full store with a pinned profile reports one drop, an unchanged revision and no matching row. With space, the same request retains the profile and its source.
-
-For the host exercise, observe the authorized request at a controlled relay and denial before I/O at a second destination. Distinguish partial results, timeout and history loss. Stop the request and observe driver cleanup. If the host stops on loss, keep the SDK's later EOSE observation separate. A profile read alone cannot advertise the [relay domain](https://github.com/napplet/naps/blob/9f30b3505335a52c574ff570576687d6467021ff/naps/NAP-RELAY.md), which also covers publication and protected content.
-
-If a public operation cannot enforce these limits, preserve the failing input and nearest success. Fix the owning SDK behavior separately and run [downstream replay](TESTING.md#downstream-replay) against the pin and candidate. Use the host's own `dev/check-sdk` and verify the executable and trace identities independently. Keep browser, UI and remote control dependencies in the application.
+Link the fixing PR. For an affected consumer, request [paired replay](TESTING.md#downstream-replay) at a specific candidate commit. Return the verdict on the same issue or PR. Close after the owner verifies the fix. The consumer decides when to adopt a reachable commit and checks its normal locked build separately. Open a linked issue only for independently actionable work. No mirrored backlog, recurring status posts or coordination on unrelated changes.
 
 ## Packaging evidence
 

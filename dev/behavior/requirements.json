@@ -205,18 +205,11 @@
     "next": "On Linux run dev/check-g4-suite and CLI_UNDER_TEST=/absolute/path/to/applecider-cli python3 -B dev/test-schedule-host.py. Check permission before dispatch and signed reply, no signing or relay contact after preflight denial, and no automatic resend after uncertain delivery."
   },
   {
-    "id": "required-grant-isolation",
-    "phase": "H",
-    "behavior": "Two grants isolate cache, queued delivery, diagnostics and revocation.",
-    "kind": "external",
-    "next": "Run the headless host tests for distinct diagnostics, refusal and eviction. Replay revoke/reopen, conflicting ranks and lifecycle with queued and late work, fresh rank history and sibling progress."
-  },
-  {
-    "id": "required-host-lifecycle",
+    "id": "required-timeline-lifecycle",
     "phase": "I",
-    "behavior": "Closing a TUI thread preserves the feed. Native host handles suspend, reconnect and close within grant boundaries.",
+    "behavior": "Closing a TUI thread preserves the feed.",
     "kind": "external",
-    "next": "Run the terminal and reconnect PTY suites. In Ghostty check thread close, feed continuity, reconnect and terminal restoration. Run the seven Qt host trials on isolated Debian/KDE with the paired backend. Check grant suspension, fresh approval, sibling progress and clean shutdown. OS sleep remains untested."
+    "next": "Run the terminal and reconnect PTY suites. In Ghostty check thread close, feed continuity, reconnect and terminal restoration."
   },
   {
     "id": "excluded-react-hooks",
