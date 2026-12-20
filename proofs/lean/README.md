@@ -43,7 +43,7 @@ export PATH="$PWD/lean-4.19.0-linux/bin:$PATH"
 ```
 
 Checksum records fetched release artifact; no separate signature verification claim.
-[Advisory workflow](../../.github/workflows/lean-pilot.yml) runs advisory checks on every PR, no path filter.
+[Advisory workflow](../../.github/workflows/lean-pilot.yml) runs on manual dispatch. Use the local command above for PR review.
 CI execution untested locally; local commands cover job payload. Warm target five minutes
 remains maintenance goal, not guarantee. Consumer builds require no Lean; Cargo package
 already excludes `proofs` through explicit include list.

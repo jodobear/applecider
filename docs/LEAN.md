@@ -64,7 +64,7 @@ In the [extraction trial](../proofs/lean/extraction.md), Charon translated all t
 
 ### Decide when CI should block
 
-- Start with an advisory job on every PR. Regenerate and build all indexed theorems with Lake. Fail the job on missing declarations or empty coverage. Narrow triggers only when transitive inputs are tracked.
+- Keep the pilot advisory. Run the [local checks](../proofs/lean/README.md#run) for PR review. Regenerate and build all indexed theorems with Lake. Fail the job on missing declarations or empty coverage. Keep full coverage until transitive inputs are tracked.
 - [Audit transitive axioms](https://lean-lang.org/doc/reference/latest/Axioms/) with `#print axioms` for each claim. Allow only `propext`, `Classical.choice` and `Quot.sound` for required proofs. Reject `sorryAx`, unchecked claims and unreviewed external models.
 - Record source revision, tool versions, assumptions, cold and warm timings and repair effort. Target five minutes on warm CI. These timings measure proof cost. Performance claims about Rust still need the caller's [release workload](TESTING.md#which-tool-for-which-question).
 - Promote a claim only after a clean build, rejection of the deliberate bug and one real refactor within the agreed maintenance budget. Name a maintainer and add the adopted check to Contributing. Defer expansion if upkeep outweighs the failures caught.
