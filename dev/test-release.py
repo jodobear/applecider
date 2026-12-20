@@ -5,16 +5,19 @@ import hashlib
 import tarfile
 import json
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('release', Path(__file__).resolve().with_name('release.py'))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+PACKAGE = tomllib.loads((Path(spec.origin).parent.parent / 'Cargo.toml').read_text())['package']['name']
 
 
 class ReleaseTests(unittest.TestCase):
@@ -93,7 +96,7 @@ class PreparationTests(unittest.TestCase):
         self.previous = Path.cwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, self.previous)
-        self.package = 'applecider' if 'rustic-applesauce' in str(Path(spec.origin).resolve()) else 'applecider-cli'
+        self.package = PACKAGE
         self.host = 'x86_64-unknown-linux-gnu'
         self.commands = []
         (self.root / 'Cargo.toml').write_text(
@@ -204,7 +207,7 @@ class CargoPreparationTests(unittest.TestCase):
     """Run the CLI against tiny committed crates, local Git SDK, and real Cargo."""
     def test_real_cargo_preparation_and_preflight(self):
         helper = Path(spec.origin).resolve()
-        library = 'rustic-applesauce' in str(helper)
+        library = PACKAGE == 'applecider'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sdk = root / 'sdk'
@@ -214,6 +217,9 @@ class CargoPreparationTests(unittest.TestCase):
             (sdk / 'src/lib.rs').write_text('#[derive(Default)] pub struct Store;\npub mod store { pub type EventStore = super::Store; }\npub mod sdk { pub struct WebSocketClient; }\n#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n')
             (sdk / '.gitignore').write_text('/target\n')
             (sdk / 'CHANGELOG.md').write_text('## [0.1.0]\nLocal fixture.\n')
+            if library:
+                (sdk / 'dev').mkdir()
+                shutil.copy(helper.with_name('consumer'), sdk / 'dev')
             env = dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1', CARGO_HOME=str(root / 'cargo-cache'))
             def run(*args, cwd=sdk):
                 result = subprocess.run(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -246,7 +252,19 @@ class CargoPreparationTests(unittest.TestCase):
                 digest, name = line.split('  ', 1)
                 self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), digest)
             if library:
-                self.assertTrue((output / 'applecider-0.1.0.crate').is_file())
+                with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
+                    stream.extractall(root / 'installed', filter='data')
+                crate = root / 'installed/applecider-0.1.0'
+                # Same package name, different source. Reject it even without a checkout.
+                check = subprocess.run([crate / 'dev/consumer', 'check', sdk], cwd=crate,
+                                       env=dict(env, TMPDIR=str(root)), capture_output=True, text=True)
+                self.assertNotEqual(check.returncode, 0)
+                self.assertIn('dependency differs', check.stderr)
+                evidence, = root.glob('applecider-consumer-check.*')
+                self.assertEqual((evidence / 'package-vcs.json').read_bytes(),
+                                 (crate / '.cargo_vcs_info.json').read_bytes())
+                self.assertFalse((evidence / 'revision').exists())
+                self.assertFalse((evidence / 'build-attempts').exists())
             else:
                 with tarfile.open(output / 'release-fixture-0.1.0-x86_64-unknown-linux-gnu.tar.gz') as stream:
                     stream.extractall(root / 'installed', filter='data')

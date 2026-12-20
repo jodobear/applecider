@@ -55,10 +55,16 @@ TASK
     project=$(realpath "${2:?consumer directory required}")
     log=$(mktemp -d "${TMPDIR:-/tmp}/applecider-consumer-check.XXXXXXXX")
     echo "Evidence $log"
-    git -C "$root" rev-parse HEAD > "$log/revision"
-    git -C "$root" diff HEAD > "$log/checkout.patch"
-    git -C "$root" status --short > "$log/status"
     echo 'Source repairs and prior compile attempts unknown.' > "$log/limits"
+    if [[ ! -e "$root/.git" && -f "$root/.cargo_vcs_info.json" ]]; then
+      # An unpacked crate can sit inside an unrelated Git checkout.
+      cp "$root/.cargo_vcs_info.json" "$log/package-vcs.json"
+      echo 'Packaged evaluator. Archive revision and local edits unverified.' >> "$log/limits"
+    else
+      git -C "$root" rev-parse HEAD > "$log/revision"
+      git -C "$root" diff HEAD > "$log/checkout.patch"
+      git -C "$root" status --short > "$log/status"
+    fi
     echo 'not run' > "$log/evaluator"
     # The evaluator executes a native binary. Pin both resolution and build
     # to its host, even when project config names a cross-compilation target.
