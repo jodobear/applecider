@@ -44,7 +44,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | sqlite, persistent event store | Partial | [Unix checkpoints](ARCHITECTURE.md#local-restart-checkpoints) restore retained events and rank history from a trusted local file. SQLite and automatic persistence remain deferred. |
 | wallet and wallet-connect, payments | Deferred | Outside first applications. See lesson 46. |
 | extra, messaging | Deferred | Requires private delivery. |
-| extra, napplet hosting | Host responsibility | Hosts own permissions. See [cache isolation](CONCURRENT-READS.md#restricted-reads-and-the-shared-cache). |
+| extra, napplet hosting | Rejected | Hosts own permissions. See [cache isolation](CONCURRENT-READS.md#restricted-reads-and-the-shared-cache). |
 | extra, spam filters and external services | Unassessed | No selected application policy. |
 
 When touching a capability, check the pinned entry points, including callbacks and errors. Split rows where statuses differ. Link the fixture or explain the decision. On a pin change, compare the package list and touched exports again. The [roadmap](ROADMAP.md) sets priorities.
