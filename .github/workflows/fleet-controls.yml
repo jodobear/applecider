@@ -1,0 +1,49 @@
+name: Fleet controls
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Fleet worker
+        required: true
+        type: choice
+        options: [fleet-poi, fleet-sam]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-controls
+  cancel-in-progress: false
+
+jobs:
+  controls:
+    if: >-
+      github.repository == 'jodobear/applecider' &&
+      github.event.repository.private == false &&
+      github.actor == 'jodobear' &&
+      github.triggering_actor == 'jodobear' &&
+      github.ref == 'refs/heads/master' &&
+      (inputs.target == 'fleet-poi' || inputs.target == 'fleet-sam')
+    runs-on: ${{ inputs.target == 'fleet-poi' && 'fleet-poi' || 'fleet-sam' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check runner, revision and project controls
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "${TARGET#fleet-}-applecider" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          printf 'Testing %s on %s\n' "$GITHUB_SHA" "$RUNNER_NAME"
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 -B dev/test-downstream.py
+          python3 -B dev/test-next-task.py
+          python3 -B dev/test-release.py ReleaseTests PublishTests PreparationTests
+          git diff --exit-code
