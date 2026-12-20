@@ -307,6 +307,73 @@ where
 
   /// Admit one live operation. Admission does not imply connection or EOSE.
   /// Separate calls create independent operations. Clone the lease to share.
+  ///
+  /// # Keep a live feed open during a profile refresh
+  ///
+  /// Run both drivers as in the [module example](crate::sdk). Allow at least two
+  /// concurrent reads. Keep the [`Live`] lease after [`FetchEnd::Eose`].
+  /// EOSE ends the initial batch. Later notes can still arrive.
+  ///
+  /// ```no_run
+  /// use applecider::{Filter, client::RelayFetch, relay::WebSocketPool,
+  ///     sdk::WebSocketClient, streams::Capacity};
+  /// use futures_util::StreamExt;
+  /// use std::time::Duration;
+  ///
+  /// fn clean<E>(r: &RelayFetch<E>) -> bool {
+  ///     r.is_complete() && r.dropped == 0 && r.future_dated == 0 &&
+  ///         r.invalid == 0 && r.unmatched == 0 && r.undecodable == 0
+  /// }
+  ///
+  /// async fn read(client: &WebSocketClient, pool: &WebSocketPool, url: &str,
+  ///               author: String) -> Result<(), Box<dyn std::error::Error>> {
+  ///     let relay = pool.relay(url)?;
+  ///     let notes = Filter {
+  ///         authors: Some(vec![author.clone()]), kinds: Some(vec![1]), ..Filter::default()
+  ///     };
+  ///     let mut live = client.follow(&relay, notes.clone()).await?;
+  ///     let budget = Duration::from_secs(5);
+  ///     tokio::time::timeout(budget, async {
+  ///         while live.report().end.is_none() {
+  ///             live.changed().await?;
+  ///         }
+  ///         Ok::<_, applecider::sdk::ReadError>(())
+  ///     }).await??;
+  ///     if !clean(&live.report()) {
+  ///         return Err("initial feed interrupted or rejected frames".into());
+  ///     }
+  ///
+  ///     let mut feed = client.observe(notes, Capacity::new(50)?);
+  ///     let profile = Filter {
+  ///         authors: Some(vec![author]), kinds: Some(vec![0]), ..Filter::default()
+  ///     };
+  ///     let refresh = client.refresh(&relay, profile, budget);
+  ///     tokio::pin!(refresh);
+  ///     let report = loop {
+  ///         tokio::select! {
+  ///             biased;
+  ///             result = &mut refresh => break result?,
+  ///             page = feed.next() => {
+  ///                 let page = page.ok_or("feed ended")??;
+  ///                 println!("{} retained notes", page.events.len());
+  ///             }
+  ///         }
+  ///     };
+  ///     if !clean(&report) || !clean(&live.report()) {
+  ///         return Err("read interrupted or rejected frames".into());
+  ///     }
+  ///     println!("accepted {} profile frames", report.accepted);
+  ///     Ok(())
+  /// }
+  /// ```
+  ///
+  /// EOSE does not guarantee coverage. Check both reports for invalid or
+  /// refused events. Refresh can finish before the first snapshot. Dropping
+  /// the last lease cancels the follow. The caller still owns driver shutdown.
+  /// [`Self::observe`] can skip revisions. For ordered inserts and explicit
+  /// lag, register [`Self::watch_inserts`] before starting the follow. After
+  /// lag, register again before rebuilding the view from retained data.
+  /// Evicted events may need a separate authorized history request.
   pub async fn follow(
     &self,
     relay: &PooledRelay<S>,
