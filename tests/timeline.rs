@@ -210,6 +210,27 @@ fn merged_authors_and_exact_ids_match_scan_with_duplicates_and_exclusions() {
 }
 
 #[test]
+fn wide_author_page_fills_across_the_probe_boundary() {
+  let mut store = EventStore::new();
+  for row in [HIGH_42, BOB_50, NOTE_60, LOW_42, OLD_41] {
+    store.insert(verified(row), None, NOW);
+  }
+  // The first three include the wrong kind, an unselected author and
+  // just one eligible event. The other same-second event must still win.
+  let mut filter = Filter {
+    authors: Some(vec![ALICE.into(), ALICE.into(), ALICE[..8].into()]),
+    kinds: Some(vec![0]),
+    limit: Some(2),
+    ..Filter::default()
+  };
+  assert_eq!(ids(&store, &filter, 3), [id(LOW_42), id(HIGH_42)]);
+  filter.until = Some(42);
+  assert_eq!(ids(&store, &filter, 3), [id(LOW_42), id(HIGH_42)]);
+  filter.since = Some(43);
+  assert!(ids(&store, &filter, 3).is_empty());
+}
+
+#[test]
 fn recovery_traversal_and_index_agree_after_lag_and_eviction() {
   use applecider::relay::RelayIdentity;
   use applecider::streams::StreamError;
