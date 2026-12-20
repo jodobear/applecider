@@ -16,6 +16,19 @@ Direction, not shipped app support. [Product](PRODUCT.md), [application cases](A
 | H | Two headless Uzel grants stay isolated | Separate scoped handles, R1/R2 cache and diagnostic isolation, revoke in flight, discard queued/late old-grant delivery, reopen, sibling continues, eviction/rank-history cases. Separate Uzel repo |
 | I | Ghostty TUI and Debian/KDE Uzel host use public SDK | TUI in E's timeline repo; Uzel native-host work in H's Uzel repo. Preserve feed while closing thread, host suspend/reconnect/close, target build plus runtime evidence. Advertise only exercised capabilities |
 
+## Oozel delivery order
+
+Oozel is the working name for Uzel. Retain the selector IDs and `uzel/` ownership. Use the [caller contract](APPLICATIONS.md#headless-uzel) when evaluating SDK changes. Preserve the H and I evidence requirements above. Check existing results before scheduling more work.
+
+1. **H** exercises two grants without a display. Check both cache and network permissions, refusal, expiry, late callbacks and sibling progress. Distinguish synthetic checker controls from observed host execution.
+2. **I** verifies local native lifecycle on Debian/KDE. Exercise suspend, reconnect and close under load. Record target build, UI observations and process cleanup separately. Keep the Ghostty feed checks independent. Web compatibility needs separate evidence.
+
+After those host checks, the application plan continues outside the current selector. These steps add no release claim or authorization to resume paused work.
+
+1. Pin the web contracts and freeze positive and negative cases. Compare engines on the same signed build, denied I/O, stale document messages and cleanup. Require independent sandbox evidence before choosing the desktop stack.
+2. Run one compatible web napplet unchanged. Inspect capabilities, deny unsupported requests, reload with a fresh binding and close cleanly. Compare with Paja on shared behavior.
+3. Exercise a scoped SDK read against a controlled relay. Add domains individually as real callers require them. Defer a standalone daemon and remote clients until execution placement, authentication and disconnect policy have independent tests.
+
 ## Behavioral and measurement gates
 
 Use [executable behavior](TESTING.md#executable-behavior) for independent acceptance, pinned TS observations, intentional deviations, gap discovery and replay. Phase E.5 adds this permanent gate after E. Preserve delivered early F work and its prior milestones; it does not establish completion of remaining F acceptance. Report E5 integrated checks and independent review before any decision to resume F. Completing selector evidence alone grants no automatic resumption authority.
