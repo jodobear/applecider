@@ -93,6 +93,19 @@ Use the application's documented checks and `dev/check-sdk SDK_CHECKOUT FULL_SDK
 
 For a separate host or terminal driver, bind the executable to the tested source and SDK revision. Record which checks used each binary. A backend replay alone cannot establish window contents, keyboard interaction or process cleanup on a desktop.
 
+For CLI, Timeline or development relay, run [dev/downstream](../dev/downstream) from the SDK checkout root. Use Python 3.11+, Git, the app's toolchain, cached Cargo dependencies and loopback access. The CLI runner also requires a writable `$HOME/.cache/tmp`. Supply one trusted local app checkout, two reviewed full commit SHAs and a new private directory outside both checkouts.
+
+```sh
+dev/downstream "$APP_CHECKOUT" "$APP_SHA" "$SDK_SHA" "$OUT"
+python3 -B dev/test-downstream.py
+```
+
+The first command uses disposable local clones and ignores uncommitted edits. It checks the app's manifest and lock against its local SDK pin, then runs the committed `dev/check-sdk` twice with Cargo offline. The app runner archives the pin or candidate and checks Cargo's path selection. If the SDK version changes, the candidate replay needs a temporary app commit with the matching dependency and lock entry. Same-version replays use the original app commit.
+
+When the revision changes, inspect `pair.diff` after both runs pass. It updates only Cargo's SDK revision, source and version. Run `git apply --check "$OUT/pair.diff"` in the reviewed app checkout. Review `other_pin_files` in the summary for controls and active documentation that still name the old full SHA. Preserve historical references. Run the app's normal locked checks after applying any update. A replay alone cannot verify the final Git dependency or other dependency migrations.
+
+Keep `summary.json`, `baseline.log` and `candidate.log` private. Require exit zero and a passed pair. Missing runs stay unverified. Wrong identities, failed or empty Rust suites, changed suite counts and logs reaching 8 MiB fail the pair. Counts cover Rust test summaries only. Read the logs for skipped tests and separate host checks. Run other app acceptance checks separately. The second command tests the helper with temporary repositories offline.
+
 ## Concurrent reads
 
 Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.

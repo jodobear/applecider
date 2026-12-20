@@ -1,0 +1,179 @@
+"""Offline contract checks for dev/downstream. No Cargo or private sources."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().with_name("downstream")
+URL = "https://github.com/jodobear/rustic-applesauce"
+RUNNER = r"""#!/bin/sh
+set -eu
+test "$CARGO_NET_OFFLINE" = true
+test -z "$(git remote)"
+test -z "$(git -C "$1" remote)"
+test "$(git -C "$1" rev-parse HEAD)" = "$2"
+echo "CLI $(git rev-parse HEAD) SDK $2"
+grep -Fqx "version = \"$(git -C "$1" show "$2:version")\"" Cargo.lock
+echo 'test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.10s'
+"""
+
+
+def git(path, *args):
+    return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+
+def save(repo):
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+        "commit", "-q", "-m", "fixture")
+    return git(repo, "rev-parse", "HEAD")
+
+
+class Replay(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.app, self.sdk, self.out = root / "app", root / "sdk", root / "out"
+        for path in [self.app, self.sdk]:
+            path.mkdir()
+            git(path, "init", "-q", "--initial-branch=master")
+        self.pin = self.sdk_commit("0.1.0")
+        self.candidate = self.sdk_commit("0.1.0-alpha.1")
+        (self.app / "Cargo.toml").write_text(
+            '[package]\nname = "applecider-cli"\n[dependencies]\n'
+            f'applecider = {{ git = "{URL}", rev = "{self.pin}" }}\n')
+        (self.app / "Cargo.lock").write_text(
+            '[[package]]\nname = "applecider"\nversion = "0.1.0"\n'
+            f'source = "git+{URL}?rev={self.pin}#{self.pin}"\n'
+            '[[package]]\nname = "other"\nversion = "0.1.0"\n')
+        (self.app / "dev").mkdir()
+
+    def sdk_commit(self, version):
+        (self.sdk / "Cargo.toml").write_text(
+            f'[package]\nname = "applecider"\nversion = "{version}"\n')
+        (self.sdk / "version").write_text(version)
+        return save(self.sdk)
+
+    def check(self, runner=RUNNER, failure=None):
+        script = self.app / "dev/check-sdk"
+        script.write_text(runner)
+        script.chmod(0o755)
+        revision = save(self.app)
+        # Caller worktrees can have unrelated edits, even to the runner.
+        script.write_text("#!/bin/sh\nexit 99\n")
+        (self.sdk / "version").write_text("dirty")
+        before = [git(path, "diff") for path in [self.app, self.sdk]]
+        result = subprocess.run([TOOL, self.app, revision, self.candidate, self.out],
+                                cwd=self.sdk, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
+        if failure:
+            self.assertIn(failure, result.stderr)
+        self.assertEqual(before, [git(path, "diff") for path in [self.app, self.sdk]])
+        report = json.loads((self.out / "summary.json").read_text())
+        self.assertEqual(report["status"], "failed" if failure else "passed")
+        self.assertTrue(all(file.is_file() for file in self.out.iterdir()))
+        return report
+
+    def test_version_change_preserves_source_and_pairs_only_dependency(self):
+        report = self.check()
+        self.assertEqual(report["app"], report["baseline"]["app"])
+        self.assertEqual(report["baseline"]["sdk"], self.pin)
+        self.assertNotEqual(report["app"], report["candidate"]["app"])
+        self.assertEqual(report["candidate"]["sdk"], self.candidate)
+        self.assertEqual(report["candidate"]["suites"], [dict(passed=7, ignored=1, filtered=2)])
+        diff = (self.out / "pair.diff").read_text()
+        self.assertEqual(diff.count('+version = "0.1.0-alpha.1"'), 1)
+        self.assertEqual(diff.count(self.candidate), 3)
+
+    def test_same_version_replays_original_then_offers_dependency_patch(self):
+        (self.app / "history").write_text("measured at " + self.pin)
+        self.candidate = self.sdk_commit("0.1.0")
+        report = self.check()
+        self.assertEqual(report["candidate"]["app"], report["app"])
+        diff = (self.out / "pair.diff").read_text()
+        self.assertEqual(diff.count(self.candidate), 3)
+        self.assertNotIn("history", diff)
+        self.assertEqual(report["other_pin_files"], ["history"])
+        subprocess.run(["git", "apply", "--check", self.out / "pair.diff"], cwd=self.app, check=True)
+
+    def test_blank_context_still_applies(self):
+        with (self.app / "Cargo.toml").open("a") as manifest:
+            manifest.write("\n\n\n")
+        self.check()
+        subprocess.run(["git", "apply", "--check", self.out / "pair.diff"], cwd=self.app, check=True)
+
+    def test_identical_pin_needs_no_patch(self):
+        self.candidate = self.pin
+        self.check()
+        self.assertFalse((self.out / "pair.diff").exists())
+
+    def test_bad_lock_never_runs(self):
+        lock = self.app / "Cargo.lock"
+        lock.write_text(lock.read_text().replace("#" + self.pin, "#" + self.candidate))
+        report = self.check(failure="disagree")
+        self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_caller_output_paths_stay_private(self):
+        # The real headless runner writes timing samples to E2C_SAMPLE_PATH.
+        from unittest.mock import patch
+        sample = self.app / "sample"
+        sample.write_text("untouched")
+        with patch.dict(os.environ, PYTHONOPTIMIZE="1", E2C_SAMPLE_PATH=str(sample), SCHEDULE_TEST_ROOT=str(self.app)):
+            self.check(RUNNER + """
+if test -n "${E2C_SAMPLE_PATH:-}"; then echo overwritten > "$E2C_SAMPLE_PATH"; fi
+test -z "${SCHEDULE_TEST_ROOT:-}"
+test -z "${PYTHONOPTIMIZE:-}"
+""")
+        self.assertEqual(sample.read_text(), "untouched")
+
+    def test_wrong_identity(self):
+        self.check(RUNNER.replace('SDK $2', 'SDK wrong'), failure="identity")
+
+    def test_empty_selection_alongside_success(self):
+        self.check(RUNNER + RUNNER.splitlines()[-1].replace("7 passed", "0 passed"),
+                   failure="empty")
+
+    def test_missing_summary(self):
+        self.check(RUNNER.split("echo 'test")[0], failure="Missing")
+
+    def test_failed_candidate_keeps_baseline(self):
+        report = self.check(RUNNER + f'test "$2" = "{self.pin}" || exit 9\n',
+                            failure="exited 9")
+        self.assertEqual(report["baseline"]["status"], "passed")
+        self.assertEqual(report["candidate"]["exit"], 9)
+
+    def test_suite_drift(self):
+        self.check(RUNNER + f'test "$2" = "{self.pin}" || ' + RUNNER.splitlines()[-1],
+                   failure="counts changed")
+
+    def test_log_cap_drains_child_and_keeps_evidence(self):
+        runner = RUNNER + """python3 -c 'import sys; sys.stdout.write("x" * (9 << 20))'
+exit 37
+"""
+        report = self.check(runner, failure="log reached 8 MiB")
+        self.assertEqual(report["baseline"]["exit"], 37)
+        self.assertEqual((self.out / "baseline.log").stat().st_size, 8 << 20)
+
+    def test_external_lock_untouched(self):
+        lock = self.app / "Cargo.lock"
+        external = self.app.parent / "outside"
+        original = lock.read_bytes()
+        lock.rename(external)
+        lock.symlink_to(external)
+        self.check(failure="regular app file")
+        self.assertEqual(external.read_bytes(), original)
+
+    def test_checkout_drift(self):
+        self.check(RUNNER + "echo changed >> Cargo.lock\n", failure="changed app")
+
+
+if __name__ == "__main__":
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            del os.environ[key]
+    os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    unittest.main()

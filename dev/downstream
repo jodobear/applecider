@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Run one trusted app's dev/check-sdk against its pin and a reviewed local SDK commit."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import tomllib
+
+URL = "https://github.com/jodobear/rustic-applesauce"
+LABEL = {"applecider-cli": "CLI", "applecider-timeline": "Timeline",
+         "applecider-dev-relay": "Development relay"}
+RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
+                    r"0 measured; (\d+) filtered out;.*")
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+
+def commit(repo, sha):
+    if not re.fullmatch("[0-9a-f]{40}", sha) or git(repo, "cat-file", "-t", sha) != "commit":
+        raise ValueError("Expected a full local commit SHA")
+    return sha
+
+
+def clone(source, dest):
+    git(dest.parent, "clone", "--local", "--quiet", "--no-hardlinks", "--no-checkout", source, dest)
+    git(dest, "remote", "remove", "origin")
+
+
+def version(sdk, sha):
+    package = tomllib.loads(git(sdk, "show", commit(sdk, sha) + ":Cargo.toml"))["package"]
+    if package["name"] != "applecider":
+        raise ValueError("Expected Applecider SDK")
+    return package["version"]
+
+
+def source(sha):
+    return f"git+{URL}?rev={sha}#{sha}"
+
+
+def pairing(app, sdk):
+    manifest = tomllib.loads((app / "Cargo.toml").read_text())
+    spec = manifest["dependencies"]["applecider"]
+    pin = spec["rev"]
+    lock = tomllib.loads((app / "Cargo.lock").read_text())
+    entry, = [p for p in lock["package"] if p["name"] == "applecider"]
+    if (spec != {"git": URL, "rev": pin} or entry["source"] != source(pin)
+            or entry["version"] != version(sdk, pin)):
+        raise ValueError("SDK pin, lock and local SDK disagree")
+    return manifest["package"]["name"], pin, entry["version"]
+
+
+def adapt(app, pin, old, sha, new):
+    # The runner replaces the Git dependency with an archived path, retaining the
+    # locked version. Only a version change needs a disposable pairing commit.
+    for filename, before, after in (
+        ("Cargo.toml", f'rev = "{pin}"', f'rev = "{sha}"'),
+        ("Cargo.lock", f'name = "applecider"\nversion = "{old}"\nsource = "{source(pin)}"',
+                       f'name = "applecider"\nversion = "{new}"\nsource = "{source(sha)}"'),
+    ):
+        path = app / filename
+        original = path.read_text()
+        if original.count(before) != 1:
+            raise ValueError(f"Expected one SDK pin in {filename}")
+        path.write_text(original.replace(before, after))
+    git(app, "-c", "user.name=Replay", "-c", "user.email=replay@localhost",
+        "commit", "--quiet", "-m", "Replay SDK " + sha, "--", "Cargo.toml", "Cargo.lock")
+
+
+def run(work, app, sdk, name, sha, record, log):
+    head = git(app, "rev-parse", "HEAD")
+    git(sdk, "checkout", "--quiet", "--detach", sha)
+    record.update(app=head, sdk=sha, log=log.name, status="failed")
+    env = dict(os.environ, TMPDIR=str(work), RUNNER_TEMP=str(work),
+               CARGO_TARGET_DIR=str(work / log.stem), CARGO_NET_OFFLINE="true",
+               CARGO_TERM_COLOR="never", PYTHONDONTWRITEBYTECODE="1")
+    # Keep app-specific sample and schedule writes out of the caller's paths.
+    for key in ("E2C_SAMPLE_PATH", "SCHEDULE_TEST_ROOT", "PYTHONOPTIMIZE"):
+        env.pop(key, None)
+    limit = 8 * 1024 * 1024
+    with log.open("xb") as out, subprocess.Popen(
+        ["dev/check-sdk", sdk, sha], cwd=app, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    ) as proc:
+        # Drain even after hitting the cap so the runner can reap its children
+        # and clean up its private Cargo target before we remove the clones.
+        while chunk := proc.stdout.read(65536):
+            out.write(chunk[:limit - out.tell()])
+    record["exit"] = proc.returncode
+    if log.stat().st_size == limit:
+        raise ValueError(f"Runner log reached 8 MiB in {log.name}")
+    lines = log.read_text(errors="replace").splitlines()
+    summaries = [RESULT.fullmatch(line) for line in lines if line.startswith("test result:")]
+    record["suites"] = [dict(passed=int(m[1]), ignored=int(m[2]), filtered=int(m[3]))
+                        for m in summaries if m]
+    if proc.returncode:
+        raise ValueError(f"Runner exited {proc.returncode}, see {log.name}")
+    if not lines or lines[0] != f"{LABEL[name]} {head} SDK {sha}":
+        raise ValueError(f"Wrong runner identity in {log.name}")
+    if not summaries or any(not m or not int(m[1]) for m in summaries):
+        raise ValueError(f"Missing, empty or failed Rust suite in {log.name}")
+    for repo, expected in [(app, head), (sdk, sha)]:
+        if git(repo, "status", "--porcelain") or git(repo, "rev-parse", "HEAD") != expected:
+            raise ValueError(f"Runner changed {repo.name} checkout")
+    record["status"] = "passed"
+
+
+def replay(args, work, report):
+    app, sdk = work / "app", work / "sdk"
+    clone(args.app, app)
+    clone(Path.cwd(), sdk)
+    git(app, "checkout", "--quiet", "--detach", commit(app, args.app_sha))
+    for path in (app / "Cargo.toml", app / "Cargo.lock", app / "dev/check-sdk"):
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"Expected regular app file {path.name}")
+    name, pin, old = pairing(app, sdk)
+    new = version(sdk, args.sdk_sha)
+    report.update(package=name, pin=pin, pinned_version=old, candidate_version=new)
+    if name not in LABEL:
+        raise ValueError("Expected CLI, Timeline or development relay")
+    run(work, app, sdk, name, pin, report["baseline"], args.out / "baseline.log")
+    report["other_pin_files"] = [
+        path for path in git(app, "grep", "-lF", pin, "--").splitlines()
+        if path not in ("Cargo.toml", "Cargo.lock")
+    ]
+
+    def prepare_patch():
+        adapt(app, pin, old, args.sdk_sha, new)
+        if pairing(app, sdk) != (name, args.sdk_sha, new):
+            raise ValueError("Unexpected pairing commit")
+        # Preserve blank context lines and trailing spaces in the patch.
+        patch = subprocess.check_output(["git", "-C", app, "diff", "--full-index", args.app_sha, "HEAD"])
+        subprocess.run(["git", "-C", app, "apply", "--check", "--reverse"], input=patch, check=True)
+        (args.out / "pair.diff").write_bytes(patch)
+
+    if old != new:
+        prepare_patch()
+    run(work, app, sdk, name, args.sdk_sha, report["candidate"], args.out / "candidate.log")
+    if report["candidate"]["suites"] != report["baseline"]["suites"]:
+        raise ValueError("Rust suite counts changed between replays")
+    if old == new and pin != args.sdk_sha:
+        # Same-version replays exercise the original application commit.
+        prepare_patch()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", type=Path)
+    parser.add_argument("app_sha")
+    parser.add_argument("sdk_sha")
+    parser.add_argument("out", type=Path, help="new private evidence directory outside both checkouts")
+    args = parser.parse_args()
+    args.app, args.out = args.app.resolve(), args.out.resolve()
+    if any(args.out.is_relative_to(repo) for repo in (Path.cwd(), args.app)):
+        parser.error("Keep evidence outside both checkouts")
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            del os.environ[key]
+    os.environ.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_GLOBAL=os.devnull,
+                      GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="1",
+                      GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=os.devnull)
+    report = dict(app=args.app_sha, sdk=args.sdk_sha, status="failed",
+                  baseline={"status": "unverified"}, candidate={"status": "unverified"})
+    try:
+        args.out.mkdir(mode=0o700)
+    except OSError as error:
+        parser.exit(1, str(error) + "\n")
+    try:
+        with tempfile.TemporaryDirectory(dir=args.out) as scratch:
+            replay(args, Path(scratch), report)
+        report["status"] = "passed"
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        report["error"] = str(error)
+        parser.exit(1, str(error) + "\n")
+    finally:
+        (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(args.out / "summary.json")
