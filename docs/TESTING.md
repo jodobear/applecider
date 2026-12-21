@@ -112,6 +112,8 @@ Keep `summary.json`, `baseline.log` and `candidate.log` private. Require exit ze
 
 ## Concurrent reads
 
+The native [WSS policy tests](../tests/tls_policy.rs) need loopback access and `openssl req` with `-addext` support. They generate a one-day certificate in memory. Run `cargo test --locked --test tls_policy` for approved delivery, redirect refusal and revocation before explicit reconnect.
+
 Run `dev/check reads` for [SDK lifecycle tests](../tests/profile_trace/sdk.rs), the [history model](../src/sdk/history.rs) and [bounded snapshots](../tests/timeline.rs). It also checks index ranges and compares ordered IDs with the [independent retained-state model](../tests/store_convergence.rs). Each suite must pass at least one test. The command reports counts and the log directory. Use `dev/check` for the full native suite. Give independent checkouts distinct Cargo targets, including temporary mutation copies.
 
 For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. It uses the local `origin/master` reference by default. Supply another local revision to pin a run. It prints both commits, merges inside a disposable clone with its own Cargo target, then runs both checks. It does not update remote references, publish work or resolve conflicts. Use trusted inputs. The check executes code from both revisions.
