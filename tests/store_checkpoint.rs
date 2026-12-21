@@ -465,6 +465,32 @@ fn unresolved_history_gap_survives_interruption_and_eviction_without_granting_a_
     0
   );
   assert!(gap.save(&gap_path, BUDGET).is_err());
+  let conflict = HistoryGap::new(primary.clone(), query.clone(), 51).unwrap();
+  assert!(conflict.save(&gap_path, BUDGET).is_err());
+  // A crash after the link but before staging cleanup leaves both names.
+  fs::hard_link(&gap_path, &staged).unwrap();
+  assert_eq!(
+    HistoryGap::load(&gap_path, BUDGET, &primary, &query)
+      .unwrap()
+      .second(),
+    50
+  );
+  assert!(conflict.save(&gap_path, BUDGET).is_err());
+  fs::remove_file(&staged).unwrap();
+  assert_eq!(fs::read(&gap_path).unwrap(), before);
+  let mut different_limit = query.clone();
+  different_limit.limit = Some(8);
+  assert!(HistoryGap::load(&gap_path, BUDGET, &primary, &different_limit).is_err());
+  for (field, value) in [("version", 2), ("second", 40), ("second", 61)] {
+    let mut record: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    record[field] = value.into();
+    let damaged = dir.0.join("unsupported");
+    fs::write(&damaged, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(matches!(
+      HistoryGap::load(&damaged, BUDGET, &primary, &query),
+      Err(CheckpointError::Invalid(_))
+    ));
+  }
   assert!(HistoryGap::load(&gap_path, before.len() - 1, &primary, &query).is_err());
   assert!(HistoryGap::load(&gap_path, BUDGET, &second, &query).is_err());
   let mut broader = query.clone();
@@ -521,4 +547,21 @@ fn history_gap_refuses_invalid_scope_and_does_not_skip_second_zero() {
     serde_json::to_value(gap.filter(capacity(5))).unwrap(),
     serde_json::to_value(query).unwrap()
   );
+}
+
+#[test]
+fn v1_store_bytes_round_trip_independently_of_history_gaps() {
+  let dir = Scratch::new();
+  let prefix = r#"{"version":1,"capacity":2,"revision":1,"rows":[{"event":"#;
+  let suffix = r#","revision":1,"seen_on":["wss://first.example/"]}],"current":[],"cutoffs":[]}"#;
+  let original = [prefix, NOTE_60, suffix].concat();
+  fs::write(dir.path(), &original).unwrap();
+  let store = EventStore::load_checkpoint(&dir.path(), original.len()).unwrap();
+  let source = RelayIdentity::try_new("wss://first.example/").unwrap();
+  assert_eq!(store.revision(), 1);
+  assert_eq!(snapshot(&store), [id(NOTE_60)]);
+  assert!(store.seen_on(&id(NOTE_60)).unwrap().iter().eq([&source]));
+  let saved = dir.0.join("restored");
+  store.save_checkpoint(&saved, original.len()).unwrap();
+  assert_eq!(fs::read_to_string(saved).unwrap(), original);
 }

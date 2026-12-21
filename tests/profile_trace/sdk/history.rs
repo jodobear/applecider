@@ -263,6 +263,26 @@ async fn restart_preserves_the_missing_second_and_requires_a_new_source_choice()
     let task = tokio::spawn(driver);
     assert_eq!(client.timeline(&scope, size).await.unwrap().events.len(), 1);
     assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    let (empty, ()) = tokio::join!(client.refresh(&pool[1], gap.filter(size), TIMEOUT), async {
+      let peer = &mut peers[1];
+      assert_eq!(
+        peer.accept().await,
+        [Filter {
+          limit: Some(3),
+          ..scope.clone()
+        }]
+      );
+      peer.eose();
+    });
+    let empty = empty.unwrap();
+    assert!(empty.is_complete());
+    assert_eq!(empty.accepted, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(peers[1].closed.lock().unwrap().len(), 1);
+    assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    // Only a separate host decision starts the next repair attempt.
+    let gap = HistoryGap::load(&path, BUDGET, &primary, &scope).unwrap();
+    assert_eq!(gap.second(), 100);
     let (report, ()) = tokio::join!(client.refresh(&pool[1], gap.filter(size), TIMEOUT), async {
       let peer = &mut peers[1];
       assert_eq!(
@@ -292,7 +312,7 @@ async fn restart_preserves_the_missing_second_and_requires_a_new_source_choice()
       assert_eq!(sources, expected);
     }
     assert!(peers[0].closed.lock().unwrap().is_empty());
-    assert_eq!(peers[1].closed.lock().unwrap().len(), 1);
+    assert_eq!(peers[1].closed.lock().unwrap().len(), 2);
     assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
     assert_eq!(std::fs::read(&path).unwrap(), before);
   })

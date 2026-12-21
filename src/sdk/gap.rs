@@ -63,7 +63,10 @@ impl HistoryGap {
   /// Save to a fresh file under the same private directory and durability
   /// requirements as [store checkpoints](crate::store::EventStore::save_checkpoint).
   /// The files commit separately. On failure retain the old cursor and gap.
-  /// Inspect the destination on [publication error](CheckpointError::Published).
+  /// After a conflict or [publication error](CheckpointError::Published),
+  /// load the destination and compare [the second](Self::second) as well as
+  /// the scope before advancing a durable cursor. A leftover staging link
+  /// does not establish that the destination was published.
   pub fn save(&self, path: &Path, max_bytes: usize) -> Result<(), CheckpointError> {
     save_new(path, |file| write_image(file, max_bytes, &self.0))
   }
