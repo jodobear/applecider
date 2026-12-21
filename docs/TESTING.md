@@ -87,18 +87,22 @@ For a port, replacement or host change, pick the applicable cases below. Compare
 
 ## Downstream replay
 
-Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. For independent consumers such as Koodu, coordinate with the maintainer through [one issue or PR](APPLICATIONS.md#independent-consumers). Koodu maintains its own `dev/check-sdk` and version checks. Use its documented commands separately from the three-app helper below. Each consumer owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
+Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. For independent consumers such as Koodu, coordinate with the maintainer through [one issue or PR](APPLICATIONS.md#independent-consumers). Koodu maintains its own `dev/check-sdk` and version checks. Use its documented commands separately from the replay helper below. Each consumer owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
 
 Use the application's documented checks and `dev/check-sdk SDK_CHECKOUT FULL_SDK_SHA`. Verify Cargo selected the candidate, keep the app pin intact and fail empty selections. Record both revisions, counts, failures and skipped cases. Publish only non-sensitive summaries. A missing run stays unverified. For a planned break, preserve the before result and replay the reviewed caller migration against the candidate.
 
 For a separate host or terminal driver, bind the executable to the tested source and SDK revision. Record which checks used each binary. A backend replay alone cannot establish window contents, keyboard interaction or process cleanup on a desktop.
 
-For CLI, Timeline or development relay, run [dev/downstream](../dev/downstream) from the SDK checkout root. Use Python 3.11+, Git, the app's toolchain, cached Cargo dependencies and loopback access. The CLI runner also requires a writable `$HOME/.cache/tmp`. Supply one trusted local app checkout, two reviewed full commit SHAs and a new private directory outside both checkouts.
+For Kili or Timeline, run [dev/downstream](../dev/downstream) from the SDK checkout root. Use Python 3.11+, Git, the app's toolchain, cached Cargo dependencies and loopback access. The CLI runner also requires a writable `$HOME/.cache/tmp`. Supply one trusted local app checkout, two reviewed full commit SHAs and a new private directory outside both checkouts.
 
 ```sh
 dev/downstream "$APP_CHECKOUT" "$APP_SHA" "$SDK_SHA" "$OUT"
 python3 -B dev/test-downstream.py
 ```
+
+Kili replay covers both client and scripted relay. The helper also accepts
+archived `applecider-cli` and `applecider-dev-relay` revisions with their original
+runner identities. Use the runner committed with each revision.
 
 The first command uses disposable local clones and ignores uncommitted edits. It checks the app's manifest and lock against its local SDK pin, then runs the committed `dev/check-sdk` twice with Cargo offline. The app runner archives the pin or candidate and checks Cargo's path selection. If the SDK version changes, the candidate replay needs a temporary app commit with the matching dependency and lock entry. Same-version replays use the original app commit.
 

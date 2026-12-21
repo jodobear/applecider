@@ -44,7 +44,7 @@ class Replay(unittest.TestCase):
         self.pin = self.sdk_commit("0.1.0")
         self.candidate = self.sdk_commit("0.1.0-alpha.1")
         (self.app / "Cargo.toml").write_text(
-            '[package]\nname = "applecider-cli"\n[dependencies]\n'
+            '[package]\nname = "kili"\n[dependencies]\n'
             f'applecider = {{ git = "{URL}", rev = "{self.pin}" }}\n')
         (self.app / "Cargo.lock").write_text(
             '[[package]]\nname = "applecider"\nversion = "0.1.0"\n'
@@ -129,6 +129,19 @@ test -z "${SCHEDULE_TEST_ROOT:-}"
 test -z "${PYTHONOPTIMIZE:-}"
 """)
         self.assertEqual(sample.read_text(), "untouched")
+
+    def test_archived_cli(self):
+        manifest = self.app / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('"kili"', '"applecider-cli"'))
+        self.check()
+
+    def test_archived_relay(self):
+        manifest = self.app / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('"kili"', '"applecider-dev-relay"'))
+        self.check(RUNNER.replace('echo "CLI ', 'echo "Development relay '))
+
+    def test_kili_rejects_relay_identity(self):
+        self.check(RUNNER.replace('echo "CLI ', 'echo "Development relay '), failure="identity")
 
     def test_wrong_identity(self):
         self.check(RUNNER.replace('SDK $2', 'SDK wrong'), failure="identity")

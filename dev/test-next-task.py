@@ -48,10 +48,13 @@ class Selector(unittest.TestCase):
         self.assertNotIn('H', tasks)
         self.assertEqual(tasks['I']['owns'], ['headless-timeline/'])
         self.assertEqual(tasks['I']['depends_on'], ['E5'])
+        self.assertEqual(tasks['E5']['owns'].count('kili/'), 1)
+        for task in ('F', 'G'):
+            self.assertEqual(tasks[task]['owns'], ['kili/'])
         for task in tasks.values():
             for path in task['owns']:
                 self.assertIn(path.split('/')[0],
-                              {'applecider', 'headless-timeline', 'nostr-cli', 'dev-relay'})
+                              {'applecider', 'headless-timeline', 'kili'})
 
     def test_initial_order_and_restart(self):
         self.assertEqual(self.call('validate')['eligible'], ['D1', 'D2', 'D3'])
