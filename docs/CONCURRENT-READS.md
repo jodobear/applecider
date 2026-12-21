@@ -2,7 +2,7 @@
 
 ## Available now
 
-Use [`sdk::Client`](../src/sdk.rs) for concurrent reads: one host-polled driver owns one store. `WebSocketClient` uses built-in WebSocket pool; host separately owns pool driver. Bind both `RelayPool::new` return values. Discarding driver with `_` shuts pool down immediately. Run it during I/O; call `pool.shutdown()`, then await driver. See the [offline example](../src/sdk.rs) and [scripted two-reader test](../tests/profile_trace/sdk.rs).
+Start with the [loopback example](../examples/recovery.rs). The [client driver](../src/sdk.rs) owns one store. The pool driver handles WebSocket I/O. Dropping either driver, even with `_`, stops its work. Run both during network reads, then shut down and await both on every exit.
 
 | Caller action | Behavior |
 |---|---|
@@ -21,7 +21,7 @@ Poll local watches/process callbacks in consuming task; drop stream at stop. Liv
 
 For a current view, replace the visible page on each snapshot. For an ordered insert log, register `watch_inserts()` before reading the initial snapshot. Keep the snapshot revision as a watermark. Discard queued inserts through that revision when updating the view. A revision jump alone does not establish loss because sightings also advance the revision.
 
-On `StreamError::Lagged`, mark history unresolved. Keep the reader open to preserve its queued tail. A view-only caller can instead re-register before rebuilding, as in `Client::follow`. That discards pending changes on the old reader. Rebuild the current view with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Preserve the gap in an audit log even after the view recovers. Any network repair needs explicit caller policy.
+On `StreamError::Lagged`, keep history unresolved and continue polling the same reader for queued inserts. A view-only caller can re-register if it can discard that queue. Rebuild with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Any network repair needs explicit caller policy.
 
 Run [the loopback example](../examples/recovery.rs) with `cargo run --locked --example recovery`.
 Three inserts overflow two slots. The reader reports one overwritten change, rebuilds two rows at revision 3 and still records inserts 2 and 3. Neither record needs another view update.
@@ -40,7 +40,7 @@ If shutdown prevents admission, `refresh` and `next_page` return `ReadError::End
 
 For an untagged query with multiple authors, the store can start with the global time range. It tries this when the author count reaches the page limit and the newest row in the interval belongs to a selected author. This avoids seeking every author when recent matches fill the page. An empty interval needs no seeks by author.
 
-Both this path and indexed tag queries with multiple authors build a temporary set of selected keys. Each checks at most as many candidates as there are author selectors, then looks ahead for another row. If the page remains short with more candidates available, it discards the partial result and restarts from the author ranges. A sparse author list therefore avoids scanning an entire popular tag. All paths enforce the full filter before using a result slot. The smaller of size and filter limit wins. A zero limit selects no rows. The result includes eligible superseded versions. Use `profile` for a current profile. Observation can yield identical rows at a newer revision. Use the library's `changes()` for ordered changes and explicit lag. After lag, register again and read the timeline under the same borrow. For a complete retained projection, traverse `entries()` under that borrow. See the [recovery test](../tests/timeline.rs).
+Both this path and indexed tag queries with multiple authors build a temporary set of selected keys. Each checks at most as many candidates as there are author selectors, then looks ahead for another row. If the page remains short with more candidates available, it discards the partial result and restarts from the author ranges. A sparse author list therefore avoids scanning an entire popular tag. All paths enforce the full filter before using a result slot. The smaller of size and filter limit wins. A zero limit selects no rows. The result includes eligible superseded versions. Use `profile` for a current profile. Observation can yield identical rows at a newer revision. To replace a local projection after lag, register `changes()` and read the timeline or traverse `entries()` under one borrow. Keep the original reader for ordered evidence. See the [recovery test](../tests/timeline.rs).
 
 Use one client only within one data-sharing policy. The current SDK provides no per-reader access control, automatic history repair, reconnect policy or coverage guarantee. Use [`follow_into`](../src/client.rs) for the existing single-owner reconnect policy.
 

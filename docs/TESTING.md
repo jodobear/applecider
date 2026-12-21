@@ -317,7 +317,8 @@ The two older release workloads also ran three times before and after this bench
 
 - **Native.** `dev/check profile_trace profile_navigation_reuses_cached_projection_without_stopping_sibling` switches between two cached profiles while another view stays subscribed. This exercises the store without a terminal renderer.
 - **Browser.** [`dev/check-browser`](../dev/check-browser) links the WASM tests, starts a scripted relay on `127.0.0.1:18765` and runs the tests in headless Chrome. Leave that port free. The tests cover signature checks, stale replies, updates after EOSE, sibling cancellation, reconnect on new demand and cleanup. The host simulates suspend and resume by dropping and reacquiring demand. OS sleep and background throttling remain untested.
-- **Android.** The [ARM64 CI job](../.github/workflows/checks.yml) cross-links the profile example with the Android NDK. Device startup, pause, network recovery and shutdown need separate runtime tests.
+- **Android.** The [ARM64 CI job](../.github/workflows/checks.yml) cross-links the profile example with the NDK. A separate API 29 x86_64 emulator run checked profile discovery and [loopback recovery](../examples/recovery.rs) in the guest shell. UI lifecycle and device CI remain untested.
+- **Terminal.** Timeline checks complete visible rows and selected styles in a pseudoterminal. Separate Ghostty captures checked the open thread and narrow selection. Neither measures physical display latency.
 
 For the browser check, install the `wasm32-unknown-unknown` Rust target, a WASM C compiler and archiver, Chrome and its matching ChromeDriver. Install `wasm-bindgen-cli` at the `wasm-bindgen` version in the [probe lockfile](../.github/wasm-probe/Cargo.lock). The [CI workflow](../.github/workflows/checks.yml) shows the commands. Set `CC_wasm32_unknown_unknown`, `AR_wasm32_unknown_unknown` and `CHROMEDRIVER` to select tools. Set `WASM_CARGO_TARGET_DIR` to keep browser artifacts separate. This checks the [probe](../.github/wasm-probe/src/lib.rs) only. Applecider has no packaged browser transport yet.
 
@@ -380,8 +381,7 @@ This bounded check does not measure code coverage.
 
 - Deterministic network simulation, for example with turmoil.
 - Coverage-guided fuzzing. cargo-fuzz needs a nightly toolchain, and this project pins one stable toolchain.
-- Snapshot tests for CLI and TUI output, for example with insta. These come with the terminal client.
-- Android in an emulator, and CI runners for macOS, Windows and Linux on ARM.
+- Automated Android emulator runs and CI runners for macOS, Windows and Linux on ARM.
 - Recording frames from public relays and replaying them in tests.
 
 ## Performance target

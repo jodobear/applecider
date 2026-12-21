@@ -1,8 +1,17 @@
 //! Concurrent reads against one host-driven store.
 //!
-//! Each client belongs to one data-sharing policy. All readers see the same
-//! retained events. The host chooses authorized pooled relays and drives their
-//! pool separately. No automatic routing or retries.
+//! All readers share retained events. Use one client per data-sharing policy.
+//! The host authorizes relays and runs the client driver plus the pool driver
+//! for network reads. On success or error, signal shutdown and await both.
+//! No automatic routing or retries.
+//!
+//! - Read a bounded [page](Client::timeline) or [observe](Client::observe) the
+//!   latest view. Slow observers can skip intermediate snapshots.
+//! - Keep a [live lease](Client::follow) while polling [refreshes](Client::refresh)
+//!   concurrently. A timeout on one relay leaves accepted rows in the store.
+//!   Inspect each report for dropped events, even after EOSE.
+//! - For ordered evidence, register [`Client::watch_inserts`] before starting
+//!   a feed or reading its first page.
 //!
 //! ```
 //! use applecider::{Filter, sdk::WebSocketClient, store::EventStore, streams::Capacity};
@@ -20,9 +29,7 @@
 //! # }
 //! ```
 //!
-//! For network reads, run both drivers. This example makes one history
-//! request. A timeout is one possible interruption. Inspect the report
-//! even after EOSE because the store can refuse events.
+//! Make one [history](Client::history) request to an authorized relay.
 //!
 //! ```no_run
 //! use applecider::{Filter, relay::{WebSocketPool, WebSocketRelayFactory},
@@ -249,12 +256,17 @@ where
 
   /// Watches newly retained event IDs in store revision order.
   ///
-  /// Starts after registration and skips sighting-only changes. Each record
-  /// describes its commit even if the event has since been evicted. Use
-  /// [`Self::timeline`] with an exact ID filter to query the current row.
-  /// Lag counts missed store changes, which may include sightings. Dropping
-  /// the stream stops this reader. Its lifetime follows the store. No relay
-  /// request.
+  /// Register before [`Self::follow`], including on reconnect. Waiting for
+  /// EOSE first can miss a note that arrives immediately afterward.
+  /// Sightings advance the store revision without yielding an insert.
+  ///
+  /// After [`StreamError::Lagged`], keep polling this reader for surviving
+  /// inserts. Replacing it discards that queue. The missed count includes
+  /// overwritten sightings. Rebuild the view with [`Self::timeline`], keeping
+  /// the history gap open. A snapshot cannot recover evicted events.
+  ///
+  /// Each record describes its commit. Query an exact ID for the current row.
+  /// The stream follows the store. Dropping it stops this local reader.
   pub async fn watch_inserts(
     &self,
   ) -> Result<BoxStream<Result<StoreChange, StreamError>>, ReadError> {
@@ -369,9 +381,8 @@ where
   /// refused events. Refresh can finish before the first snapshot. Dropping
   /// the last lease cancels the follow. The caller still owns driver shutdown.
   /// [`Self::observe`] can skip revisions. For ordered inserts and explicit
-  /// lag, register [`Self::watch_inserts`] before starting the follow. After
-  /// lag, register again before rebuilding the view from retained data.
-  /// Evicted events may need a separate authorized history request.
+  /// lag, register [`Self::watch_inserts`] before starting the follow.
+  /// Request missing history only with the caller's authorization.
   pub async fn follow(
     &self,
     relay: &PooledRelay<S>,

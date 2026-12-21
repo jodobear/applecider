@@ -1,16 +1,17 @@
-//! Composable asynchronous streams for communicating with Nostr relays.
+//! Build a Nostr feed with [`sdk::WebSocketClient`]. Start with the [local
+//! timeline and network examples](sdk). Run `cargo run --locked --example recovery`
+//! in the repository to see a slow reader recover a page over loopback.
 //!
-//! [`streams`] holds the base read-only and duplex stream contracts every
-//! other layer is written against. [`transport`] implements them over real
-//! full-duplex connections. [`relay`] adds NIP-01 messages and typed,
-//! first-poll-lazy client operation factories. Protocol-specific types remain
-//! under their canonical module.
+//! For local imports, convert each [`Event`] to a [`VerifiedEvent`] before
+//! inserting it into an [`EventStore`](store::EventStore). Use
+//! [`profile`](store::EventStore::profile) for the winner and
+//! [`seen_on`](store::EventStore::seen_on) for its sources. To discover other
+//! candidate relays, check sightings across [retained versions](store::EventStore::profiles_of).
 //!
-//! Fixed relay groups are built with [`relay::RelayGroup`]; they keep every
-//! per-relay result attached to its [`relay::RelayIdentity`] and require the
-//! application to spawn or await the pool driver it owns.
-//! [`relay::DynamicRelayGroup`] adds a replay-latest membership source while
-//! retaining one operation-local child tree per consumer.
+//! For single-owner reads with explicit reconnect policy, see [`client::follow_into`].
+//! For lower-level operations, [`relay`] layers NIP-01 over [`transport`] and
+//! [`streams`]. [`relay::RelayGroup`] tags results by relay.
+//! [`relay::DynamicRelayGroup`] tracks changing membership.
 
 #![forbid(unsafe_code)]
 
