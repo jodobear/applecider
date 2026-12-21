@@ -151,9 +151,18 @@ async fn independent_peers_preserve_negative_and_uncertain_outcomes_without_rese
         row.outcome
       })
       .collect();
-    assert!(
-      matches!(results.as_slice(),[Attempt::Accepted(a),Attempt::Rejected(b),Attempt::Unknown(Some(PublishError::Timeout { duration })),Attempt::Denied] if a=="observed" && b=="observed" && *duration == Duration::from_millis(750))
-    );
+    let [
+      Attempt::Accepted(yes),
+      Attempt::Rejected(no),
+      Attempt::Unknown(Some(PublishError::Timeout { duration })),
+      Attempt::Denied,
+    ] = results.as_slice()
+    else {
+      panic!("unexpected publication outcomes: {results:?}");
+    };
+    assert_eq!(yes, "observed");
+    assert_eq!(no, "observed");
+    assert_eq!(*duration, Duration::from_millis(750));
     for peer in peers {
       assert!(
         timeout(Duration::from_millis(20), peer.accept())
@@ -194,12 +203,14 @@ async fn refused_plans_and_revocation_do_not_create_more_contacts() {
         .await,
       Err(PlanError::Empty)
     ));
-    assert!(matches!(
-      account
-        .publish_once(&note, one, &factory, &config(Duration::ZERO), |_, _| true)
-        .await,
-      Err(PlanError::Config(_))
-    ));
+    let config_error = account
+      .publish_once(&note, one, &factory, &config(Duration::ZERO), |_, _| true)
+      .await
+      .unwrap_err();
+    assert!(matches!(config_error, PlanError::Config(_)));
+    let cause = std::error::Error::source(&config_error).unwrap();
+    assert!(!cause.to_string().is_empty());
+    assert_eq!(config_error.to_string(), cause.to_string());
     assert!(matches!(
       account
         .publish_once(&verified(fixtures::BOB_50), one, &factory, &cfg, |_, _| {
