@@ -82,6 +82,15 @@ async fn routes_intersect_host_order_and_direction_without_expanding_demand() {
       .unwrap();
     assert_eq!(limited.relays, [peer("both")]);
     assert_eq!(limited.omitted, 2);
+    let mut reversed = allowed.clone();
+    reversed.reverse();
+    let first = client
+      .relay_routes(author, 45..=45, purpose, &reversed, one)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(first.relays, [peer(second)]);
+    assert_eq!(first.omitted, 2);
     let denied = client
       .relay_routes(author, 0..=NOW, purpose, &[], one)
       .await
@@ -126,11 +135,11 @@ async fn a_bad_winning_relay_list_never_falls_back() {
     let routes =
       |range| client.relay_routes(author, range, RelayPurpose::AuthorPosts, &allowed, one);
     assert!(
-      matches!(routes(0..=NOW).await,Err(RouteError::Malformed{list_id,..}) if list_id == bad.as_event().id)
+      matches!(routes(0..=NOW).await,Err(RouteError::Malformed{list_id,index}) if list_id == bad.as_event().id && index == tags.len()-1)
     );
     for range in [47..=NOW, 0..=45] {
       assert!(
-        matches!(routes(range).await,Err(RouteError::OutsideWindow{list_id,..}) if list_id == bad.as_event().id)
+        matches!(routes(range).await,Err(RouteError::OutsideWindow{list_id,created_at:46}) if list_id == bad.as_event().id)
       );
     }
     client.shutdown();
@@ -171,4 +180,31 @@ async fn equal_second_lists_keep_one_winner_and_missing_differs_from_empty() {
     client.shutdown();
     task.await.unwrap();
   }
+}
+
+#[tokio::test]
+async fn too_new_valid_list_does_not_restore_a_stale_destination() {
+  let older = signed(3, 10002, 45, &[&["r", "wss://a.example"]], "");
+  let later = signed(3, 10002, 60, &[&["r", "wss://b.example"]], "");
+  let author = older.as_event().pubkey.parse().unwrap();
+  let one = Capacity::new(1).unwrap();
+  let mut store = EventStore::new();
+  store.insert(older, None, NOW);
+  store.insert(later.clone(), None, NOW);
+  let (client, driver) = WebSocketClient::open(store, one, || NOW);
+  let task = tokio::spawn(driver);
+  let result = client
+    .relay_routes(
+      author,
+      45..=59,
+      RelayPurpose::AuthorPosts,
+      &[peer("a")],
+      one,
+    )
+    .await;
+  assert!(
+    matches!(result,Err(RouteError::OutsideWindow { list_id, created_at:60 }) if list_id == later.as_event().id)
+  );
+  client.shutdown();
+  assert_eq!(task.await.unwrap().len(), 2);
 }
