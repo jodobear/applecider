@@ -29,7 +29,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | core, profile relay sightings | Deviated | [Discovery across retained profiles](#1-profile-identity-and-sightings) leaves the winning ID’s own sightings intact. |
 | core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
 | core, unsigned profile draft | Ported | [Profile content](../src/profile.rs) edits fields and builds a kind-0 draft at a caller-supplied time. [Draft replay](../tests/behavior_reference/core.rs) checks fields, kind, tags and timestamp. |
-| core and common, typed drafts | Partial | [Plain notes](../src/event/signing.rs) preserve text and explicit time. Automatic tags, replies and general factory composition remain open. |
+| core and common, typed drafts | Partial | [Plain notes](../src/event/signing.rs) preserve text and explicit time. [Marked replies](../src/event/reply.rs) require verified root and parent notes. [Signing tests](../tests/signing.rs) cover direct and nested replies. Automatic text tags and general factory composition remain open. |
 | core, named tag value selection | Ported | [Reference case](../dev/behavior/reference/cases.json) exercises [`Event::tag_values`](../src/event/mod.rs). Rust iterators compose filters and transforms. |
 | common, NIP-23 article metadata | Partial | [Article projection](../src/article.rs) checks kind, title and body. Publication time falls back to event time when the tag is missing or fails unsigned decimal parsing. TS also accepts negative seconds, hexadecimal prefixes, and partial numbers such as `99later`. |
 | content, hash-addressed HTTP(S) media links | Partial | [Content helper](../src/content.rs) scans delimited HTTP(S) links for URL path hash claims. General note parsing and metadata joining remain open. |
@@ -195,6 +195,10 @@ Sources: [positional helpers](https://github.com/hzrd149/applesauce/blob/6642bf3
 ### 15. Reference needs relationship classification
 
 Root filter can return reply, descendant, mention. NIP-10 uses root/reply markers and legacy fallback; NIP-22 uppercase root differs from lowercase parent; quote alone implies no reply. Reactions need target interpretation.
+
+Use `event::note_ancestry` after filtering. A single root or reply marker names a direct parent. Repeated markers and unmarked ancestry return errors. An explicit mention alone creates no edge. A signed root reference cannot prove the intervening chain.
+
+[Applesauce](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/common/src/operations/note.ts) copies notification tags from the parent. Applecider limits notifications to verified root and parent authors plus explicit mentions. This keeps an incoming note from adding arbitrary recipients or relay hints to a new draft.
 
 Test grandchild before parent, unresolved edge repair, bounded traversal/cycles. Count direct replies after classification.
 
