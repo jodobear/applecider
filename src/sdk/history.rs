@@ -6,7 +6,10 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PageProgress {
-  /// Retry the same interval. Accepted events remain in the store.
+  /// The cursor keeps the same interval. Retry only if the caller permits it.
+  /// Even after EOSE, a nonzero `invalid`, `unmatched`, `undecodable`, `dropped`
+  /// or `future_dated` count in [`HistoryPage::report`] interrupts the page.
+  /// Earlier inserts are not rolled back.
   Interrupted,
   /// Clean EOSE with no events. Stop this traversal.
   Empty,

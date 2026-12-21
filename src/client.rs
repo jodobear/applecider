@@ -124,9 +124,11 @@ impl<E> RelayFetch<E> {
     }
   }
 
-  /// Returns `true` when `end` is EOSE: the relay confirmed it sent every
-  /// stored match. For [`follow_into`], it also means the subscription was
-  /// still live when the call returned.
+  /// Returns `true` when the relay reported EOSE. For [`follow_into`], the
+  /// subscription was still live when the call returned.
+  ///
+  /// Check the counts for rejected or dropped events. A history page can
+  /// still be [interrupted](crate::sdk::PageProgress::Interrupted) after EOSE.
   pub fn is_complete(&self) -> bool {
     matches!(self.end, Some(FetchEnd::Eose))
   }
