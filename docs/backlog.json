@@ -82,8 +82,7 @@
         "applecider/tests/behavior_reference.rs",
         "applecider/dev/consumer",
         "headless-timeline/",
-        "nostr-cli/",
-        "dev-relay/"
+        "kili/"
       ],
       "closure": [
         "Application acceptance precedes implementation; pinned TS observations, Rust expectations, deviations and gaps remain distinct",
@@ -98,11 +97,10 @@
         "E5"
       ],
       "owns": [
-        "nostr-cli/",
-        "dev-relay/"
+        "kili/"
       ],
       "closure": [
-        "CLI and dev relay in separate repos; help, JSON and exit codes usable by agents",
+        "Agents can use help, JSON and exit codes with Kili client and relay in separate processes of one binary",
         "Deterministic relay reproduces reads, reconnect, publication rejection and unknown"
       ]
     },
@@ -113,7 +111,7 @@
         "F"
       ],
       "owns": [
-        "nostr-cli/"
+        "kili/"
       ],
       "closure": [
         "Explicit authorization, exact signed event or sign-later mode and exclusive execution",

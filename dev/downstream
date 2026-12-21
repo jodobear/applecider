@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 
 URL = "https://github.com/jodobear/rustic-applesauce"
-LABEL = {"applecider-cli": "CLI", "applecider-timeline": "Timeline",
+LABEL = {"kili": "CLI", "applecider-cli": "CLI", "applecider-timeline": "Timeline",
          "applecider-dev-relay": "Development relay"}
 RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
                     r"0 measured; (\d+) filtered out;.*")

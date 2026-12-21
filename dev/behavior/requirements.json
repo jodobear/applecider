@@ -195,14 +195,14 @@
     "phase": "F",
     "behavior": "External nak-style client uses public SDK with machine-readable outcomes.",
     "kind": "external",
-    "next": "Run the CLI help, exit, offline verification and live process cases. Pair dev/check-relay and dev/check-publish with the deterministic relay. Check rejection versus unknown and replay relay reconnect tests."
+    "next": "Run the CLI help, exit, offline verification and live process cases. Run dev/check-relay and dev/check-publish with --embedded against the same Kili binary. Check rejection versus unknown and replay relay reconnect tests."
   },
   {
     "id": "required-durable-publication",
     "phase": "G",
     "behavior": "Durable authorized scheduled publication survives crashes without unauthorized retry.",
     "kind": "external",
-    "next": "On Linux run dev/check-g4-suite and CLI_UNDER_TEST=/absolute/path/to/applecider-cli python3 -B dev/test-schedule-host.py. Check permission before dispatch and signed reply, no signing or relay contact after preflight denial, and no automatic resend after uncertain delivery."
+    "next": "On Linux run dev/check-g4-suite and CLI_UNDER_TEST=/absolute/path/to/kili python3 -B dev/test-schedule-host.py. Check permission before dispatch and signed reply, no signing or relay contact after preflight denial, and no automatic resend after uncertain delivery."
   },
   {
     "id": "required-timeline-lifecycle",
