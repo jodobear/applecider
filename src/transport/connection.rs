@@ -23,8 +23,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 pub use crate::streams::StreamError;
 
@@ -533,17 +533,28 @@ impl TransportConnector for TokioWebSocketConnector {
     url: Arc<str>,
     config: WebSocketConfig,
   ) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
-    Box::pin(async move {
-      let request = url
-        .as_ref()
-        .into_client_request()
-        .map_err(|error| ConnectionError::Connect(error.to_string()))?;
-      let (socket, _) = connect_async_with_config(request, Some(config.tungstenite()), false)
-        .await
-        .map_err(|error| ConnectionError::Connect(error.to_string()))?;
-      Ok(adapt_native(socket))
-    })
+    Box::pin(connect_websocket(url, config, None))
   }
+}
+
+pub(crate) async fn connect_websocket(
+  url: Arc<str>,
+  config: WebSocketConfig,
+  tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<BoxTransport, ConnectionError> {
+  let request = url
+    .as_ref()
+    .into_client_request()
+    .map_err(|error| ConnectionError::Connect(error.to_string()))?;
+  let (socket, _) = connect_async_tls_with_config(
+    request,
+    Some(config.tungstenite()),
+    false,
+    tls.map(Connector::Rustls),
+  )
+  .await
+  .map_err(|error| ConnectionError::Connect(error.to_string()))?;
+  Ok(adapt_native(socket))
 }
 
 #[derive(Debug)]

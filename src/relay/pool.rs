@@ -10,7 +10,10 @@ use crate::streams::{
   BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
   ShareError, Shared, Step,
 };
-use crate::transport::{ConnectionConfig, ConnectionConfigError, ManagedSocket, managed_socket};
+use crate::transport::{
+  ConnectionConfig, ConnectionConfigError, ManagedSocket, TokioWebSocketConnector,
+  TransportConnector, managed_socket_with_connector,
+};
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::Future;
@@ -984,16 +987,27 @@ impl RelayFactory for WebSocketRelayFactory {
     identity: &RelayIdentity,
     config: &PoolConfig,
   ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
-    let (socket, driver) = managed_socket(
-      Arc::<str>::from(identity.as_str()),
-      config.connection.clone(),
-    )
-    .map_err(WebSocketRelayFactoryError::Setup)?;
-    let relay = Relay::with_config(Nip01Codec::new(socket), config.relay);
-    let driver: Driver = Box::pin(async move { driver.await.map_err(DriverError::from) });
-    Ok((relay, driver))
+    websocket_relay(identity, config, Arc::new(TokioWebSocketConnector))
   }
 }
+
+fn websocket_relay(
+  identity: &RelayIdentity,
+  config: &PoolConfig,
+  connector: Arc<dyn TransportConnector>,
+) -> Result<(Relay<Nip01Codec<ManagedSocket>>, Driver), WebSocketRelayFactoryError> {
+  let (socket, driver) = managed_socket_with_connector(
+    Arc::<str>::from(identity.as_str()),
+    config.connection.clone(),
+    connector,
+  )
+  .map_err(WebSocketRelayFactoryError::Setup)?;
+  let relay = Relay::with_config(Nip01Codec::new(socket), config.relay);
+  let driver: Driver = Box::pin(async move { driver.await.map_err(DriverError::from) });
+  Ok((relay, driver))
+}
+
+mod tls;
 
 /// The standard homogeneous pool of demand-driven WebSocket relays.
 pub type WebSocketPool = RelayPool<WebSocketRelayFactory>;
