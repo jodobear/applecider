@@ -493,6 +493,32 @@ impl EventStore {
       .map(|stored| (&stored.event, &stored.seen_on))
   }
 
+  /// Selects the newest retained version of an addressable coordinate by
+  /// timestamp with the lower ID winning ties. Returns only that ID's sightings.
+  ///
+  /// Non-addressable kinds and absent matches return `None`. Missing d means
+  /// empty. Malformed or repeated d tags stay in raw history but cannot win.
+  /// Eviction can expose an older retained version. No network or completeness
+  /// guarantee. Use [`Self::profile`] for kind 0.
+  pub fn addressable(
+    &self,
+    address: &nostr::nips::nip01::Coordinate,
+  ) -> Option<(&VerifiedEvent, &BTreeSet<RelayIdentity>)> {
+    if !address.kind.is_addressable() {
+      return None;
+    }
+    let author = address.public_key.to_hex();
+    self
+      .entries()
+      .filter(|(row, _)| {
+        let event = row.as_event();
+        event.kind == u64::from(address.kind.as_u16())
+          && event.pubkey == author
+          && crate::event::address_identifier(event).is_ok_and(|d| d == address.identifier)
+      })
+      .min_by_key(|(row, _)| replacement_rank(row.as_event()))
+  }
+
   /// Returns the relays that sent event `id`, or `None` for an unknown ID.
   ///
   /// The set is empty for an event that only arrived by local import.
