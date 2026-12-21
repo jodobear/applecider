@@ -1,12 +1,22 @@
 # Applecider
 
-Applecider is a [modular Rust library and integrated SDK](docs/PRODUCT.md) for Nostr software, applications first. It provides local event handling and lazy async relay operations on Tokio. Cargo dependency and Rust import: `applecider`. Existing checkouts: rename dependency `rustic-applesauce` to `applecider`; replace `rustic_applesauce::` with `applecider::`.
+Applecider is a [Rust library and SDK](docs/PRODUCT.md) for Nostr applications on Tokio. Use `applecider` in Cargo and Rust. To migrate, rename the `rustic-applesauce` dependency and replace `rustic_applesauce::` imports.
 
-Current 0.1 supports client-side WebSockets, relay pooling, fixed/dynamic groups. `VerifiedEvent` checks an event's encoding, ID and signature. `ProfileSlot` selects one author's current kind-0 profile from verified events. `EventStore` retains verified events, relay sightings and current profiles in memory, with local profile watches and an ordered change feed. On Unix, apps can save and load [local restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). `client::fetch_into` fetches from explicit relays into the store, and `client::follow_into` keeps live subscriptions feeding it. Both credit only verified, request-matching events. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests. Routing and accounts remain design goals. [Project docs](docs/README.md) cover implemented behavior, limits, direction and Nostr reference cases.
+## Try a feed on loopback
+
+With Rust 1.100.1 (pinned in `rust-toolchain.toml`) and a C compiler for aws-lc-rs, run [the recovery example](examples/recovery.rs).
+
+```sh
+cargo run --locked --example recovery
+```
+
+Three signed notes overflow a two-slot reader. Expect one missed change, inserts 2 and 3, and a two-row page. The page recovers while the history gap stays open.
 
 ## Current API
 
-For [concurrent reads](docs/CONCURRENT-READS.md#available-now), use `sdk::WebSocketClient`: bounded local timeline, live lease and independent refreshes share one store. Host runs client and relay pool drivers.
+Use [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md#available-now) for a local timeline, live feed and independent refreshes on one store. Run the client and relay pool drivers during network reads. Shut down and await both on every exit.
+
+`EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests. Routing and accounts remain design goals.
 
 - `OperationSpec`: inert, cloneable factory. `.activate()` creates independent single-use `Operation`; first poll acquires demand. Drop cancels that consumer.
 - `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat. Use `Shared::with_host` to supply task scheduling and reset timers.
@@ -14,13 +24,13 @@ For [concurrent reads](docs/CONCURRENT-READS.md#available-now), use `sdk::WebSoc
 - `Relay`: typed NIP-01 live subscriptions, finite requests, publication attempts. Single-relay EOSE ends finite request; live subscription continues.
 - `RelayPool`: reuse relay handles and adopt their drivers. `RelayGroup` and `DynamicRelayGroup`: fan-out, tagged outcomes, bounded claimed-ID deduplication.
 
-App polls the returned driver to run socket I/O, requests shutdown, then awaits completion. [Architecture](docs/ARCHITECTURE.md#current-contract-limits) describes delivery/trust limits. Constructing decoded `Event` proves no signature validity; convert it with `VerifiedEvent::try_from`. Group deduplication can discard later copies before verification. Use individual relay operations when every candidate/source matters.
+[Architecture](docs/ARCHITECTURE.md#current-contract-limits) describes delivery/trust limits. Use `VerifiedEvent::try_from` to check each decoded event's encoding, ID and signature. Group deduplication can discard later copies before verification. Use individual relay operations when every candidate/source matters.
 
 Default group request policy allows five-second grace after first EOSE. Drain stream to completion for remaining replies; source exhaustion or whole-request timeout can also end it. `Ok(PublishAck { accepted: false, .. })` means relay rejection. Acceptance proves no recipient delivery.
 
-## Try it
+## Live examples
 
-Requires Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use), a C compiler for aws-lc-rs, and locked dependencies. Demos contact live public relays.
+These demos contact public relays.
 
 Native TLS enables rustls's aws-lc-rs provider and prefers hybrid post-quantum key exchange when supported by the relay. The demo installs this provider explicitly. Hosts that enable multiple rustls providers must install their chosen process default before opening TLS connections.
 

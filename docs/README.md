@@ -6,7 +6,7 @@
 | Existing client, limits, runtime boundaries, proposed call patterns | [Architecture](ARCHITECTURE.md) |
 | First applications, scheduled delivery, resource limits | [Application architecture and experiments](APPLICATIONS.md) |
 | Koodu and other independent SDK consumers | [Reporting issues and testing SDK changes](APPLICATIONS.md#independent-consumers) |
-| Driver ownership, feed snapshots, paging and cache permissions | [Concurrent reads](CONCURRENT-READS.md) |
+| Run a feed, handle lag and stop both drivers | [Loopback example](../examples/recovery.rs) and [concurrent reads](CONCURRENT-READS.md#available-now) |
 | Phases D through I, closure evidence, local next-task command | [Application roadmap](ROADMAP.md) |
 | Historical TS comparisons, local probes and performance measurements | [Read experiments](READ-EXPERIMENTS.md) |
 | Applesauce bug candidates, contribution evidence and next actions | [Upstream contribution log](UPSTREAM.md) |
