@@ -43,6 +43,7 @@ fn lag(error: BroadcastStreamRecvError) -> Parent {
 struct RawSocket {
   frames: broadcast::Sender<Parent>,
   ids: Ids,
+  cleanup: Option<Ids>,
 }
 
 impl Source for RawSocket {
@@ -80,7 +81,14 @@ impl Sender for RawSocket {
     })
   }
 
-  fn try_send(&self, _: SocketFrame) -> Result<(), SendError> {
+  fn try_send(&self, frame: SocketFrame) -> Result<(), SendError> {
+    if let Some(cleanup) = &self.cleanup {
+      let SocketFrame::Text(text) = frame else {
+        panic!("expected text")
+      };
+      cleanup.lock().unwrap().push(text);
+      return Err(SendError::Stopped);
+    }
     Ok(()) // No peer to notify on CLOSE.
   }
 }
@@ -201,6 +209,7 @@ fn per_view(case: Case, views: usize, frames: usize) -> f64 {
   let (tx, _) = broadcast::channel(CAPACITY);
   let socket = Nip01Codec::new(RawSocket {
     frames: tx.clone(),
+    cleanup: None,
     ids: ids.clone(),
   });
   run(socket, ids, case, views, frames, |raw| {
@@ -358,6 +367,21 @@ const METHODS: [(&str, Method); 3] = [
   ("shared", shared::<false>),
   ("routed", shared::<true>),
 ];
+
+#[test]
+fn custom_backend_receives_one_encoded_close_and_preserves_failure() {
+  let cleanup = Ids::default();
+  let socket = Nip01Codec::new(RawSocket {
+    frames: broadcast::channel(CAPACITY).0,
+    ids: Ids::default(),
+    cleanup: Some(cleanup.clone()),
+  });
+  assert!(matches!(
+    socket.close_req(r#"a"b"#.into()),
+    Err(SendError::Stopped)
+  ));
+  assert_eq!(*cleanup.lock().unwrap(), [r#"["CLOSE","a\"b"]"#]);
+}
 
 #[test]
 fn all_methods_route_replies_and_report_lag() {
