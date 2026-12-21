@@ -3,9 +3,11 @@
 //! [`VerifiedEvent`] marks an event whose ID and signature have been checked.
 
 mod readonly;
+mod signing;
 mod verified;
 
 pub use readonly::{ReadOnlySigner, SigningDenied};
+pub use signing::{SignError, note_draft, sign_with};
 pub(crate) use verified::is_lower_hex;
 pub use verified::{VerifiedEvent, VerifyError, VerifyErrorKind};
 

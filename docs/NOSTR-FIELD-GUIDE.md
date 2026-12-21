@@ -29,7 +29,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | core, profile relay sightings | Deviated | [Discovery across retained profiles](#1-profile-identity-and-sightings) leaves the winning ID’s own sightings intact. |
 | core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
 | core, unsigned profile draft | Ported | [Profile content](../src/profile.rs) edits fields and builds a kind-0 draft at a caller-supplied time. [Draft replay](../tests/behavior_reference/core.rs) checks fields, kind, tags and timestamp. |
-| core, general event factory and common, other typed factories | Deferred | Require a concrete draft and signer workflow. See lesson 34. |
+| core and common, typed drafts | Partial | [Plain notes](../src/event/signing.rs) preserve text and explicit time. Automatic tags, replies and general factory composition remain open. |
 | core, named tag value selection | Ported | [Reference case](../dev/behavior/reference/cases.json) exercises [`Event::tag_values`](../src/event/mod.rs). Rust iterators compose filters and transforms. |
 | common, NIP-23 article metadata | Partial | [Article projection](../src/article.rs) checks kind, title and body. Publication time falls back to event time when the tag is missing or fails unsigned decimal parsing. TS also accepts negative seconds, hexadecimal prefixes, and partial numbers such as `99later`. |
 | content, hash-addressed HTTP(S) media links | Partial | [Content helper](../src/content.rs) scans delimited HTTP(S) links for URL path hash claims. General note parsing and metadata joining remain open. |
@@ -39,7 +39,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | loaders, timeline paging | Deviated | [Changing caps](READ-EXPERIMENTS.md#timeline) keep gaps visible in the [history cursor](../src/sdk/history.rs). |
 | loaders, automatic batching and address lookup | Unassessed | Check sharing, cancellation and source scope before choosing a policy. |
 | signers, read-only identity | Ported | [ReadOnlySigner](../src/event/readonly.rs) returns the supplied public key and denies signing through rust-nostr. See [readonly-signer](../tests/behavior_reference.rs). |
-| signers and accounts, active signer and multiple identities | Deferred | Establish grant and persistence rules first. See lessons 34 and 35. |
+| signers and accounts, active signer and multiple identities | Partial | [Host signing](../src/event/signing.rs) checks approval before dispatch and on reply. The host owns account selection, request correlation and revocation. See lessons 34 and 35. |
 | actions, follow, mute and bookmark writes | Deferred | Need an authorized signer and per-destination outcomes. |
 | react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#which-product-owns-a-feature). |
 | sqlite, persistent event store | Partial | [Unix checkpoints](ARCHITECTURE.md#local-restart-checkpoints) restore retained events and rank history from a trusted local file. SQLite and automatic persistence remain deferred. |
