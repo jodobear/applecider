@@ -70,6 +70,160 @@ fn snapshot(store: &EventStore) -> Vec<String> {
     .collect()
 }
 
+#[tokio::test]
+async fn a_restored_relay_list_needs_a_fresh_destination_choice() {
+  use applecider::{
+    relay::{WebSocketPool, WebSocketRelayFactory},
+    sdk::{RelayPurpose, WebSocketClient, relay_list_filter},
+  };
+  use futures_util::SinkExt;
+  use serde_json::{Value, json};
+  use std::time::Duration;
+  use tokio::{net::TcpListener, time::timeout};
+  use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+  const DEADLINE: Duration = Duration::from_secs(3);
+
+  async fn respond(peer: &TcpListener, filter: Value, events: &[Value]) {
+    let mut socket = accept_async(peer.accept().await.unwrap().0).await.unwrap();
+    let receive = |value: Result<Message, tokio_tungstenite::tungstenite::Error>| {
+      serde_json::from_str::<Value>(&value.unwrap().into_text().unwrap()).unwrap()
+    };
+    let request = receive(socket.next().await.unwrap());
+    let id = request[1].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(request, json!(["REQ", id, filter]));
+    for row in events {
+      socket
+        .send(Message::text(json!(["EVENT", id, row]).to_string()))
+        .await
+        .unwrap();
+    }
+    socket
+      .send(Message::text(json!(["EOSE", id]).to_string()))
+      .await
+      .unwrap();
+    assert_eq!(receive(socket.next().await.unwrap()), json!(["CLOSE", id]));
+    assert!(matches!(
+      socket.next().await,
+      None | Some(Ok(Message::Close(_)))
+    ));
+  }
+
+  timeout(Duration::from_secs(10), async {
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+      peers.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let urls: Vec<_> = peers
+      .iter()
+      .map(|p| RelayIdentity::try_new(format!("ws://{}", p.local_addr().unwrap())).unwrap())
+      .collect();
+    let list = fixtures::signed(
+      3,
+      10002,
+      45,
+      &[
+        &["r", urls[1].as_str()],
+        &["r", urls[2].as_str(), "write"],
+        &["r", urls[3].as_str()],
+      ],
+      "",
+    );
+    let author = list.as_event().pubkey.parse().unwrap();
+    let mut forged = json!(list.as_event());
+    forged["content"] = json!("changed");
+    let events = [forged, json!(list.as_event())];
+    let dir = Scratch::new();
+    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default()).unwrap();
+    let network = tokio::spawn(network);
+    let source = pool.relay(urls[0].as_str()).unwrap();
+    let (client, driver) = WebSocketClient::open(EventStore::new(), capacity(3), || NOW);
+    let task = tokio::spawn(driver);
+    let original = async {
+      let report = client
+        .refresh(&source, relay_list_filter(author), DEADLINE)
+        .await
+        .unwrap();
+      assert!(report.is_complete());
+      assert_eq!((report.invalid, report.accepted), (1, 1));
+      let preview = client
+        .relay_routes(
+          author,
+          45..=45,
+          RelayPurpose::AuthorPosts,
+          &urls[1..2],
+          capacity(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(preview.relays, urls[1..2]);
+      assert_eq!(preview.omitted, 2);
+      client.shutdown();
+      let store = task.await.unwrap();
+      pool.shutdown();
+      network.await.unwrap().unwrap();
+      store.save_checkpoint(&dir.path(), BUDGET).unwrap();
+    };
+    tokio::join!(
+      original,
+      respond(
+        &peers[0],
+        json!({"authors":[list.as_event().pubkey],"kinds":[10002],"limit":1}),
+        &events
+      )
+    );
+
+    let restored = EventStore::load_checkpoint(&dir.path(), BUDGET).unwrap();
+    let (client, driver) = WebSocketClient::open(restored, capacity(3), || NOW);
+    let task = tokio::spawn(driver);
+    let preview = |allowed| {
+      client.relay_routes(
+        author,
+        45..=45,
+        RelayPurpose::AuthorPosts,
+        allowed,
+        capacity(1),
+      )
+    };
+    assert!(preview(&[]).await.unwrap().unwrap().relays.is_empty());
+    let selected = preview(&urls[2..3]).await.unwrap().unwrap();
+    assert_eq!(selected.relays, urls[2..3]);
+    assert_eq!(selected.list_id, list.as_event().id);
+    let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default()).unwrap();
+    let network = tokio::spawn(network);
+    let relay = pool.relay(selected.relays[0].as_str()).unwrap();
+    let feed = json!({"authors":[list.as_event().pubkey],"kinds":[1],"limit":3});
+    let read = async {
+      let report = client
+        .refresh(
+          &relay,
+          serde_json::from_value(feed.clone()).unwrap(),
+          DEADLINE,
+        )
+        .await
+        .unwrap();
+      assert!(report.is_complete());
+      assert_eq!(report.accepted, 0);
+      client.shutdown();
+      assert_eq!(task.await.unwrap().len(), 1);
+      pool.shutdown();
+      network.await.unwrap().unwrap();
+    };
+    tokio::join!(read, respond(&peers[2], feed.clone(), &[]));
+    for peer in peers {
+      assert!(
+        timeout(Duration::from_millis(20), peer.accept())
+          .await
+          .is_err()
+      );
+    }
+  })
+  .await
+  .unwrap();
+}
+
 #[test]
 fn restart_preserves_rank_changes_without_a_revision() {
   let relay = RelayIdentity::try_new("wss://source.example/").unwrap();

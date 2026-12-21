@@ -66,7 +66,9 @@
 //! ```
 
 mod history;
+mod routes;
 pub use history::{History, HistoryPage, PageProgress};
+pub use routes::{RelayPurpose, RelayRoutes, RouteError, relay_list_filter};
 
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};
