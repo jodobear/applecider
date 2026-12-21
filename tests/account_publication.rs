@@ -1,7 +1,10 @@
 //! One-shot publication with independent caller-controlled grants.
 use applecider::{
   event::{SignError, note_draft},
-  relay::{PoolConfig, Relay, RelayConfig, RelayFactory, RelayIdentity, WebSocketRelayFactory},
+  relay::{
+    PoolConfig, PublishError, Relay, RelayConfig, RelayFactory, RelayIdentity,
+    WebSocketRelayFactory,
+  },
   sdk::{AccountSession, Attempt, PlanError},
   streams::{Capacity, Driver, DriverError},
 };
@@ -149,7 +152,7 @@ async fn independent_peers_preserve_negative_and_uncertain_outcomes_without_rese
       })
       .collect();
     assert!(
-      matches!(results.as_slice(),[Attempt::Accepted(a),Attempt::Rejected(b),Attempt::Unknown(Some(_)),Attempt::Denied] if a=="observed" && b=="observed")
+      matches!(results.as_slice(),[Attempt::Accepted(a),Attempt::Rejected(b),Attempt::Unknown(Some(PublishError::Timeout { duration })),Attempt::Denied] if a=="observed" && b=="observed" && *duration == Duration::from_millis(750))
     );
     for peer in peers {
       assert!(
@@ -297,6 +300,7 @@ async fn revoking_pending_signing_releases_the_reply_receiver() {
 struct FailingFactory {
   setup: RelayIdentity,
   early: RelayIdentity,
+  stalled: RelayIdentity,
 }
 
 impl RelayFactory for FailingFactory {
@@ -314,6 +318,7 @@ impl RelayFactory for FailingFactory {
     }
     let (relay, driver) = WebSocketRelayFactory.create(identity, config).unwrap();
     let early = identity == &self.early;
+    let stalled = identity == &self.stalled;
     Ok((
       relay,
       Box::pin(async move {
@@ -321,6 +326,9 @@ impl RelayFactory for FailingFactory {
           return Err(DriverError("early".into()));
         }
         driver.await?;
+        if stalled {
+          std::future::pending::<()>().await;
+        }
         Err(DriverError("retirement".into()))
       }),
     ))
@@ -330,25 +338,37 @@ impl RelayFactory for FailingFactory {
 #[tokio::test]
 async fn setup_and_retirement_errors_preserve_each_known_result() {
   let mut peers = Vec::new();
-  for _ in 0..3 {
+  for _ in 0..4 {
     peers.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
   }
   let relays: Vec<_> = peers.iter().map(destination).collect();
   let factory = FailingFactory {
     setup: relays[0].clone(),
     early: relays[1].clone(),
+    stalled: relays[3].clone(),
   };
-  let account = session(3);
+  let account = session(4);
   let event = verified(NOTE_60);
-  let policy = config(Duration::from_secs(2));
+  let mut conn = applecider::transport::ConnectionConfig::default();
+  conn.websocket.close_timeout = Duration::from_millis(500);
+  let policy = config(Duration::from_secs(2)).with_connection_config(conn);
   let publish = account.publish_once(&event, &relays, &factory, &policy, |_, _| true);
-  let (result, ()) = timeout(Duration::from_secs(5), async {
-    tokio::join!(publish, serve(&peers[2], Some(true), None))
+  let (result, (), ()) = timeout(Duration::from_secs(5), async {
+    tokio::join!(
+      publish,
+      serve(&peers[2], Some(true), None),
+      serve(&peers[3], Some(false), None)
+    )
   })
   .await
   .unwrap();
   let rows = result.unwrap();
-  assert_eq!(rows.len(), 3);
+  assert_eq!(rows.len(), 4);
+  assert!(matches!(&rows[3].outcome, Attempt::Rejected(s) if s=="observed"));
+  assert_eq!(
+    rows[3].retirement.as_ref().unwrap_err().0,
+    "publication driver retirement timed out"
+  );
   assert!(matches!(&rows[0].outcome, Attempt::Setup(e) if e.to_string()=="setup"));
   assert!(rows[0].retirement.is_ok());
   assert!(matches!(rows[1].outcome, Attempt::Unknown(None)));
@@ -362,4 +382,32 @@ async fn setup_and_retirement_errors_preserve_each_known_result() {
         .is_err()
     );
   }
+}
+
+#[tokio::test]
+async fn failed_handshake_rules_out_publication() {
+  let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let targets = [destination(&peer)];
+  let account = session(1);
+  let note = verified(NOTE_60);
+  let policy = config(Duration::from_secs(2));
+  let publish = account.publish_once(&note, &targets, &WebSocketRelayFactory, &policy, |_, _| {
+    true
+  });
+  let (result, ()) = timeout(Duration::from_secs(4), async {
+    tokio::join!(publish, async { drop(peer.accept().await.unwrap()) })
+  })
+  .await
+  .unwrap();
+  let rows = result.unwrap();
+  assert!(matches!(
+    rows[0].outcome,
+    Attempt::Unsent(PublishError::Admission(_))
+  ));
+  assert!(rows[0].retirement.is_ok());
+  assert!(
+    timeout(Duration::from_millis(20), peer.accept())
+      .await
+      .is_err()
+  );
 }

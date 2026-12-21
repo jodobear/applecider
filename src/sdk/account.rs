@@ -5,7 +5,7 @@ use crate::{
   relay::{
     PoolConfig, PoolConfigError, PublishError, RelayFactory, RelayIdentity, TypedRelaySocket,
   },
-  streams::{Capacity, DriverError, Shutdown},
+  streams::{Capacity, DriverError, Shutdown, deadline_after},
 };
 use futures_util::{StreamExt, future::join_all};
 use nostr::{event::UnsignedEvent, key::PublicKey};
@@ -43,7 +43,14 @@ impl fmt::Display for PlanError {
   }
 }
 
-impl std::error::Error for PlanError {}
+impl std::error::Error for PlanError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Config(error) => Some(error),
+      _ => None,
+    }
+  }
+}
 
 /// Outcome at one destination. Acknowledgement text is untrusted relay data.
 #[derive(Debug)]
@@ -110,8 +117,12 @@ impl AccountSession {
   ///
   /// The host owns durable claims and grant lifetime. Record intent before
   /// polling. This call drives each relay inline without retries, then signals
-  /// shutdown and waits for retirement. Revoke and await the call to collect
-  /// outcomes. Dropping it leaves any dispatched publication uncertain.
+  /// shutdown and waits up to the configured WebSocket close timeout for
+  /// each driver. A stalled driver is dropped and reported separately from
+  /// any acknowledgement. The factory must keep driver polls nonblocking
+  /// and own its resources until the driver finishes or is dropped.
+  /// Revoke and await the call to collect outcomes. Dropping the call leaves
+  /// any dispatched publication uncertain.
   pub async fn publish_once<F: RelayFactory>(
     &self,
     event: &VerifiedEvent,
@@ -162,9 +173,12 @@ impl AccountSession {
         .activate();
       let reply = tokio::select! {
         biased;
-        _ = self.stop.cancelled()=>None,
-        reply=operation.next()=>reply,
-        retirement=&mut driver=>return Publication{outcome:Attempt::Unknown(None),retirement},
+        _ = self.stop.cancelled() => None,
+        reply = operation.next() => reply,
+        retirement = &mut driver => return Publication {
+          outcome: Attempt::Unknown(None),
+          retirement,
+        },
       };
       drop(operation);
       relay.shutdown();
@@ -177,9 +191,17 @@ impl AccountSession {
         Some(Err(e)) => Attempt::Unknown(Some(e)),
         None => Attempt::Unknown(None),
       };
+      let deadline = deadline_after(config.connection_config().websocket.close_timeout);
+      let retirement = tokio::time::timeout_at(deadline, driver)
+        .await
+        .unwrap_or_else(|_| {
+          Err(DriverError(
+            "publication driver retirement timed out".into(),
+          ))
+        });
       Publication {
         outcome,
-        retirement: driver.await,
+        retirement,
       }
     });
     Ok(join_all(sends).await)
