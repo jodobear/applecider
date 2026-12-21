@@ -2,6 +2,7 @@ use super::fixtures::{FakeConnector, fake_transport, wait_for_state};
 use super::*;
 
 enum Block {
+  FailReady,
   FailSend(Arc<AtomicUsize>),
   Flush,
   Ready(Arc<AtomicBool>),
@@ -185,6 +186,9 @@ impl Stream for BlockedTransport {
 impl Sink<SocketFrame> for BlockedTransport {
   type Error = ConnectionError;
   fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    if let Block::FailReady = &self.at {
+      return Poll::Ready(Err(ConnectionError::Write("not ready".into())));
+    }
     if let Block::ReadyUntil { blocked, polled } = &self.at
       && blocked.load(Ordering::Acquire)
     {
@@ -1017,7 +1021,12 @@ async fn shutdown_sends_only_typed_request_cleanup_on_the_original_session() {
   for id in ["feed", "profile"] {
     let req = SocketFrame::Text(format!(r#"["REQ","{id}",{{}}]"#));
     lease.send(req.clone()).await.unwrap();
-    assert_eq!(peer.outgoing.recv().await, Some(req));
+    assert_eq!(
+      timeout(Duration::from_secs(1), peer.outgoing.recv())
+        .await
+        .expect("expected outgoing frame"),
+      Some(req)
+    );
   }
 
   // Stop before the driver can dequeue any of these writes.
@@ -1036,7 +1045,9 @@ async fn shutdown_sends_only_typed_request_cleanup_on_the_original_session() {
   ));
   for id in ["feed", "profile"] {
     assert_eq!(
-      peer.outgoing.recv().await,
+      timeout(Duration::from_secs(1), peer.outgoing.recv())
+        .await
+        .expect("expected outgoing frame"),
       Some(SocketFrame::Text(format!(r#"["CLOSE","{id}"]"#)))
     );
   }
@@ -1075,7 +1086,9 @@ async fn request_cleanup_and_socket_close_share_one_shutdown_deadline() {
       assert!(polled.load(Ordering::Acquire));
     } else {
       assert_eq!(
-        peer.outgoing.recv().await,
+        timeout(Duration::from_secs(1), peer.outgoing.recv())
+          .await
+          .expect("expected outgoing frame"),
         Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
       );
     }
@@ -1109,7 +1122,9 @@ async fn failed_request_cleanup_never_retries_or_advances_to_another_write() {
   let codec = Nip01Codec::new(socket.for_operation());
   codec.close_req("feed".into()).unwrap();
   assert_eq!(
-    peer.outgoing.recv().await,
+    timeout(Duration::from_secs(1), peer.outgoing.recv())
+      .await
+      .expect("expected outgoing frame"),
     Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
   );
   codec.close_req("profile".into()).unwrap();
@@ -1151,7 +1166,9 @@ async fn request_cleanup_survives_shutdown_while_ordinary_write_waits_for_readin
   driver.await.unwrap().unwrap();
   let outcome = ordinary.await;
   assert_eq!(
-    peer.outgoing.recv().await,
+    timeout(Duration::from_secs(1), peer.outgoing.recv())
+      .await
+      .expect("expected outgoing frame"),
     Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
   );
   assert!(peer.outgoing.try_recv().is_err());
@@ -1186,7 +1203,9 @@ async fn request_cleanup_stops_when_flush_resumes_at_deadline() {
   codec.close_req("feed".into()).unwrap();
   assert!(driver.as_mut().now_or_never().is_none());
   assert_eq!(
-    peer.outgoing.recv().await,
+    timeout(Duration::from_secs(1), peer.outgoing.recv())
+      .await
+      .expect("expected outgoing frame"),
     Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
   );
   codec.close_req("profile".into()).unwrap();
@@ -1222,4 +1241,68 @@ async fn request_cleanup_stops_after_first_failed_send_at_shutdown() {
   assert_eq!(attempts.load(Ordering::SeqCst), 1);
   assert!(peer.outgoing.try_recv().is_err());
   assert!(peer.closed.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cleanup_requires_a_successful_flush_and_ready_sink() {
+  use crate::relay::{Nip01Codec, TypedRelaySocket};
+
+  for at in [
+    Block::FailReady,
+    Block::FailFlushAfter(Arc::new(AtomicBool::new(true))),
+  ] {
+    let (inner, mut peer) = fake_transport();
+    let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport { inner, at }))]);
+    let (socket, driver) =
+      managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let lease = socket.lease();
+    lease.wait_open().await.unwrap();
+    let codec = Nip01Codec::new(socket.for_operation());
+    codec.close_req("feed".into()).unwrap();
+    socket.shutdown();
+    timeout(Duration::from_secs(1), driver)
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    assert!(peer.outgoing.try_recv().is_err());
+    assert!(peer.closed.load(Ordering::Acquire));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cleanup_does_not_drain_after_peer_failure() {
+  use crate::relay::{Nip01Codec, TypedRelaySocket};
+
+  let (transport, mut peer) = fake_transport();
+  let connector = FakeConnector::new(vec![Ok(transport)]);
+  let (socket, driver) = managed_socket_with_connector(
+    "wss://example.test",
+    ConnectionConfig::default(),
+    connector.clone(),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let codec = Nip01Codec::new(socket.for_operation());
+  let req = SocketFrame::Text(r#"["REQ","feed",{}]"#.into());
+  lease.send(req.clone()).await.unwrap();
+  assert_eq!(peer.outgoing.try_recv().unwrap(), req);
+  let error = ConnectionError::Read("peer failed".into());
+  peer.incoming.send(Err(error.clone())).unwrap();
+  codec.close_req("feed".into()).unwrap();
+  wait_for_state(&socket, |s| matches!(s, ConnectionState::Dormant)).await;
+  assert_eq!(lease.wait_open().await, Err(LeaseSendError::Write(error)));
+  socket.shutdown();
+  timeout(Duration::from_secs(1), driver)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(peer.outgoing.try_recv().is_err());
+  assert!(peer.closed.load(Ordering::Acquire));
+  assert_eq!(connector.attempts.load(Ordering::SeqCst), 1);
 }
