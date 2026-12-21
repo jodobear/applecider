@@ -2,8 +2,13 @@ use super::fixtures::{FakeConnector, fake_transport, wait_for_state};
 use super::*;
 
 enum Block {
+  FailSend(Arc<AtomicUsize>),
   Flush,
   Ready(Arc<AtomicBool>),
+  ReadyUntil {
+    blocked: Arc<AtomicBool>,
+    polled: Arc<AtomicBool>,
+  },
   FlushAndClose,
   FlushUntil(Arc<AtomicBool>),
   FailFlushAfter(Arc<AtomicBool>),
@@ -180,6 +185,12 @@ impl Stream for BlockedTransport {
 impl Sink<SocketFrame> for BlockedTransport {
   type Error = ConnectionError;
   fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    if let Block::ReadyUntil { blocked, polled } = &self.at
+      && blocked.load(Ordering::Acquire)
+    {
+      polled.store(true, Ordering::Release);
+      return Poll::Pending;
+    }
     if let Block::Ready(polled) = &self.at {
       polled.store(true, Ordering::Release);
       return Poll::Pending;
@@ -187,6 +198,10 @@ impl Sink<SocketFrame> for BlockedTransport {
     self.inner.as_mut().poll_ready(cx)
   }
   fn start_send(mut self: Pin<&mut Self>, frame: SocketFrame) -> Result<(), Self::Error> {
+    if let Block::FailSend(attempts) = &self.at {
+      attempts.fetch_add(1, Ordering::SeqCst);
+      return Err(ConnectionError::Write("send failed".into()));
+    }
     if let Block::Busy(counts) = &self.at
       && counts.1.fetch_add(1, Ordering::SeqCst) == 0
     {
@@ -1101,6 +1116,110 @@ async fn failed_request_cleanup_never_retries_or_advances_to_another_write() {
   release.store(true, Ordering::Release);
   socket.shutdown();
   driver.await.unwrap().unwrap();
+  assert!(peer.outgoing.try_recv().is_err());
+  assert!(peer.closed.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cleanup_survives_shutdown_while_ordinary_write_waits_for_readiness() {
+  use crate::relay::{Nip01Codec, TypedRelaySocket};
+
+  let (transport, mut peer) = fake_transport();
+  let blocked = Arc::new(AtomicBool::new(true));
+  let polled = Arc::new(AtomicBool::new(false));
+  let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+    inner: transport,
+    at: Block::ReadyUntil {
+      blocked: blocked.clone(),
+      polled: polled.clone(),
+    },
+  }))]);
+  let (socket, driver) =
+    managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+      .unwrap();
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let codec = Nip01Codec::new(socket.for_operation());
+  let mut ordinary = Box::pin(socket.send_tracked(SocketFrame::Text("publish".into())));
+  assert!(ordinary.as_mut().now_or_never().is_none());
+  tokio::task::yield_now().await;
+  assert!(polled.load(Ordering::Acquire));
+  codec.close_req("feed".into()).unwrap();
+  socket.shutdown();
+  blocked.store(false, Ordering::Release);
+  driver.await.unwrap().unwrap();
+  let outcome = ordinary.await;
+  assert_eq!(
+    peer.outgoing.recv().await,
+    Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
+  );
+  assert!(peer.outgoing.try_recv().is_err());
+  assert!(matches!(
+    outcome,
+    Err(WriteFailure::Unsent(LeaseSendError::DriverStopped))
+  ));
+  assert!(peer.closed.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cleanup_stops_when_flush_resumes_at_deadline() {
+  use crate::relay::{Nip01Codec, TypedRelaySocket};
+
+  let (transport, mut peer) = fake_transport();
+  let release = Arc::new(AtomicBool::new(false));
+  let at = Block::FlushUntil(release.clone());
+  let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+    inner: transport,
+    at,
+  }))]);
+  let mut config = ConnectionConfig::default();
+  let delay = Duration::from_millis(150);
+  config.websocket.close_timeout = delay;
+  let (socket, driver) =
+    managed_socket_with_connector("wss://example.test", config, connector).unwrap();
+  tokio::pin!(driver);
+  let lease = socket.lease();
+  assert!(driver.as_mut().now_or_never().is_none());
+  lease.wait_open().await.unwrap();
+  let codec = Nip01Codec::new(socket.for_operation());
+  codec.close_req("feed".into()).unwrap();
+  assert!(driver.as_mut().now_or_never().is_none());
+  assert_eq!(
+    peer.outgoing.recv().await,
+    Some(SocketFrame::Text(r#"["CLOSE","feed"]"#.into()))
+  );
+  codec.close_req("profile".into()).unwrap();
+  socket.shutdown();
+  assert!(driver.as_mut().now_or_never().is_none());
+  tokio::time::advance(delay).await;
+  release.store(true, Ordering::Release);
+  driver.await.unwrap();
+  assert!(peer.outgoing.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cleanup_stops_after_first_failed_send_at_shutdown() {
+  use crate::relay::{Nip01Codec, TypedRelaySocket};
+
+  let (transport, mut peer) = fake_transport();
+  let attempts = Arc::new(AtomicUsize::new(0));
+  let connector = FakeConnector::new(vec![Ok(Box::pin(BlockedTransport {
+    inner: transport,
+    at: Block::FailSend(attempts.clone()),
+  }))]);
+  let (socket, driver) =
+    managed_socket_with_connector("wss://example.test", ConnectionConfig::default(), connector)
+      .unwrap();
+  let driver = tokio::spawn(driver);
+  let lease = socket.lease();
+  lease.wait_open().await.unwrap();
+  let codec = Nip01Codec::new(socket.for_operation());
+  codec.close_req("feed".into()).unwrap();
+  codec.close_req("profile".into()).unwrap();
+  socket.shutdown();
+  driver.await.unwrap().unwrap();
+  assert_eq!(attempts.load(Ordering::SeqCst), 1);
   assert!(peer.outgoing.try_recv().is_err());
   assert!(peer.closed.load(Ordering::Acquire));
 }

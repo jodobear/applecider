@@ -1221,7 +1221,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum SocketProgress {
   Incoming(Option<Result<SocketFrame, ConnectionError>>),
-  Written(Result<(), ConnectionError>),
+  Written(Result<(), LeaseSendError>),
 }
 
 struct InFlightWrite {
@@ -1236,18 +1236,27 @@ impl InFlightWrite {
   fn poll(
     &mut self,
     transport: &mut BoxTransport,
+    shared: &ManagerState,
     cx: &mut Context<'_>,
-  ) -> Poll<Result<(), ConnectionError>> {
+  ) -> Poll<Result<(), LeaseSendError>> {
     if self.frame.is_some() {
-      std::task::ready!(transport.as_mut().poll_ready(cx))?;
+      std::task::ready!(transport.as_mut().poll_ready(cx)).map_err(LeaseSendError::Write)?;
+      // Readiness can race shutdown while this write waits inside select.
+      if shared.should_stop() {
+        return Poll::Ready(Err(LeaseSendError::DriverStopped));
+      }
       if let Some(cleanup) = self.cleanup.as_mut() {
         cleanup.arm();
       }
       transport
         .as_mut()
-        .start_send(self.frame.take().expect("ready frame"))?;
+        .start_send(self.frame.take().expect("ready frame"))
+        .map_err(LeaseSendError::Write)?;
     }
-    transport.as_mut().poll_flush(cx)
+    transport
+      .as_mut()
+      .poll_flush(cx)
+      .map_err(LeaseSendError::Write)
   }
 }
 
@@ -1367,7 +1376,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
         return Poll::Ready(SocketProgress::Incoming(incoming));
       }
       if let Some(write) = in_flight.as_mut()
-        && let Poll::Ready(outcome) = write.poll(&mut transport, cx)
+        && let Poll::Ready(outcome) = write.poll(&mut transport, &shared, cx)
       {
         return Poll::Ready(SocketProgress::Written(outcome));
       }
@@ -1416,7 +1425,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
                 let _ = result.send(Ok(write.cleanup));
               }
             }
-            Err(error) => break LeaseSendError::Write(error),
+            Err(error) => break error,
           }
         }
       },
@@ -1458,13 +1467,21 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
       Command::Cleanup(frame) => pending.push(frame),
     }
   }
-  let _ = bounded_close(config.websocket.close_timeout, async {
+  let deadline = deadline_after(config.websocket.close_timeout);
+  let _ = tokio::time::timeout_at(deadline, async {
     if matches!(terminal, LeaseSendError::DriverStopped)
       && !pending.is_empty()
       && transport.flush().await.is_ok()
     {
       for frame in pending {
-        if transport.send(frame).await.is_err() {
+        // A ready sink can win the same poll as the timeout. Check the
+        // absolute limit at admission, including after stalled readiness.
+        let ready = std::future::poll_fn(|cx| transport.as_mut().poll_ready(cx)).await;
+        if ready.is_err()
+          || Instant::now() >= deadline
+          || transport.as_mut().start_send(frame).is_err()
+          || transport.flush().await.is_err()
+        {
           break;
         }
       }
