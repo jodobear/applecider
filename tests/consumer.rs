@@ -55,13 +55,25 @@ impl Probe {
       .expect("consumer stopped early")
   }
 
-  async fn finish(&mut self, success: bool) {
+  async fn finish(&mut self, success: bool, case: impl std::fmt::Debug) {
     while self.0.try_wait().unwrap().is_none() {
       tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(self.0.wait().unwrap().success(), success);
-    assert_eq!(self.1.recv().await, None);
+    let status = self.0.wait().unwrap();
+    let code = status.code().expect("consumer terminated by signal");
+    assert_eq!(code == 0, success, "{case:?} unexpected exit ({code})");
+    assert_eq!(self.1.recv().await, None, "{case:?} unexpected output");
   }
+}
+
+// A fast failing child can exit before accept wins. Connections remain queued.
+async fn no_connection(listener: &TcpListener, reason: &str) {
+  assert!(
+    tokio::time::timeout(Duration::from_millis(50), listener.accept())
+      .await
+      .is_err(),
+    "{reason}"
+  );
 }
 
 type Socket = WebSocketStream<TcpStream>;
@@ -86,6 +98,16 @@ async fn request(socket: &mut Socket, live: Option<&str>) -> (String, Filter) {
   }
 }
 
+async fn history_request(socket: &mut Socket, live: &str, until: u64) -> (String, Filter) {
+  let (sub, filter) = request(socket, Some(live)).await;
+  assert_ne!(sub, live);
+  assert_eq!(
+    json!(filter),
+    json!({"kinds":[1],"since":98,"until":until,"limit":7})
+  );
+  (sub, filter)
+}
+
 async fn send(socket: &mut Socket, message: Value) {
   socket
     .send(Message::text(message.to_string()))
@@ -93,7 +115,14 @@ async fn send(socket: &mut Socket, message: Value) {
     .unwrap();
 }
 
-async fn exercise(first_cap: usize) {
+#[derive(Debug)]
+enum HistoryReply {
+  Capped(usize),
+  Closed,
+  ForgedThenEose,
+}
+
+async fn exercise(history: HistoryReply) {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let mut probe = Probe::start(&listener, &event(NOTE_60));
   assert_eq!(probe.line().await, format!("cached {}", id(NOTE_60)));
@@ -122,7 +151,7 @@ async fn exercise(first_cap: usize) {
   );
   send(&mut socket, json!(["EVENT", live, event(CAROL_NOTE_2100)])).await;
   assert_eq!(probe.line().await, format!("live {}", id(CAROL_NOTE_2100)));
-  if first_cap == 5 {
+  if matches!(history, HistoryReply::Capped(5)) {
     assert_eq!(probe.line().await, "timeout");
     // Allow local scheduling/transport delay between starting the request
     // and observing REQ, but reject an immediate fabricated timeout.
@@ -134,15 +163,34 @@ async fn exercise(first_cap: usize) {
     // Only settle the refresh after the app has printed a live update.
     send(&mut socket, json!(["EOSE", profile])).await;
   }
-  if first_cap == 0 {
-    let (sub, _) = request(&mut socket, Some(&live)).await;
-    send(&mut socket, json!(["CLOSED", sub, "blocked"])).await;
-    drop(socket);
-    probe.finish(false).await;
-    return;
-  }
   let mut notes: Vec<Event> =
     serde_json::from_str(include_str!("profile_trace/sdk/history.json")).unwrap();
+  let HistoryReply::Capped(first_cap) = history else {
+    let (sub, _) = history_request(&mut socket, &live, 105).await;
+    if matches!(history, HistoryReply::Closed) {
+      send(&mut socket, json!(["CLOSED", sub, "blocked"])).await;
+    } else {
+      // A valid row can commit before a rejected copy interrupts the page.
+      send(&mut socket, json!(["EVENT", sub, notes[0]])).await;
+      notes[0].content.clear();
+      send(&mut socket, json!(["EVENT", sub, notes[0]])).await;
+      send(&mut socket, json!(["EOSE", sub])).await;
+    }
+    // Keep the relay available so a disconnect cannot mask an unwanted retry.
+    while let Some(frame) = socket.next().await {
+      let frame = frame.unwrap();
+      if frame.is_close() {
+        break;
+      }
+      if frame.is_text() || frame.is_binary() {
+        let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(wire[0], "CLOSE", "unexpected work after interrupted page");
+      }
+    }
+    probe.finish(false, history).await;
+    no_connection(&listener, "reconnected after interrupted page").await;
+    return;
+  };
   notes.sort_by_key(|row| (std::cmp::Reverse(row.created_at), row.id.clone()));
   let mut expected = vec![event(NOTE_60), event(CAROL_NOTE_2100)];
   // Expected inclusive bounds for this fixture. The small relay leaves one
@@ -153,12 +201,7 @@ async fn exercise(first_cap: usize) {
     _ => unreachable!(),
   };
   for (i, until) in bounds.iter().enumerate() {
-    let (sub, filter) = request(&mut socket, Some(&live)).await;
-    assert_ne!(sub, live);
-    assert_eq!(
-      json!(filter),
-      json!({"kinds":[1],"since":98,"until":until,"limit":7})
-    );
+    let (sub, filter) = history_request(&mut socket, &live, *until).await;
     let cap = if i == 0 { first_cap } else { 2 };
     for row in notes.iter().filter(|r| filter.matches(r)).take(cap) {
       send(&mut socket, json!(["EVENT", sub, row])).await;
@@ -174,7 +217,7 @@ async fn exercise(first_cap: usize) {
   let ids: Vec<_> = expected.iter().map(|e| e.id.as_str()).collect();
   assert_eq!(probe.line().await, format!("feed {}", ids.join(" ")));
   drop(socket);
-  probe.finish(true).await;
+  probe.finish(true, history).await;
 }
 
 #[tokio::test]
@@ -188,19 +231,13 @@ async fn public_feed() {
     tokio::select! {
       biased;
       _ = listener.accept() => panic!("contacted relay with invalid input"),
-      _ = probe.finish(false) => {}
+      _ = probe.finish(false, "invalid cache") => {}
     }
-    // A fast failing child can exit before accept wins the select. TCP
-    // connections remain queued after exit, so check once more.
-    assert!(
-      tokio::time::timeout(Duration::from_millis(50), listener.accept())
-        .await
-        .is_err(),
-      "contacted relay with invalid input"
-    );
-    exercise(5).await;
-    exercise(7).await;
-    exercise(0).await;
+    no_connection(&listener, "contacted relay with invalid input").await;
+    exercise(HistoryReply::Capped(5)).await;
+    exercise(HistoryReply::Capped(7)).await;
+    exercise(HistoryReply::Closed).await;
+    exercise(HistoryReply::ForgedThenEose).await;
   })
   .await
   .expect("consumer stalled");
@@ -249,11 +286,14 @@ from urllib.parse import urlparse
 mode = os.environ['CONSUMER_FLAW']
 data = sys.stdin.buffer.read()
 invalid = not json.loads(data)['content']
-if mode == 'premature-timeout' and not invalid:
+if mode in ('premature-timeout', 'forged-eose-success') and not invalid:
     counter = pathlib.Path(os.environ['CONSUMER_COUNTER'])
     count = int(counter.read_text()) if counter.exists() else 0
     counter.write_text(str(count + 1))
-    if count:
+    # Valid inputs run capped pages twice, then CLOSED, then forgery + EOSE.
+    if mode == 'forged-eose-success' and count == 3:
+        mode = 'interrupted-success'
+    elif count:
         mode = 'positive'
 if mode == 'invalid-network' and invalid:
     url = urlparse(sys.argv[1])
@@ -297,6 +337,7 @@ sys.exit(0 if mode == 'interrupted-success' and not invalid else code)
     "missing-timeout",
     "premature-timeout",
     "interrupted-success",
+    "forged-eose-success",
   ] {
     let output = Command::new(std::env::current_exe().unwrap())
       .args(["--ignored", "--exact", "public_feed", "--nocapture"])
@@ -312,6 +353,9 @@ sys.exit(0 if mode == 'interrupted-success' and not invalid else code)
     std::fs::write(project.join(format!("{flaw}.log")), log).unwrap();
     assert!(!output.status.success(), "evaluator accepted {flaw}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("public_feed ... FAILED"));
+    if flaw == "forged-eose-success" {
+      assert!(String::from_utf8_lossy(&output.stderr).contains("ForgedThenEose unexpected exit"));
+    }
   }
 }
 

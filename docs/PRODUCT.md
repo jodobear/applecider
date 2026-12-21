@@ -1,6 +1,8 @@
 # Applecider
 
-Applecider has two Rust products for Nostr software. **Library** supplies individual capabilities; **SDK** combines them into application workflows with explicit, configurable defaults. Both serve coding agents and human developers.
+Applecider's Rust **library** supplies reusable Nostr operations. The **SDK** combines them into application workflows with explicit, configurable defaults.
+
+Coding agents maintain Applecider and are primary users of both products. An agent building an app in another repository should be able to find an operation, recognize partial results and recover using public docs, examples and diagnostics. Keep those same paths usable for human developers.
 
 Applications first; relays, indexers and constrained devices should reuse protocol rules. Add infrastructure/platform support for concrete consumers. Check [current capabilities](../README.md#current-api) and [implementation limits](ARCHITECTURE.md#current-contract-limits) before relying on designs below.
 
@@ -32,6 +34,8 @@ Library owns independently reusable rules/operations. SDK owns coordination seve
 
 SDK uses supported library interfaces. Custom/built-in projections need equal snapshot/change access. Callers must be able to take control of one SDK operation without a second store/pool. Crate layout follows actual dependency/platform needs.
 
+Before turning a development tool into a supported feature, try the recurring task outside this checkout with the caller's own inputs. Check whether a compiling example or an existing command already solves it. Keep independent expectations and repository checks in development tools.
+
 Clients and relays share filter matching; relays also select history and enforce admission. Sharing matcher implies no production-relay commitment.
 
 ## First applications
@@ -46,6 +50,6 @@ Each app has its own repo, uses public interfaces. Intended workflows:
 ## How we judge both products
 
 - **Correctness.** Replay identical evidence, policy, time and relevant history. Compare answers, missing evidence and side effects. Use [TypeScript Applesauce](NOSTR-FIELD-GUIDE.md#evidence-and-scope) as the primary behavioral reference. Record deliberate differences and protect previously accepted cases.
-- **Usability.** Give a fresh coding agent an empty Rust project, public docs and a task. Test the library and SDK separately. Check whether the agent found and used the intended capability, rebuilt it unnecessarily or needed private source. Run the result against unseen cases. Record repairs alongside correctness. Repeat representative tasks with human developers.
+- **Usability.** Run the [fresh feed trial](TESTING.md#fresh-consumer-trial) for the SDK. Give a fresh library user a separate task and unseen cases, such as selecting a verified profile and reporting only the winning event's sources. Look for guesses, duplicated work and reliance on private source. Check failure handling and cleanup. Repeat representative tasks with human developers.
 - **Performance.** Target **100×** over pinned TypeScript Applesauce on comparable application workloads. Name each workload and metric before optimizing. Match inputs, verification, retention and delivered results. Report latency, throughput, memory and network work separately. Publish misses alongside wins. The [first pilot](READ-EXPERIMENTS.md#performance-pilot) covers two local workloads. See [performance criteria](TESTING.md#performance-target).
 - **Portability.** Keep deterministic rules usable without a network driver. Let small consumers omit unused transports and storage engines. Test each advertised target with the capabilities it actually runs.

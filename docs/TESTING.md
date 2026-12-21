@@ -123,6 +123,15 @@ For integration, run [`dev/integrate`](../dev/integrate) from a clean checkout. 
 3. Review the code before running it. Check for public APIs, one store, checked imports, SDK paging and cleanup on errors. Run `dev/consumer check PROJECT`. It builds offline and runs the binary against loopback WebSockets. Expected rejection cases can write diagnostics to stderr.
 4. Record compile attempts, source repairs and confusion. Reserve fresh blind trials for meaningful API, usability or discoverability changes; otherwise use `dev/consumer replay PROJECT`. The trial checks one live update within a bounded feed. It cannot establish arbitrary late-event handling or prove cleanup on every failure.
 
+When changing the evaluator, check that it rejects a plausible wrong answer. A consumer can see EOSE and wrongly print a final feed after a rejected history event. The [controls](../tests/consumer.rs) run the original first, then change one behavior at a time.
+
+On Unix, set `PROJECT` to the absolute directory that passed `check` or the new directory printed by a successful `replay`. Run from the Applecider checkout.
+
+```sh
+FEED_PROBE="$PROJECT/target/$(rustc --print host-tuple)/debug/feed-probe" \
+  cargo test --locked --test consumer -- --ignored --exact evaluator_rejects_flawed_consumers
+```
+
 ### Paired import and read check
 
 Run [`dev/bench/run 512 5 1000`](../dev/bench/run) for 512 signed notes, five measured pairs per verifier and 1,000 queries per selector. On Linux, use `taskset -c 5 dev/bench/run 8192 5 1000` to repeat the larger workload on an available CPU. Inputs support up to 65,536 notes. Use Node 26, npm, Rust release builds, curl, tar, sha256sum and lscpu. The runner checks the pinned source archive digest and installs locked JS dependencies in a temporary directory. Set `APPLESAUCE_ARCHIVE` to an absolute path for a cached tarball. With a populated npm cache, use `npm_config_offline=true`.
