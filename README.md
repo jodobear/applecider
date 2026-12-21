@@ -18,6 +18,8 @@ Use [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md#available-now) for a local
 
 `EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests. Routing and accounts remain design goals.
 
+Build a [marked reply](src/event/reply.rs) with `event::reply_draft`. Pass the verified root as both fields of `ReplyTarget` for a direct reply. For a nested reply, set `parent` to the selected reply. Approve the exact draft through [`event::sign_with`](src/event/signing.rs) before deciding where to publish. See the [signed thread test](tests/signing.rs).
+
 - `OperationSpec`: inert, cloneable factory. `.activate()` creates independent single-use `Operation`; first poll acquires demand. Drop cancels that consumer.
 - `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat. Use `Shared::with_host` to supply task scheduling and reset timers.
 - `transport`: WebSocket sessions, demand leases, idle keep-alive, construction cooldown. Passive state observation creates no demand. Lower-level `ManagedSocket::subscribe()` acquires demand immediately.
