@@ -571,10 +571,13 @@ impl WriteFailure {
   }
 }
 
+type WriteReceipt = oneshot::Sender<Result<Option<SendCleanup>, WriteFailure>>;
+
 enum Command {
+  Cleanup(SocketFrame),
   Send {
     frame: SocketFrame,
-    result: oneshot::Sender<Result<Option<SendCleanup>, WriteFailure>>,
+    result: WriteReceipt,
     cleanup: Option<SendCleanup>,
   },
 }
@@ -864,6 +867,19 @@ impl ManagedSocket {
   /// stream's `Drop` implementation.
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
     let (result, _response) = oneshot::channel();
+    self.try_enqueue(Command::Send {
+      frame,
+      result,
+      cleanup: None,
+    })
+  }
+
+  /// Only for protocol cleanup that may still run during local shutdown.
+  pub(crate) fn try_cleanup(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
+    self.try_enqueue(Command::Cleanup(frame))
+  }
+
+  fn try_enqueue(&self, command: Command) -> Result<(), LeaseSendError> {
     let scope = self.scope();
     let commands = match scope.state.borrow().clone() {
       SessionState::Open(commands) => commands,
@@ -872,11 +888,7 @@ impl ManagedSocket {
     };
     commands
       .commands
-      .try_send(Command::Send {
-        frame,
-        result,
-        cleanup: None,
-      })
+      .try_send(command)
       .map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => LeaseSendError::Saturated,
         mpsc::error::TrySendError::Closed(_) => commands.terminal_error(),
@@ -1209,12 +1221,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum SocketProgress {
   Incoming(Option<Result<SocketFrame, ConnectionError>>),
-  Written(Result<(), ConnectionError>),
+  Written(Result<(), LeaseSendError>),
 }
 
 struct InFlightWrite {
   frame: Option<SocketFrame>,
-  result: oneshot::Sender<Result<Option<SendCleanup>, WriteFailure>>,
+  // Only protocol cleanup has no acknowledgement channel.
+  result: Option<WriteReceipt>,
   cleanup: Option<SendCleanup>,
   deadline: Instant,
 }
@@ -1223,18 +1236,27 @@ impl InFlightWrite {
   fn poll(
     &mut self,
     transport: &mut BoxTransport,
+    shared: &ManagerState,
     cx: &mut Context<'_>,
-  ) -> Poll<Result<(), ConnectionError>> {
+  ) -> Poll<Result<(), LeaseSendError>> {
     if self.frame.is_some() {
-      std::task::ready!(transport.as_mut().poll_ready(cx))?;
+      std::task::ready!(transport.as_mut().poll_ready(cx)).map_err(LeaseSendError::Write)?;
+      // Readiness can race shutdown while this write waits inside select.
+      if shared.should_stop() {
+        return Poll::Ready(Err(LeaseSendError::DriverStopped));
+      }
       if let Some(cleanup) = self.cleanup.as_mut() {
         cleanup.arm();
       }
       transport
         .as_mut()
-        .start_send(self.frame.take().expect("ready frame"))?;
+        .start_send(self.frame.take().expect("ready frame"))
+        .map_err(LeaseSendError::Write)?;
     }
-    transport.as_mut().poll_flush(cx)
+    transport
+      .as_mut()
+      .poll_flush(cx)
+      .map_err(LeaseSendError::Write)
   }
 }
 
@@ -1354,7 +1376,7 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
         return Poll::Ready(SocketProgress::Incoming(incoming));
       }
       if let Some(write) = in_flight.as_mut()
-        && let Poll::Ready(outcome) = write.poll(&mut transport, cx)
+        && let Poll::Ready(outcome) = write.poll(&mut transport, &shared, cx)
       {
         return Poll::Ready(SocketProgress::Written(outcome));
       }
@@ -1374,7 +1396,11 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
         stability_recorded = true;
       }
       command = command_rx.recv(), if accepting => match command {
-        Some(Command::Send { frame, result, cleanup }) => {
+        Some(command) => {
+          let (frame, result, cleanup) = match command {
+            Command::Send { frame, result, cleanup } => (frame, Some(result), cleanup),
+            Command::Cleanup(frame) => (frame, None, None),
+          };
           in_flight = Some(InFlightWrite {
             frame: Some(frame), result, cleanup, deadline: deadline_after(WRITE_TIMEOUT),
           });
@@ -1395,9 +1421,11 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
           match outcome {
             Ok(()) => {
               let write = in_flight.take().expect("completed write");
-              let _ = write.result.send(Ok(write.cleanup));
+              if let Some(result) = write.result {
+                let _ = result.send(Ok(write.cleanup));
+              }
             }
-            Err(error) => break LeaseSendError::Write(error),
+            Err(error) => break error,
           }
         }
       },
@@ -1415,20 +1443,52 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
     });
   }
   shared.finish(&scope, terminal.clone());
+  // Resolve ordinary writes before waiting for any peer I/O. Only explicit
+  // cleanup may start during local shutdown, on the original session.
+  let mut pending = Vec::new();
   if let Some(write) = in_flight {
-    let failure = if write.frame.is_some() {
-      WriteFailure::Unsent(terminal.clone())
-    } else {
-      WriteFailure::Indeterminate(terminal.clone())
-    };
-    let _ = write.result.send(Err(failure));
+    if let Some(result) = write.result {
+      let failure = if write.frame.is_some() {
+        WriteFailure::Unsent(terminal.clone())
+      } else {
+        WriteFailure::Indeterminate(terminal.clone())
+      };
+      let _ = result.send(Err(failure));
+    } else if let Some(frame) = write.frame {
+      pending.push(frame);
+    }
   }
   command_rx.close();
   while let Ok(command) = command_rx.try_recv() {
-    let Command::Send { result, .. } = command;
-    let _ = result.send(Err(WriteFailure::Unsent(terminal.clone())));
+    match command {
+      Command::Send { result, .. } => {
+        let _ = result.send(Err(WriteFailure::Unsent(terminal.clone())));
+      }
+      Command::Cleanup(frame) => pending.push(frame),
+    }
   }
-  let _ = bounded_close(config.websocket.close_timeout, transport.close()).await;
+  let deadline = deadline_after(config.websocket.close_timeout);
+  let _ = tokio::time::timeout_at(deadline, async {
+    if matches!(terminal, LeaseSendError::DriverStopped)
+      && !pending.is_empty()
+      && transport.flush().await.is_ok()
+    {
+      for frame in pending {
+        // A ready sink can win the same poll as the timeout. Check the
+        // absolute limit at admission, including after stalled readiness.
+        let ready = std::future::poll_fn(|cx| transport.as_mut().poll_ready(cx)).await;
+        if ready.is_err()
+          || Instant::now() >= deadline
+          || transport.as_mut().start_send(frame).is_err()
+          || transport.flush().await.is_err()
+        {
+          break;
+        }
+      }
+    }
+    transport.close().await
+  })
+  .await;
 }
 
 async fn wait_for_deadline(deadline: Option<Instant>) {

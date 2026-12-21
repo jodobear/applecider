@@ -119,6 +119,12 @@ pub trait RawRelaySocket: Duplex<Outbound = SocketFrame> {
     self.clone()
   }
 
+  /// Queues a NIP-01 CLOSE on this session without waiting for delivery.
+  /// Managed sockets also try to flush queued CLOSEs at local shutdown.
+  fn try_close_request(&self, id: String) -> Result<(), SendError> {
+    self.try_send(close_frame(id)?)
+  }
+
   /// Sends one frame, retaining write uncertainty and its typed backend cause.
   /// Report Unsent only when delivery is ruled out; unknown phase is Indeterminate.
   fn send_frame(
@@ -153,11 +159,22 @@ impl ParentSignal for ManagedSocketEvent {
   }
 }
 
+fn close_frame(id: String) -> Result<SocketFrame, SendError> {
+  ClientMessage::Close { id }
+    .to_json()
+    .map(SocketFrame::Text)
+    .map_err(|error| SendError::Failed(error.to_string()))
+}
+
 impl RawRelaySocket for ManagedSocket {
   type ParentEvent = ManagedSocketEvent;
 
   fn operation_socket(&self) -> Self {
     self.for_operation()
+  }
+
+  fn try_close_request(&self, id: String) -> Result<(), SendError> {
+    self.try_cleanup(close_frame(id)?).map_err(SendError::from)
   }
 
   fn send_frame(
@@ -673,10 +690,7 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 
   fn close_req(&self, id: String) -> Result<(), SendError> {
-    let raw = ClientMessage::Close { id }
-      .to_json()
-      .map_err(|error| SendError::Failed(error.to_string()))?;
-    self.inner.try_send(SocketFrame::Text(raw))
+    self.inner.try_close_request(id)
   }
 
   fn send_event(
