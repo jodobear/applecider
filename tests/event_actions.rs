@@ -235,3 +235,15 @@ fn reposts_embed_signed_bytes_and_distinguish_replaceable_targets() {
     "",
   );
 }
+
+#[test]
+fn repost_encoding_error_retains_its_cause() {
+  use applecider::event::TargetError;
+  use std::error::Error;
+
+  let cause = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+  let message = cause.to_string();
+  let error = TargetError::Encoding(cause);
+  assert_eq!(error.to_string(), "could not encode repost target");
+  assert_eq!(error.source().unwrap().to_string(), message);
+}
