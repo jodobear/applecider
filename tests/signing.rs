@@ -165,6 +165,31 @@ async fn marked_replies_keep_root_parent_and_feed_separate() {
     ],
     "nested",
   );
+  // The selected parent now has distinct root and reply IDs.
+  let next = reply_draft(
+    extra,
+    63,
+    "deeper",
+    ReplyTarget {
+      root: &root,
+      parent: &nested,
+    },
+    &[],
+  )
+  .unwrap();
+  let expected = signed(
+    5,
+    1,
+    63,
+    &[
+      &["e", id, "", "root", ALICE],
+      &["e", &nested.as_event().id, "", "reply", &carol.to_hex()],
+      &["p", ALICE],
+      &["p", &carol.to_hex()],
+    ],
+    "deeper",
+  );
+  assert_eq!(next.compute_id().to_hex(), expected.as_event().id);
   let mut store = EventStore::new();
   store.insert(root.clone(), None, NOW);
   let peers =
