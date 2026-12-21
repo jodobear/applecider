@@ -101,12 +101,14 @@ async fn routes_intersect_host_order_and_direction_without_expanding_demand() {
   }
   client.shutdown();
   assert_eq!(task.await.unwrap().revision(), 3);
-  assert!(matches!(
-    client
-      .relay_routes(author, 0..=NOW, RelayPurpose::AuthorPosts, &allowed, one)
-      .await,
-    Err(RouteError::Read(_))
-  ));
+  let error = client
+    .relay_routes(author, 0..=NOW, RelayPurpose::AuthorPosts, &allowed, one)
+    .await
+    .unwrap_err();
+  assert!(matches!(error, RouteError::Read(_)));
+  let cause = std::error::Error::source(&error).unwrap();
+  assert!(!cause.to_string().is_empty());
+  assert_eq!(error.to_string(), cause.to_string());
 }
 
 #[tokio::test]
@@ -134,13 +136,17 @@ async fn a_bad_winning_relay_list_never_falls_back() {
     let allowed = [peer("old")];
     let routes =
       |range| client.relay_routes(author, range, RelayPurpose::AuthorPosts, &allowed, one);
-    assert!(
-      matches!(routes(0..=NOW).await,Err(RouteError::Malformed{list_id,index}) if list_id == bad.as_event().id && index == tags.len()-1)
-    );
+    assert!(matches!(
+      routes(0..=NOW).await,
+      Err(RouteError::Malformed { list_id, index })
+        if list_id == bad.as_event().id && index == tags.len() - 1
+    ));
     for range in [47..=NOW, 0..=45] {
-      assert!(
-        matches!(routes(range).await,Err(RouteError::OutsideWindow{list_id,created_at:46}) if list_id == bad.as_event().id)
-      );
+      assert!(matches!(
+        routes(range).await,
+        Err(RouteError::OutsideWindow { list_id, created_at: 46 })
+          if list_id == bad.as_event().id
+      ));
     }
     client.shutdown();
     assert_eq!(task.await.unwrap().len(), 2);
@@ -202,9 +208,11 @@ async fn too_new_valid_list_does_not_restore_a_stale_destination() {
       one,
     )
     .await;
-  assert!(
-    matches!(result,Err(RouteError::OutsideWindow { list_id, created_at:60 }) if list_id == later.as_event().id)
-  );
+  assert!(matches!(
+    result,
+    Err(RouteError::OutsideWindow { list_id, created_at: 60 })
+      if list_id == later.as_event().id
+  ));
   client.shutdown();
   assert_eq!(task.await.unwrap().len(), 2);
 }
