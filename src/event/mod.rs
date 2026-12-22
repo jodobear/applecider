@@ -6,6 +6,7 @@ mod actions;
 mod readonly;
 mod reply;
 mod signing;
+mod thread;
 mod verified;
 
 pub(crate) use actions::address_identifier;
@@ -13,6 +14,7 @@ pub use actions::{TargetError, reaction_draft, repost_draft};
 pub use readonly::{ReadOnlySigner, SigningDenied};
 pub use reply::{NoteAncestry, ReplyError, ReplyTarget, note_ancestry, reply_draft};
 pub use signing::{SignError, note_draft, sign_with};
+pub use thread::{ThreadPosition, resolve_note_thread};
 pub(crate) use verified::is_lower_hex;
 pub use verified::{VerifiedEvent, VerifyError, VerifyErrorKind};
 

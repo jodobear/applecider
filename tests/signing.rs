@@ -406,3 +406,91 @@ async fn signer_cannot_switch_to_another_valid_parent() {
   .await;
   assert!(matches!(result, Err(SignError::Mismatch)));
 }
+
+#[test]
+fn resolves_missing_note_parents_from_verified_input_only() {
+  use applecider::event::{ThreadPosition::*, resolve_note_thread};
+  let root = verified(NOTE_60);
+  let id = root.as_event().id.as_str();
+  let marker = &["e", id, "", "root"][..];
+  let reply = |parent: &VerifiedEvent| {
+    signed(
+      3,
+      1,
+      63,
+      &[marker, &["e", &parent.as_event().id, "", "reply"]],
+      "nested",
+    )
+  };
+  let parent = signed(3, 1, 61, &[marker], "first");
+  let child = reply(&parent);
+  let grandchild = reply(&child);
+  let mention = signed(3, 1, 63, &[&["e", id, "", "mention"]], "mention");
+  let mut rows = vec![
+    grandchild.clone(),
+    child.clone(),
+    child.clone(),
+    mention.clone(),
+    root.clone(),
+  ];
+  fn positions<'a>(
+    root: &VerifiedEvent,
+    rows: &'a [VerifiedEvent],
+  ) -> Vec<(&'a str, applecider::event::ThreadPosition<'a>)> {
+    resolve_note_thread(root, rows)
+      .unwrap()
+      .into_iter()
+      .map(|(note, position)| (note.as_event().id.as_str(), position))
+      .collect()
+  }
+  let missing = MissingParent(&parent.as_event().id);
+  assert_eq!(
+    positions(&root, &rows),
+    [
+      (grandchild.as_event().id.as_str(), missing),
+      (child.as_event().id.as_str(), missing),
+      (mention.as_event().id.as_str(), Excluded),
+    ]
+  );
+  rows.push(parent.clone());
+  rows.reverse();
+  assert_eq!(
+    positions(&root, &rows),
+    [
+      (parent.as_event().id.as_str(), Resolved),
+      (mention.as_event().id.as_str(), Excluded),
+      (child.as_event().id.as_str(), Resolved),
+      (grandchild.as_event().id.as_str(), Resolved),
+    ]
+  );
+  assert_eq!(
+    resolve_note_thread(&parent, &[]).unwrap_err(),
+    ReplyError::WrongRoot
+  );
+  assert_eq!(
+    resolve_note_thread(&verified(LOW_42), &rows).unwrap_err(),
+    ReplyError::NotNote
+  );
+  let wrong = signed(
+    3,
+    1,
+    64,
+    &[&["e", &parent.as_event().id, "", "root"]],
+    "other thread",
+  );
+  let invalid = signed(3, 1, 65, &[marker, marker], "ambiguous");
+  for (note, expected) in [
+    (wrong, Excluded),
+    (mention, Excluded),
+    (invalid, Invalid),
+    (verified(LOW_42), Excluded),
+  ] {
+    let descendant = reply(&note);
+    let a = (note.as_event().id.as_str(), expected);
+    let b = (descendant.as_event().id.as_str(), Invalid);
+    let mut pair = [note.clone(), descendant.clone()];
+    assert_eq!(positions(&root, &pair), [a, b]);
+    pair.reverse();
+    assert_eq!(positions(&root, &pair), [b, a]);
+  }
+}
