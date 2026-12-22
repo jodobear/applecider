@@ -9,7 +9,7 @@ case "$#:${1-}" in
   *) echo "usage: dev/check [reads | (lib|INTEGRATION_TEST) FILTER]" >&2; exit 2 ;;
 esac
 
-logs=$(mktemp -d "${TMPDIR:-/tmp}/applecider-check.XXXXXXXX")
+logs=$(mktemp -d "${APPLECIDER_EVIDENCE_DIR:-${TMPDIR:-/tmp}}/applecider-check.XXXXXXXX")
 echo "Logs $logs"
 git rev-parse HEAD > "$logs/head"
 git status --short > "$logs/status"
@@ -50,6 +50,7 @@ if (( $# )); then
 fi
 
 run_check diff git diff --check HEAD
+run_check agent-work python3 -B dev/test_agent_work.py
 run_check format cargo fmt --check
 run_check lint cargo clippy --locked --all-targets -- -D warnings
 run_check tests cargo test --locked --all-targets
