@@ -6,11 +6,10 @@ use applecider::relay::RelayIdentity;
 use applecider::store::{CheckpointError, EventStore};
 use applecider::streams::Capacity;
 use futures_util::{FutureExt, StreamExt};
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
 
 #[allow(dead_code)]
 #[path = "../src/fixtures.rs"]
@@ -25,30 +24,9 @@ use fixtures::{
 
 const BUDGET: usize = 64 * 1024;
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-  fn new() -> Self {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-      "applecider-checkpoint-{}-{}",
-      std::process::id(),
-      NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    DirBuilder::new().mode(0o700).create(&path).unwrap();
-    Self(path)
-  }
-
-  fn path(&self) -> PathBuf {
-    self.0.join("store")
-  }
-}
-
-impl Drop for Scratch {
-  fn drop(&mut self) {
-    let _ = fs::remove_dir_all(&self.0);
-  }
-}
+#[path = "support/checkpoint.rs"]
+mod checkpoint;
+use checkpoint::Scratch;
 
 fn capacity(value: usize) -> Capacity {
   Capacity::new(value).unwrap()
@@ -456,4 +434,134 @@ fn empty_store_cannot_have_evicted_a_profile() {
     load_error(&path, &image),
     CheckpointError::Invalid(_)
   ));
+}
+
+#[test]
+fn unresolved_history_gap_survives_interruption_and_eviction_without_granting_a_route() {
+  use applecider::sdk::HistoryGap;
+  let dir = Scratch::new();
+  let gap_path = dir.0.join("gap");
+  let primary = RelayIdentity::try_new("wss://first.example/").unwrap();
+  let second = RelayIdentity::try_new("wss://second.example/").unwrap();
+  let query: Filter = serde_json::from_value(
+    serde_json::json!({"authors":[ALICE],"kinds":[1],"#p":["one"],"since":41,"until":60,"limit":7}),
+  )
+  .unwrap();
+  let gap = HistoryGap::new(primary.clone(), query.clone(), 50).unwrap();
+  assert!(matches!(
+    gap.save(&gap_path, 1),
+    Err(CheckpointError::TooLarge)
+  ));
+  assert!(!gap_path.exists());
+  let staged = dir.0.join("gap.tmp");
+  fs::write(&staged, b"{").unwrap();
+  assert!(gap.save(&gap_path, BUDGET).is_err());
+  assert!(HistoryGap::load(&gap_path, BUDGET, &primary, &query).is_err());
+  fs::remove_file(&staged).unwrap();
+  gap.save(&gap_path, BUDGET).unwrap();
+  let before = fs::read(&gap_path).unwrap();
+  assert_eq!(
+    fs::metadata(&gap_path).unwrap().permissions().mode() & 0o077,
+    0
+  );
+  assert!(gap.save(&gap_path, BUDGET).is_err());
+  let conflict = HistoryGap::new(primary.clone(), query.clone(), 51).unwrap();
+  assert!(conflict.save(&gap_path, BUDGET).is_err());
+  // A crash after the link but before staging cleanup leaves both names.
+  fs::hard_link(&gap_path, &staged).unwrap();
+  assert_eq!(
+    HistoryGap::load(&gap_path, BUDGET, &primary, &query)
+      .unwrap()
+      .second(),
+    50
+  );
+  assert!(conflict.save(&gap_path, BUDGET).is_err());
+  fs::remove_file(&staged).unwrap();
+  assert_eq!(fs::read(&gap_path).unwrap(), before);
+  let mut different_limit = query.clone();
+  different_limit.limit = Some(8);
+  assert!(HistoryGap::load(&gap_path, BUDGET, &primary, &different_limit).is_err());
+  for (field, value) in [("version", 2), ("second", 40), ("second", 61)] {
+    let mut record: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    record[field] = value.into();
+    let damaged = dir.0.join("unsupported");
+    fs::write(&damaged, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(matches!(
+      HistoryGap::load(&damaged, BUDGET, &primary, &query),
+      Err(CheckpointError::Invalid(_))
+    ));
+  }
+  assert!(HistoryGap::load(&gap_path, before.len() - 1, &primary, &query).is_err());
+  assert!(HistoryGap::load(&gap_path, BUDGET, &second, &query).is_err());
+  let mut broader = query.clone();
+  broader.tags.clear();
+  assert!(HistoryGap::load(&gap_path, BUDGET, &primary, &broader).is_err());
+  let mut store = EventStore::new().with_event_capacity(capacity(1));
+  store.insert(verified(NOTE_60), Some(primary.clone()), NOW);
+  store.insert(verified(BOB_50), Some(second.clone()), NOW);
+  store.save_checkpoint(&dir.path(), BUDGET).unwrap();
+  assert!(
+    EventStore::load_checkpoint(&dir.path(), BUDGET)
+      .unwrap()
+      .get(&id(NOTE_60))
+      .is_none()
+  );
+  for cap in [1, 3, 10] {
+    let restored = HistoryGap::load(&gap_path, before.len(), &primary, &query).unwrap();
+    assert_eq!(restored.second(), 50);
+    assert_eq!(
+      serde_json::to_value(restored.filter(capacity(cap))).unwrap(),
+      serde_json::json!({"authors":[ALICE],"kinds":[1],"#p":["one"],"since":50,"until":50,"limit":cap.min(7)})
+    );
+  }
+  assert_eq!(fs::read(&gap_path).unwrap(), before);
+  for invalid in [b"{".as_slice(), br#"{"version":99}"#] {
+    let damaged = dir.0.join("damaged");
+    fs::write(&damaged, invalid).unwrap();
+    assert!(HistoryGap::load(&damaged, BUDGET, &primary, &query).is_err());
+  }
+}
+
+#[test]
+fn history_gap_refuses_invalid_scope_and_does_not_skip_second_zero() {
+  use applecider::sdk::HistoryGap;
+  let primary = RelayIdentity::try_new("wss://first.example/").unwrap();
+  let make = |q: Filter, t| HistoryGap::new(primary.clone(), q, t);
+  for query in [
+    serde_json::json!({"limit":0}),
+    serde_json::json!({"since":1}),
+    serde_json::json!({"until":0,"since":1}),
+    serde_json::json!({"other":["x"]}),
+  ] {
+    assert!(make(serde_json::from_value(query).unwrap(), 0).is_err());
+  }
+  let mut query = Filter {
+    until: Some(0),
+    ..Default::default()
+  };
+  assert!(make(query.clone(), 1).is_err());
+  let gap = make(query.clone(), 0).unwrap();
+  query.since = Some(0);
+  query.limit = Some(5);
+  assert_eq!(
+    serde_json::to_value(gap.filter(capacity(5))).unwrap(),
+    serde_json::to_value(query).unwrap()
+  );
+}
+
+#[test]
+fn v1_store_bytes_round_trip_independently_of_history_gaps() {
+  let dir = Scratch::new();
+  let prefix = r#"{"version":1,"capacity":2,"revision":1,"rows":[{"event":"#;
+  let suffix = r#","revision":1,"seen_on":["wss://first.example/"]}],"current":[],"cutoffs":[]}"#;
+  let original = [prefix, NOTE_60, suffix].concat();
+  fs::write(dir.path(), &original).unwrap();
+  let store = EventStore::load_checkpoint(&dir.path(), original.len()).unwrap();
+  let source = RelayIdentity::try_new("wss://first.example/").unwrap();
+  assert_eq!(store.revision(), 1);
+  assert_eq!(snapshot(&store), [id(NOTE_60)]);
+  assert!(store.seen_on(&id(NOTE_60)).unwrap().iter().eq([&source]));
+  let saved = dir.0.join("restored");
+  store.save_checkpoint(&saved, original.len()).unwrap();
+  assert_eq!(fs::read_to_string(saved).unwrap(), original);
 }

@@ -16,7 +16,7 @@
 
 #[cfg(unix)]
 #[path = "store/checkpoint.rs"]
-mod checkpoint;
+pub(crate) mod checkpoint;
 #[cfg(unix)]
 pub use checkpoint::CheckpointError;
 

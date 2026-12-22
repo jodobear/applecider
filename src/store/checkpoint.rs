@@ -122,28 +122,7 @@ impl EventStore {
     if self.revision == u64::MAX {
       return Err(CheckpointError::Invalid("store revision is exhausted"));
     }
-    let path = std::path::absolute(path)?;
-    let mut name = path
-      .file_name()
-      .ok_or(CheckpointError::Invalid("checkpoint needs a filename"))?
-      .to_os_string();
-    name.push(".tmp");
-    let staging = path.with_file_name(name);
-    let parent = File::open(path.parent().expect("an absolute filename has a parent"))?;
-    let file = OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .mode(0o600)
-      .open(&staging)?;
-    let publish = self
-      .write_checkpoint(&file, max_bytes)
-      .and_then(|()| file.sync_all().map_err(Into::into))
-      .and_then(|()| fs::hard_link(&staging, path).map_err(Into::into));
-    let cleanup = fs::remove_file(staging);
-    publish?;
-    cleanup
-      .and(parent.sync_all())
-      .map_err(CheckpointError::Published)
+    save_new(path, |file| self.write_checkpoint(file, max_bytes))
   }
 
   /// Restores a store from a trusted local checkpoint of at most `max_bytes`.
@@ -160,25 +139,7 @@ impl EventStore {
   /// This operation may block. Malformed, unsupported and oversized files
   /// fail without returning a partial store.
   pub fn load_checkpoint(path: &Path, max_bytes: usize) -> Result<Self, CheckpointError> {
-    let path = std::path::absolute(path)?;
-    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() {
-      return Err(CheckpointError::Invalid(
-        "checkpoint must be a regular file",
-      ));
-    }
-    if metadata.len() > limit {
-      return Err(CheckpointError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-      .take(limit.saturating_add(1))
-      .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-      return Err(CheckpointError::TooLarge);
-    }
-    let image = serde_json::from_slice(&bytes).map_err(CheckpointError::Decode)?;
+    let image = read_image(path, max_bytes)?;
     restore(image)
   }
 
@@ -223,21 +184,81 @@ impl EventStore {
       current,
       cutoffs,
     };
-    let mut writer = ByteLimit {
-      inner: BufWriter::new(file),
-      remaining: max_bytes,
-      exceeded: false,
-    };
-    if let Err(error) = serde_json::to_writer(&mut writer, &image) {
-      return Err(if writer.exceeded {
-        CheckpointError::TooLarge
-      } else {
-        CheckpointError::Io(error.into())
-      });
-    }
-    writer.flush()?;
-    Ok(())
+    write_image(file, max_bytes, &image)
   }
+}
+
+pub(crate) fn save_new(
+  path: &Path,
+  write: impl FnOnce(&File) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+  let path = std::path::absolute(path)?;
+  let mut name = path
+    .file_name()
+    .ok_or(CheckpointError::Invalid("checkpoint needs a filename"))?
+    .to_os_string();
+  name.push(".tmp");
+  let staging = path.with_file_name(name);
+  let parent = File::open(path.parent().expect("an absolute filename has a parent"))?;
+  let file = OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .mode(0o600)
+    .open(&staging)?;
+  let publish = write(&file)
+    .and_then(|()| file.sync_all().map_err(Into::into))
+    .and_then(|()| fs::hard_link(&staging, path).map_err(Into::into));
+  let cleanup = fs::remove_file(staging);
+  publish?;
+  cleanup
+    .and(parent.sync_all())
+    .map_err(CheckpointError::Published)
+}
+
+pub(crate) fn read_image<T: serde::de::DeserializeOwned>(
+  path: &Path,
+  max_bytes: usize,
+) -> Result<T, CheckpointError> {
+  let path = std::path::absolute(path)?;
+  let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+  let metadata = fs::symlink_metadata(&path)?;
+  if !metadata.is_file() {
+    return Err(CheckpointError::Invalid(
+      "checkpoint must be a regular file",
+    ));
+  }
+  if metadata.len() > limit {
+    return Err(CheckpointError::TooLarge);
+  }
+  let mut bytes = Vec::new();
+  File::open(path)?
+    .take(limit.saturating_add(1))
+    .read_to_end(&mut bytes)?;
+  if bytes.len() > max_bytes {
+    return Err(CheckpointError::TooLarge);
+  }
+  serde_json::from_slice(&bytes).map_err(CheckpointError::Decode)
+}
+
+pub(crate) fn write_image(
+  file: &File,
+  max_bytes: usize,
+  image: &impl Serialize,
+) -> Result<(), CheckpointError> {
+  let mut writer = ByteLimit {
+    inner: BufWriter::new(file),
+    remaining: max_bytes,
+    exceeded: false,
+  };
+  if let Err(error) = serde_json::to_writer(&mut writer, image) {
+    return Err(if writer.exceeded {
+      CheckpointError::TooLarge
+    } else {
+      CheckpointError::Io(error.into())
+    });
+  }
+  writer.flush()?;
+  Ok(())
 }
 
 struct ByteLimit<W> {

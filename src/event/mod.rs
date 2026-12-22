@@ -104,7 +104,7 @@ pub fn candidate_wins(candidate: &Event, current: &Event) -> bool {
   compare_events_newest_first(candidate, current).is_lt()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 /// A NIP-01 filter with NIP-91 AND tags used to select events.
 ///
 /// Each decoded field name may occur only once per filter. For compatibility,

@@ -67,6 +67,10 @@
 
 mod account;
 pub use account::{AccountSession, Attempt, PlanError, Publication};
+#[cfg(unix)]
+mod gap;
+#[cfg(unix)]
+pub use gap::HistoryGap;
 mod history;
 mod routes;
 pub use history::{History, HistoryPage, PageProgress};

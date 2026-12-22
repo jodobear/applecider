@@ -194,3 +194,127 @@ async fn zero_limit_skips_contact_and_full_store_blocks_progress() {
   })
   .await
 }
+
+#[cfg(unix)]
+#[path = "../../support/checkpoint.rs"]
+mod checkpoint;
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn restart_preserves_the_missing_second_and_requires_a_new_source_choice() {
+  use applecider::sdk::HistoryGap;
+  const BUDGET: usize = 64 * 1024;
+  bounded_trace(async {
+    let dir = checkpoint::Scratch::new();
+    let path = dir.0.join("gap");
+    let rows: Vec<_> = notes()
+      .into_iter()
+      .filter(|e| e.created_at == 100)
+      .collect();
+    assert_eq!(rows.len(), 3);
+    let scope = Filter {
+      since: Some(100),
+      until: Some(100),
+      ..interval()
+    };
+    let primary = RelayIdentity::try_new(R1).unwrap();
+    let size = Capacity::new(3).unwrap();
+    {
+      let (pool, mut peers, _driver) = relays(&[R1]);
+      let (client, driver) = Client::open(EventStore::new(), size, || NOW);
+      let task = tokio::spawn(driver);
+      let mut pages = client.history(&pool[0], scope.clone(), Capacity::new(1).unwrap());
+      let peer = &mut peers[0];
+      for progress in [PageProgress::Overlap(100), PageProgress::Gap(100)] {
+        let (page, ()) = tokio::join!(pages.next_page(TIMEOUT), async {
+          assert_eq!(
+            peer.accept().await,
+            [Filter {
+              limit: Some(1),
+              ..scope.clone()
+            }]
+          );
+          peer.send(rows[0].clone());
+          peer.eose();
+        });
+        let page = page.unwrap().unwrap();
+        assert_eq!(page.progress, progress);
+        if let PageProgress::Gap(second) = page.progress {
+          HistoryGap::new(primary.clone(), scope.clone(), second)
+            .unwrap()
+            .save(&path, BUDGET)
+            .unwrap();
+        }
+      }
+      assert!(pages.pending().is_none());
+      assert_eq!(peer.closed.lock().unwrap().len(), 2);
+      client.shutdown();
+      task
+        .await
+        .unwrap()
+        .save_checkpoint(&dir.path(), BUDGET)
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let (pool, mut peers, _driver) = relays(&[R1, R2]);
+    let gap = HistoryGap::load(&path, BUDGET, &primary, &scope).unwrap();
+    let store = EventStore::load_checkpoint(&dir.path(), BUDGET).unwrap();
+    let (client, driver) = Client::open(store, size, || NOW);
+    let task = tokio::spawn(driver);
+    assert_eq!(client.timeline(&scope, size).await.unwrap().events.len(), 1);
+    assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    let (empty, ()) = tokio::join!(client.refresh(&pool[1], gap.filter(size), TIMEOUT), async {
+      let peer = &mut peers[1];
+      assert_eq!(
+        peer.accept().await,
+        [Filter {
+          limit: Some(3),
+          ..scope.clone()
+        }]
+      );
+      peer.eose();
+    });
+    let empty = empty.unwrap();
+    assert!(empty.is_complete());
+    assert_eq!(empty.accepted, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(peers[1].closed.lock().unwrap().len(), 1);
+    assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    // Only a separate host decision starts the next repair attempt.
+    let gap = HistoryGap::load(&path, BUDGET, &primary, &scope).unwrap();
+    assert_eq!(gap.second(), 100);
+    let (report, ()) = tokio::join!(client.refresh(&pool[1], gap.filter(size), TIMEOUT), async {
+      let peer = &mut peers[1];
+      assert_eq!(
+        peer.accept().await,
+        [Filter {
+          limit: Some(3),
+          ..scope
+        }]
+      );
+      for row in &rows {
+        peer.send(row.clone());
+      }
+      peer.eose();
+    });
+    assert!(report.unwrap().is_complete());
+    client.shutdown();
+    let store = task.await.unwrap();
+    assert_eq!(store.len(), 3);
+    for (index, row) in rows.iter().enumerate() {
+      let sources: Vec<_> = store
+        .seen_on(&row.id)
+        .unwrap()
+        .iter()
+        .map(RelayIdentity::as_str)
+        .collect();
+      let expected: &[_] = if index == 0 { &[R1, R2] } else { &[R2] };
+      assert_eq!(sources, expected);
+    }
+    assert!(peers[0].closed.lock().unwrap().is_empty());
+    assert_eq!(peers[1].closed.lock().unwrap().len(), 2);
+    assert!(peers.iter_mut().all(|p| p.reqs.try_recv().is_err()));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+  })
+  .await;
+}
