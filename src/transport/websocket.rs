@@ -175,13 +175,25 @@ pub(crate) fn adapt_stream<S>(socket: WebSocketStream<S>) -> BoxTransport
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+  adapt_with_guard(socket, Ok)
+}
+
+pub(crate) fn adapt_with_guard<S>(
+  socket: WebSocketStream<S>,
+  outbound: fn(SocketFrame) -> Result<SocketFrame, ConnectionError>,
+) -> BoxTransport
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
   Box::pin(NativeTransport {
     socket,
+    outbound,
     observed_normal_close: false,
   })
 }
 
 struct NativeTransport<S> {
+  outbound: fn(SocketFrame) -> Result<SocketFrame, ConnectionError>,
   socket: WebSocketStream<S>,
   observed_normal_close: bool,
 }
@@ -256,7 +268,7 @@ where
   }
 
   fn start_send(mut self: Pin<&mut Self>, item: SocketFrame) -> Result<(), Self::Error> {
-    let message = match item {
+    let message = match (self.outbound)(item)? {
       SocketFrame::Text(text) => Message::Text(text.into()),
       SocketFrame::Binary(bytes) => Message::Binary(bytes.into()),
     };

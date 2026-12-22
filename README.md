@@ -18,6 +18,8 @@ Use [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md#available-now) for a local
 
 `EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests.
 
+For [read-only relay access](docs/CONCURRENT-READS.md#read-only-relay-pools), pass `ReadRelayFactory::loopback()` or `ReadRelayFactory::public(&urls)?` to `RelayPool::new`.
+
 Use [`Client::relay_routes`](src/sdk/routes.rs) to preview destinations from a retained relay list. The host supplies an acceptable creation window and explicit relay choices. Keep URLs private. A list grants no authority.
 
 [`AccountSession`](src/sdk/account.rs) binds signing and publication to one public key. The host owns the signer, grant expiry and durable claims. Record intent before dispatch. Revoke and await active work. Require fresh grants after restart. A missing acknowledgement leaves delivery uncertain.

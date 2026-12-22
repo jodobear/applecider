@@ -59,6 +59,14 @@ A canceled call leaves the cursor unchanged. A zero limit or inverted interval m
 
 See the [two-source repair test](../tests/profile_trace/sdk/history.rs). The model checks newest-first prefix replies on a fixed dataset. It cannot detect arbitrary omissions.
 
+## Read-only relay pools
+
+Choose one [factory](../src/relay/pool/read.rs) per pool. `ReadRelayFactory::loopback()` accepts numeric loopback WS identities. For public reading, pass explicitly approved URLs to `ReadRelayFactory::public(&urls)?`. Each must be a distinct lowercase ASCII DNS root such as `wss://relay.example.org/`. Omit credentials, port, path suffix, query and fragment. Never add an address from event tags or relay replies without separate approval.
+
+Pass the factory and a `PoolConfig` to `RelayPool::new`. Set timeouts, message and frame bounds before opening the pool. The factory accepts only REQ and CLOSE. Public connections resolve the absolute name on each dial, reject the entire answer if any address falls outside the allowed unicast ranges, and connect to the first checked address. TLS and HTTP keep the requested name. Redirects fail. An AUTH challenge ends the public connection. Keep the default zero retries. The relay sees the client's IP address and requested filters.
+
+Authorize filters before polling, including on reused connections. Start a separate bounded store for each permission set. To revoke access, stop admitting work and delivering results, cancel active reads, shut down and join the client and pool drivers, then discard the store and factory. Removing a pool entry alone permits fresh lookup. A cancelled system DNS lookup can outlive its caller, but cannot start a later dial. Hosts with process deadlines should also bound runtime shutdown.
+
 ## Further design
 
 Remaining sections are proposals. Preserve [library and SDK roles](PRODUCT.md); [experiments](READ-EXPERIMENTS.md) supply evidence/limits.

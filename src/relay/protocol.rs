@@ -544,12 +544,23 @@ impl std::error::Error for ReqAdmissionError {
 /// metadata. Frame-level callers can use [`decode_relay_message_with_metadata`].
 pub struct Nip01Codec<S> {
   inner: S,
+  read_only: bool,
 }
 
 impl<S> Nip01Codec<S> {
   /// Wraps a raw socket without starting any work.
   pub fn new(inner: S) -> Self {
-    Self { inner }
+    Self {
+      inner,
+      read_only: false,
+    }
+  }
+
+  pub(super) fn read_only(inner: S) -> Self {
+    Self {
+      inner,
+      read_only: true,
+    }
   }
 
   /// Returns the raw socket beneath this codec.
@@ -641,7 +652,10 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
   fn operation_socket(&self) -> Self {
-    Self::new(self.inner.operation_socket())
+    Self {
+      inner: self.inner.operation_socket(),
+      read_only: self.read_only,
+    }
   }
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
@@ -697,6 +711,11 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     &self,
     event: Event,
   ) -> BoxFuture<'static, Result<(), crate::relay::RelaySendError<Self::ParentEvent>>> {
+    if self.read_only {
+      return Box::pin(std::future::ready(Err(RelaySendError::Unsent(
+        SendError::Failed("read-only relay".into()),
+      ))));
+    }
     let socket = self.inner.clone();
     Box::pin(async move {
       let raw = ClientMessage::Event(event)
@@ -707,7 +726,10 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 
   fn capabilities(&self) -> RelayCapabilities {
-    RelayCapabilities::WIRE
+    RelayCapabilities {
+      publish_ack: !self.read_only,
+      ..RelayCapabilities::WIRE
+    }
   }
 
   fn shutdown(&self) {

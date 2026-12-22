@@ -1014,7 +1014,12 @@ impl RelayFactory for WebSocketRelayFactory {
     identity: &RelayIdentity,
     config: &PoolConfig,
   ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
-    websocket_relay(identity, config, Arc::new(TokioWebSocketConnector))
+    websocket_relay(
+      identity,
+      config,
+      Arc::new(TokioWebSocketConnector),
+      Nip01Codec::new,
+    )
   }
 }
 
@@ -1022,6 +1027,7 @@ fn websocket_relay(
   identity: &RelayIdentity,
   config: &PoolConfig,
   connector: Arc<dyn TransportConnector>,
+  codec: fn(ManagedSocket) -> Nip01Codec<ManagedSocket>,
 ) -> Result<(Relay<Nip01Codec<ManagedSocket>>, Driver), WebSocketRelayFactoryError> {
   let (socket, driver) = managed_socket_with_connector(
     Arc::<str>::from(identity.as_str()),
@@ -1029,12 +1035,14 @@ fn websocket_relay(
     connector,
   )
   .map_err(WebSocketRelayFactoryError::Setup)?;
-  let relay = Relay::with_config(Nip01Codec::new(socket), config.relay);
+  let relay = Relay::with_config(codec(socket), config.relay);
   let driver: Driver = Box::pin(async move { driver.await.map_err(DriverError::from) });
   Ok((relay, driver))
 }
 
+mod read;
 mod tls;
+pub use read::{ReadRelayError, ReadRelayFactory};
 
 /// The standard homogeneous pool of demand-driven WebSocket relays.
 pub type WebSocketPool = RelayPool<WebSocketRelayFactory>;
