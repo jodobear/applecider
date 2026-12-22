@@ -95,8 +95,8 @@ pub use group::{
 pub use identity::{RelayIdentity, RelayIdentityError};
 pub use pool::{
   PoolConfig, PoolConfigError, PoolDriver, PoolDriverError, PoolRemoval, PoolTermination,
-  PooledRelay, PooledRelayError, RelayFactory, RelayPool, RelayPoolError, WebSocketPool,
-  WebSocketRelayFactory, WebSocketRelayFactoryError,
+  PooledRelay, PooledRelayError, ReadRelayError, ReadRelayFactory, RelayFactory, RelayPool,
+  RelayPoolError, WebSocketPool, WebSocketRelayFactory, WebSocketRelayFactoryError,
 };
 
 pub use protocol::{

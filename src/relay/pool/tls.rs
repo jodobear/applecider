@@ -48,7 +48,7 @@ impl RelayFactory for TlsFactory {
     identity: &RelayIdentity,
     config: &PoolConfig,
   ) -> Result<(Relay<Self::Socket>, Driver), Self::Error> {
-    websocket_relay(identity, config, Arc::new(self.clone()))
+    websocket_relay(identity, config, Arc::new(self.clone()), Nip01Codec::new)
   }
 }
 

@@ -64,91 +64,16 @@ mod event {
   pub use applecider::event::{Event, VerifiedEvent};
 }
 
-use rustls::{
-  ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-  pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-};
+#[path = "support/tls.rs"]
+mod tls;
 use serde_json::{Value, json};
 use std::{
   io::{BufRead, BufReader, Write},
-  net::TcpStream,
   sync::{Mutex, atomic::AtomicBool},
 };
+use tls::{WAIT, loopback_tls, serve};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::{Message, accept};
-
-const WAIT: Duration = Duration::from_secs(5);
-
-fn loopback_tls() -> (ClientConfig, Arc<ServerConfig>) {
-  // One short-lived certificate. Key and cert stay in the child pipe and test memory.
-  let pem = std::process::Command::new("openssl")
-    .args([
-      "req",
-      "-x509",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-nodes",
-      "-keyout",
-      "-",
-      "-days",
-      "1",
-      "-subj",
-      "/CN=localhost",
-      "-addext",
-      "subjectAltName=IP:127.0.0.1",
-      "-addext",
-      "basicConstraints=critical,CA:FALSE",
-    ])
-    .output()
-    .expect("openssl req for the loopback WSS fixture");
-  assert!(
-    pem.status.success(),
-    "{}",
-    String::from_utf8_lossy(&pem.stderr)
-  );
-  let cert = CertificateDer::from_pem_slice(&pem.stdout).unwrap();
-  let key = PrivateKeyDer::from_pem_slice(&pem.stdout).unwrap();
-  let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-  let server = ServerConfig::builder_with_provider(provider.clone())
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.clone()], key)
-    .unwrap();
-  let mut roots = RootCertStore::empty();
-  roots.add(cert).unwrap();
-  let client = ClientConfig::builder_with_provider(provider)
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-  (client, Arc::new(server))
-}
-
-async fn serve(
-  listener: &TcpListener,
-  config: Arc<ServerConfig>,
-  handle: impl FnOnce(StreamOwned<ServerConnection, TcpStream>) + Send + 'static,
-) {
-  let (socket, _) = tokio::time::timeout(WAIT, listener.accept())
-    .await
-    .unwrap()
-    .unwrap();
-  let socket = socket.into_std().unwrap();
-  tokio::task::spawn_blocking(move || {
-    socket.set_nonblocking(false).unwrap();
-    socket.set_read_timeout(Some(WAIT)).unwrap();
-    socket.set_write_timeout(Some(WAIT)).unwrap();
-    handle(StreamOwned::new(
-      ServerConnection::new(config).unwrap(),
-      socket,
-    ));
-  })
-  .await
-  .unwrap();
-}
 
 #[tokio::test]
 async fn approved_wss_delivers_but_redirect_and_revoked_reconnect_never_dial() {
@@ -246,4 +171,158 @@ async fn approved_wss_delivers_but_redirect_and_revoked_reconnect_never_dial() {
       std::io::ErrorKind::WouldBlock
     );
   }
+}
+
+#[tokio::test]
+async fn public_read_grant_rejects_other_destinations_and_publication_before_demand() {
+  use applecider::relay::{PooledRelayError, PublishError, ReadRelayFactory, RelayCapability};
+  use futures_util::StreamExt;
+  let url = "wss://relay.example.org/";
+  let allowed = [url.to_owned()];
+  for bad in [
+    "ws://relay.example.org/",
+    "wss://127.0.0.1/",
+    "wss://[::1]/",
+    "wss://0177.0.0.1/",
+    "wss://127.1/",
+    "wss://localhost/",
+    "wss://@relay.example.org/",
+    "wss://user@relay.example.org/",
+    "wss://relay.example.org:443/",
+    "wss://relay.example.org/path",
+    "wss://relay.example.org/?secret",
+    "wss://relay.example.org/#x",
+    "wss://relay.example.org./",
+    "wss://a..org/",
+    "wss://-bad.org/",
+    "wss://a_b.org/",
+    "wss://relay.example.org\n/",
+    "wss://relay%2eexample.org/",
+  ] {
+    assert!(
+      ReadRelayFactory::public(&[url.to_owned(), bad.to_owned()]).is_err(),
+      "{bad:?}"
+    );
+  }
+  assert!(ReadRelayFactory::public(&[]).is_err());
+  assert!(ReadRelayFactory::public(&[url.into(), url.into()]).is_err());
+  let (pool, driver) = RelayPool::new(
+    ReadRelayFactory::public(&allowed).unwrap(),
+    Default::default(),
+  )
+  .unwrap();
+  for other in [
+    "ws://127.0.0.1:7777/",
+    "wss://hint.example.org/",
+    "wss://relay.example.org/other",
+  ] {
+    assert!(pool.relay(other).is_err());
+  }
+  let relay = pool.relay(url).unwrap().with_retry_attempts(2);
+  let mut write = relay.publish(fixtures::event(fixtures::NOTE_60)).activate();
+  assert!(matches!(
+    tokio::time::timeout(WAIT, write.next()).await.unwrap(),
+    Some(Err(PooledRelayError::Relay(
+      PublishError::CapabilityMissing(RelayCapability::PublishAck)
+    )))
+  ));
+  pool.shutdown();
+  driver.await.unwrap();
+  assert!(pool.relay(url).is_err());
+  assert!(
+    relay
+      .request(vec![Filter::default()])
+      .activate()
+      .next()
+      .await
+      .unwrap()
+      .is_err()
+  );
+}
+
+#[tokio::test]
+async fn read_pool_reuses_one_socket_until_revocation_and_forbids_writes_on_it() {
+  use applecider::relay::{PooledRelayError, PublishError, ReadRelayFactory, RelayCapability};
+  use futures_util::{SinkExt, StreamExt};
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let url = format!("ws://{}/", listener.local_addr().unwrap());
+  let (pool, driver) = RelayPool::new(ReadRelayFactory::loopback(), Default::default()).unwrap();
+  for denied in [
+    "wss://127.0.0.1/",
+    "ws://relay.example.org/",
+    "ws://10.0.0.1/",
+  ] {
+    assert!(pool.relay(denied).is_err());
+  }
+  assert!(pool.relay("ws://[::1]:7777/").is_ok());
+  let driver = tokio::spawn(driver);
+  let first = pool.relay(&url).unwrap();
+  let second = pool.relay(&url).unwrap();
+  assert_eq!(first.generation(), second.generation());
+  let filter = Filter {
+    kinds: Some(vec![1]),
+    limit: Some(2),
+    ..Default::default()
+  };
+  let mut live = first.subscribe(vec![filter.clone()]).activate();
+  let peer = async {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+      let frame = ws.next().await.unwrap().unwrap();
+      let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+      assert_eq!(req, json!(["REQ",req[1],{"kinds":[1],"limit":2}]));
+      ids.push(req[1].clone());
+      ws.send(Message::text(json!(["EOSE", req[1]]).to_string()))
+        .await
+        .unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    for id in ids.iter().rev() {
+      let frame = ws.next().await.unwrap().unwrap();
+      let close: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+      assert_eq!(close, json!(["CLOSE", id]));
+    }
+    pool.shutdown();
+    assert!(matches!(
+      ws.next().await,
+      None | Some(Ok(Message::Close(_)))
+    ));
+  };
+  let client = async {
+    live.next().await.unwrap().unwrap();
+    assert!(matches!(
+      second
+        .publish(fixtures::event(fixtures::NOTE_60))
+        .activate()
+        .next()
+        .await,
+      Some(Err(PooledRelayError::Relay(
+        PublishError::CapabilityMissing(RelayCapability::PublishAck)
+      )))
+    ));
+    let mut read = second.request(vec![filter]).activate();
+    read.next().await.unwrap().unwrap();
+    assert!(read.next().await.is_none());
+    drop(live);
+    driver.await.unwrap().unwrap();
+  };
+  tokio::time::timeout(WAIT, async {
+    tokio::join!(peer, client);
+  })
+  .await
+  .unwrap();
+  assert!(matches!(
+    second
+      .request(vec![Filter::default()])
+      .activate()
+      .next()
+      .await,
+    Some(Err(PooledRelayError::PoolShutdown))
+  ));
+  assert_eq!(
+    listener.into_std().unwrap().accept().unwrap_err().kind(),
+    std::io::ErrorKind::WouldBlock
+  );
 }
