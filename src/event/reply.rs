@@ -49,6 +49,7 @@ impl std::error::Error for ReplyError {}
 /// A single root or reply marker denotes a direct reply. Quotes and explicit
 /// mentions alone return `Ok(None)`. Rejects unmarked, malformed, unknown or
 /// repeated ancestry markers. Does not resolve IDs or trust optional hints.
+/// To check a chain against supplied events, use [`super::resolve_note_thread`].
 pub fn note_ancestry(note: &VerifiedEvent) -> Result<Option<NoteAncestry<'_>>, ReplyError> {
   let event = note.as_event();
   if event.kind != 1 {
