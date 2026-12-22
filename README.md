@@ -16,7 +16,11 @@ Three signed notes overflow a two-slot reader. Expect one missed change, inserts
 
 Use [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md#available-now) for a local timeline, live feed and independent refreshes on one store. Run the client and relay pool drivers during network reads. Shut down and await both on every exit.
 
-`EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests. Routing and accounts remain design goals.
+`EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests.
+
+Use [`Client::relay_routes`](src/sdk/routes.rs) to preview destinations from a retained relay list. The host supplies an acceptable creation window and explicit relay choices. Keep URLs private. A list grants no authority.
+
+[`AccountSession`](src/sdk/account.rs) binds signing and publication to one public key. The host owns the signer, grant expiry and durable claims. Record intent before dispatch. Revoke and await active work. Require fresh grants after restart. A missing acknowledgement leaves delivery uncertain.
 
 Build a [marked reply](src/event/reply.rs) with `event::reply_draft`. Pass the verified root as both fields of `ReplyTarget` for a direct reply. For a nested reply, set `parent` to the selected reply. Approve the exact draft through [`event::sign_with`](src/event/signing.rs) before deciding where to publish. See the [signed thread test](tests/signing.rs).
 

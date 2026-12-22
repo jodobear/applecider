@@ -774,15 +774,26 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
         .with_error_reset(ResetPolicy::Immediate)
         .with_complete_reset(ResetPolicy::Immediate)
         .with_ref_count_reset(ResetPolicy::Immediate);
-      let guarded = Arc::new(Mutex::new(Some(guarded)));
-      let source = Arc::clone(&guarded);
+      // Shared cancels its producer on a later task poll. Keep access to
+      // the suspended child so dropping this view can queue its CLOSE before
+      // the caller shuts down the pool in the same turn.
+      let active = Arc::new(Mutex::new(Some(guarded)));
+      let cancel = Arc::downgrade(&active);
+      let source = Mutex::new(Some(active));
       let shared = Shared::new(
         move || {
-          source
+          let active = source
             .lock()
             .expect("pooled operation source poisoned")
             .take()
-            .expect("pooled operation source activates once")
+            .expect("pooled operation source activates once");
+          Box::pin(futures_util::stream::poll_fn(move |cx| {
+            let mut slot = active.lock().expect("pooled child poisoned");
+            match slot.as_mut() {
+              Some(child) => child.as_mut().poll_next(cx),
+              None => Poll::Ready(None),
+            }
+          }))
         },
         config,
       )
@@ -793,6 +804,22 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
         Err(ShareError::Source(error)) => Step::Last(Err(error)),
         Err(ShareError::Lagged { missed }) => Step::More(Err(PooledRelayError::Lagged { missed })),
       });
+      let values = crate::streams::tap(
+        values,
+        |_| {},
+        || {},
+        move || {
+          // Never wait for a concurrent or reentrant backend poll. In that
+          // case normal source cancellation still owns cleanup.
+          if let Some(active) = cancel.upgrade()
+            && let Ok(mut slot) = active.try_lock()
+          {
+            let child = slot.take();
+            drop(slot);
+            drop(child);
+          }
+        },
+      );
       Ok(((), Box::pin(values) as BoxStream<_>))
     })
   }

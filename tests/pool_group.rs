@@ -2660,3 +2660,47 @@ async fn group_live_dedup_and_recoverable_lag_preserve_eose_and_deadline() {
     assert!(op.next().await.is_none());
   }
 }
+
+#[tokio::test]
+async fn pooled_live_drop_attempts_close_before_same_turn_shutdown() {
+  let closes = Arc::new(AtomicUsize::new(0));
+  let (pool, driver) = RelayPool::new(
+    TestFactory {
+      publications: Arc::default(),
+      creates: Arc::default(),
+      requests: Arc::default(),
+      closes: closes.clone(),
+      fail: None,
+      silent: None,
+    },
+    Default::default(),
+  )
+  .unwrap();
+  let relay = pool.relay("wss://one.example").unwrap();
+  let open = || relay.subscribe(vec![Filter::default()]).activate();
+  let mut feed = open();
+  let mut sibling = open();
+  for live in [&mut feed, &mut sibling] {
+    assert!(matches!(
+      tokio::time::timeout(Duration::from_secs(1), live.next()).await,
+      Ok(Some(Ok(applecider::relay::SubscriptionEvent::Eose)))
+    ));
+  }
+  assert_eq!(closes.load(Ordering::SeqCst), 0);
+  drop(sibling);
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while closes.load(Ordering::SeqCst) == 0 {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .unwrap();
+  assert_eq!(closes.load(Ordering::SeqCst), 1);
+  // No task switch between releasing the final reader and sealing the socket.
+  drop(feed);
+  assert!(pool.shutdown());
+  assert_eq!(closes.load(Ordering::SeqCst), 2, "feed cleanup deferred");
+  driver.await.unwrap();
+  tokio::task::yield_now().await;
+  assert_eq!(closes.load(Ordering::SeqCst), 2);
+}
