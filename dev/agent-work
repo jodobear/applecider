@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Own temporary worktrees and builds. See docs/AGENT_WORK.md."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+TOOLCHAIN = "1.100.1"
+PACKAGES = ["serde", "serde_json"]
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def write(path, value):
+    temporary = path.with_suffix(".new")
+    temporary.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
+    temporary.replace(path)
+
+
+@contextlib.contextmanager
+def lock(path):
+    if path.is_symlink():
+        raise ValueError("symlink lock refused")
+    with path.open("a+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("live owner holds lock") from None
+        yield stream
+
+
+def home(repo):
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    identity = hashlib.sha256(str(common).encode()).hexdigest()[:16]
+    parent = Path(os.environ.get("APPLECIDER_AGENT_HOME", str(Path(tempfile.gettempdir()) / "applecider-agent")))
+    if not parent.is_absolute():
+        raise ValueError("agent home must be absolute")
+    base = parent.resolve() / identity
+    if base.is_relative_to(repo.resolve()):
+        raise ValueError("agent home must be outside checkout")
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "runs").mkdir(exist_ok=True)
+    (base / "seeds").mkdir(exist_ok=True)
+    return base
+
+
+def owned(base, name):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", name):
+        raise ValueError("invalid run name")
+    run = base / "runs" / name
+    if run.is_symlink() or run.resolve().parent != (base / "runs").resolve():
+        raise ValueError("run must be a direct owned directory")
+    state = json.loads((run / "owner.json").read_text())
+    if state.get("version") != 1 or state.get("home") != str(base):
+        raise ValueError("missing or foreign ownership")
+    return run, state
+
+
+def new(base, repo, name, revision=None, branch=None):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,60}", name):
+        raise ValueError("invalid task name")
+    if branch and revision is None:
+        raise ValueError("--branch requires --base")
+    run = Path(tempfile.mkdtemp(prefix=name + "-", dir=base / "runs"))
+    state = dict(version=1, home=str(base), repo=str(repo), created=time.time(),
+                 updated=time.time(), worktree=revision is not None, phase="new")
+    with lock(run / "lock"):
+        write(run / "owner.json", state)
+        (run / "evidence").mkdir()
+        if revision is not None:
+            commit = git(repo, "rev-parse", "--verify", revision + "^{commit}")
+            args = ["git", "-C", str(repo), "worktree", "add"]
+            args += ["-b", branch] if branch else ["--detach"]
+            subprocess.run([*args, str(run / "work"), commit], stdout=sys.stderr, check=True)
+            state["repo"] = str(run / "work")
+            write(run / "owner.json", state)
+    return run, state
+
+
+def environment(run):
+    env = dict(os.environ, TMPDIR=str(run / "tmp"), CARGO_TARGET_DIR=str(run / "target"),
+               APPLECIDER_AGENT_HOME=str(run.parent.parent.parent),
+               CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "2"),
+               CARGO_PROFILE_DEV_DEBUG=os.environ.get("CARGO_PROFILE_DEV_DEBUG", "0"),
+               CARGO_PROFILE_TEST_DEBUG=os.environ.get("CARGO_PROFILE_TEST_DEBUG", "0"),
+               APPLECIDER_EVIDENCE_DIR=str(run / "evidence"), PYTHONDONTWRITEBYTECODE="1")
+    for key in ("CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"):
+        env.pop(key, None)
+    for name in ("tmp", "target"):
+        p = run / name
+        if p.is_symlink():
+            raise ValueError("symlink scratch refused")
+        p.mkdir(exist_ok=True)
+    return env
+
+
+def seed_key(repo, env):
+    rust = subprocess.check_output(["rustc", "+" + TOOLCHAIN, "-vV"])
+    files = [repo / "Cargo.toml", repo / "Cargo.lock", repo / "desktop/Cargo.toml",
+             repo / "desktop/Cargo.lock", repo / ".cargo/config", repo / ".cargo/config.toml"]
+    config = {k: v for k, v in env.items() if k.startswith(("CARGO_", "RUST"))
+              and k not in ("CARGO_TARGET_DIR", "CARGO_MAKEFLAGS")}
+    digest = hashlib.sha256(rust + json.dumps(config, sort_keys=True).encode())
+    digest.update(json.dumps(PACKAGES).encode())
+    for p in files:
+        digest.update(str(p.relative_to(repo)).encode())
+        digest.update(p.read_bytes() if p.exists() else b"absent")
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def teardown():
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def supervised(command, repo, env, log, descriptors=()):
+    process = subprocess.Popen(command, cwd=repo, env=env, stdout=log,
+                               stderr=subprocess.STDOUT, start_new_session=True,
+                               pass_fds=descriptors)
+    try:
+        return process.wait()
+    finally:
+        with teardown():
+            stop_group(process.pid)
+            process.wait()
+
+
+def seed(base, repo, run, env, owner_fd):
+    """Publish dependencies only, then copy without writable hard links."""
+    key = seed_key(repo, env)
+    dest = base / "seeds" / key
+    with lock(base / "seeds.lock") as seed_lock:
+        if not (dest / "complete").exists():
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir()
+            command = ["cargo", "+" + TOOLCHAIN, "build", "--offline", "--locked"]
+            for package in PACKAGES:
+                command += ["-p", package]
+            with (run / "evidence/seed.log").open("ab") as log:
+                code = supervised(command, repo, dict(env, CARGO_TARGET_DIR=str(dest / "target")),
+                                  log, (owner_fd, seed_lock.fileno()))
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+            (dest / "complete").touch()
+        if not any((run / "target").iterdir()):
+            subprocess.run(["cp", "-a", "--reflink=auto", str(dest / "target") + "/.",
+                            str(run / "target")], check=True,
+                           pass_fds=(owner_fd, seed_lock.fileno()))
+        os.utime(dest / "complete", None)
+    return key
+
+
+def stop_group(pid):
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        time.sleep(0.1)
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def execute(base, run, state, command, reuse, owner_fd):
+    if not command:
+        raise ValueError("command required after --")
+    repo = Path(state["repo"])
+    env = environment(run)
+    state.update(phase="running", updated=time.time())
+    write(run / "owner.json", state)
+    before = git(repo, "rev-parse", "HEAD")
+    start = time.time()
+    code = None
+    try:
+        if reuse:
+            state["seed"] = seed(base, repo, run, env, owner_fd)
+        logname = f"command-{time.time_ns()}.log"
+        print(f"Evidence {run / 'evidence' / logname}", file=sys.stderr, flush=True)
+        with (run / "evidence" / logname).open("wb") as log:
+            code = supervised(command, repo, env, log, (owner_fd,))
+        return code if code >= 0 else 128 - code
+    finally:
+        state.update(phase="idle", updated=time.time(), exit_code=code)
+        write(run / "owner.json", state)
+        write(run / "evidence" / f"receipt-{time.time_ns()}.json",
+              dict(head=before, exit_code=code, started=start, ended=time.time(),
+                   outcome="completed" if code is not None else "interrupted-or-setup-failed",
+                   seed=state.get("seed")))
+
+
+def clean_artifacts(run):
+    for name in ("target", "tmp"):
+        p = run / name
+        if p.is_symlink():
+            raise ValueError("symlink cleanup refused")
+        if p.exists():
+            shutil.rmtree(p)
+
+
+def finish(run, state, delivered):
+    with teardown():
+        return finish_owned(run, state, delivered)
+
+
+def finish_owned(run, state, delivered):
+    # Keep all evidence. Dirty/unmerged source must survive even on failure.
+    clean_artifacts(run)
+    retained = None
+    if (run / "work").is_symlink():
+        raise ValueError("symlink worktree refused")
+    if state["worktree"] and (run / "work").exists():
+        repo = run / "work"
+        dirty = git(repo, "status", "--porcelain", "--untracked-files=all")
+        if delivered == "HEAD":
+            raise ValueError("delivery must name a retained local or remote branch")
+        ref = git(repo, "rev-parse", "--symbolic-full-name", "--verify", delivered)
+        if not ref.startswith(("refs/heads/", "refs/remotes/")):
+            raise ValueError("delivery must name a retained local or remote branch")
+        merged = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor",
+                                 "HEAD", ref], capture_output=True).returncode == 0
+        ignored = git(repo, "ls-files", "--others", "--ignored", "--exclude-standard")
+        if dirty or ignored or not merged:
+            retained = "dirty, ignored files or undelivered commits"
+        else:
+            subprocess.run(["git", "-C", str(repo), "worktree", "remove", str(repo)], check=True)
+    state.update(phase="retained" if retained else "finished", updated=time.time())
+    write(run / "owner.json", state)
+    return dict(run=run.name, phase=state["phase"], reason=retained, evidence=str(run / "evidence"))
+
+
+def interrupted(signum, frame):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise InterruptedError(f"signal {signum}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    create = sub.add_parser("new", help="create owned run; optional isolated worktree")
+    create.add_argument("name")
+    create.add_argument("--base")
+    create.add_argument("--branch")
+    for action in ("run", "exec"):
+        p = sub.add_parser(action, help="run command; run cleans builds on exit, exec retains for next check")
+        p.add_argument("name")
+        p.add_argument("--reuse-deps", action="store_true")
+        p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("finish", help="remove builds and clean delivered worktree; retain evidence")
+    p.add_argument("name")
+    p.add_argument("--delivered-to", default="master")
+    p = sub.add_parser("sweep", help="report stale runs; --apply requires explicit owned --run handles")
+    p.add_argument("--older-than-hours", type=float, default=24)
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--delivered-to", default="master")
+    p.add_argument("--run", action="append", default=[], help="explicit run owned by this task; repeatable")
+    p = sub.add_parser("prune-seeds", help="explicit shared-cache maintenance; dry run by default")
+    p.add_argument("--older-than-days", type=float, default=7)
+    p.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    repo = Path(git(ROOT, "rev-parse", "--show-toplevel"))
+    base = home(repo)
+    if args.action == "new":
+        run, state = new(base, repo, args.name, args.base, args.branch)
+        print(json.dumps(dict(run=run.name, checkout=state["repo"], evidence=str(run / "evidence"))))
+        return 0
+    if args.action == "sweep":
+        if args.older_than_hours < 0:
+            raise ValueError("age must be nonnegative")
+        if args.apply and not args.run:
+            raise ValueError("sweep --apply requires explicit owned --run handles")
+        rows = []
+        candidates = args.run or [p.name for p in sorted((base / "runs").iterdir())]
+        for name in dict.fromkeys(candidates):
+            try:
+                run, state = owned(base, name)
+                with lock(run / "lock"):
+                    run, state = owned(base, name)
+                    if time.time() - state["updated"] < args.older_than_hours * 3600:
+                        continue
+                    if args.apply:
+                        rows.append(finish(run, state, args.delivered_to))
+                    else:
+                        rows.append(dict(run=run.name, phase=state["phase"], action="would clean"))
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                rows.append(dict(run=name, action="skip", reason=str(error)))
+        print(json.dumps(rows))
+        return 0
+    if args.action == "prune-seeds":
+        if args.older_than_days < 0:
+            raise ValueError("age must be nonnegative")
+        rows = []
+        try:
+            with lock(base / "seeds.lock"):
+                for dest in sorted((base / "seeds").iterdir()):
+                    if dest.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", dest.name):
+                        continue
+                    marker = dest / "complete"
+                    age = marker.stat().st_mtime if marker.exists() else dest.stat().st_mtime
+                    if time.time() - age >= args.older_than_days * 86400:
+                        rows.append(dict(seed=dest.name, action="removed" if args.apply else "would remove"))
+                        if args.apply:
+                            shutil.rmtree(dest)
+        except ValueError as error:
+            rows.append(dict(seeds="skip", reason=str(error)))
+        print(json.dumps(rows))
+        return 0
+    if args.action == "run":
+        run, state = new(base, repo, args.name)
+    else:
+        run, state = owned(base, args.name)
+    with lock(run / "lock") as owner:
+        run, state = owned(base, run.name)
+        if args.action == "finish":
+            print(json.dumps(finish(run, state, args.delivered_to)))
+            return 0
+        command = args.command
+        if command[:1] == ["--"]:
+            command = command[1:]
+        try:
+            return execute(base, run, state, command, args.reuse_deps, owner.fileno())
+        finally:
+            if args.action == "run":
+                print(json.dumps(finish(run, state, "master")))
+
+
+if __name__ == "__main__":
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"agent-work: {error}", file=sys.stderr)
+        sys.exit(2)

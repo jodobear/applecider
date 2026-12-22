@@ -53,7 +53,7 @@ TASK
     ;;
   check)
     project=$(realpath "${2:?consumer directory required}")
-    log=$(mktemp -d "${TMPDIR:-/tmp}/applecider-consumer-check.XXXXXXXX")
+    log=$(mktemp -d "${APPLECIDER_EVIDENCE_DIR:-${TMPDIR:-/tmp}}/applecider-consumer-check.XXXXXXXX")
     echo "Evidence $log"
     echo 'Source repairs and prior compile attempts unknown.' > "$log/limits"
     if [[ ! -e "$root/.git" && -f "$root/.cargo_vcs_info.json" ]]; then

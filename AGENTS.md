@@ -26,6 +26,7 @@ Return result, evidence, material uncertainty. For local-only tasks, report acti
 
 ## Parallel development
 
+- Use [owned temporary work](docs/AGENT_WORK.md) for new disposable builds and worktrees. Each task cleans only runs and disposable paths it created. Coordinate overlapping paths without transferring cleanup authority. Finish owned runs before handoff; report retained work and cleanup failures. Required evidence belongs outside disposable scratch.
 - Check `git worktree list`, branch and diff before editing. Use separate checkouts for concurrent writers. Give each checkout and mutation-test copy its own Cargo target directory. Sharing one can silently reuse another checkout's test binary.
 - Assign overlapping work to one integrator. Only integrate commits their owners released. Keep focused tests local. If concurrent builds slow checks, compare elapsed time and resource use alone and together. Have the integrator stagger heavy suites when contention costs time. Keep all required checks.
 - For concurrent reads, start with [current behavior](docs/CONCURRENT-READS.md#available-now) and `dev/check reads`. Run the [SDK traces](tests/profile_trace/sdk.rs) and [timeline tests](tests/timeline.rs) against the integrated tree after store or relay changes. Reconcile overlapping work before merging. Keep the full [native and change-specific checks](CONTRIBUTING.md#checks).
