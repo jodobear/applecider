@@ -326,3 +326,42 @@ async fn read_pool_reuses_one_socket_until_revocation_and_forbids_writes_on_it()
     std::io::ErrorKind::WouldBlock
   );
 }
+
+#[tokio::test]
+async fn forbidden_raw_send_closes_without_driver_panic_or_peer_delivery() {
+  use applecider::relay::{ReadRelayFactory, RelayFactory, RelayIdentity, TypedRelaySocket};
+  use applecider::transport::SocketFrame;
+  use futures_util::StreamExt;
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let id = RelayIdentity::try_new(format!("ws://{}/", listener.local_addr().unwrap())).unwrap();
+  let (relay, driver) = ReadRelayFactory::loopback()
+    .create(&id, &Default::default())
+    .unwrap();
+  let driver = tokio::spawn(driver);
+  let socket = relay.socket().operation_socket();
+  assert!(!socket.capabilities().publish_ack);
+  assert!(
+    socket
+      .send_event(fixtures::event(fixtures::NOTE_60))
+      .await
+      .is_err()
+  );
+  let peer = async {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+  };
+  let client = async {
+    let lease = socket.inner().lease();
+    lease.wait_open().await.unwrap();
+    let denied = SocketFrame::Text(r#"["AUTH","forbidden"]"#.into());
+    assert!(lease.send(denied).await.is_err());
+    relay.shutdown();
+    driver.await.unwrap().unwrap();
+  };
+  tokio::time::timeout(WAIT, async {
+    tokio::join!(peer, client);
+  })
+  .await
+  .unwrap();
+}

@@ -4,9 +4,9 @@ use crate::relay::{ClientMessage, Nip01Codec, Relay, decode_client_message};
 use crate::streams::Driver;
 use crate::transport::{
   BoxTransport, ConnectionError, ManagedSocket, SocketFrame, TransportConnector, WebSocketConfig,
-  websocket::adapt_native,
+  websocket::adapt_with_guard,
 };
-use futures_util::{SinkExt, StreamExt, future::BoxFuture};
+use futures_util::{StreamExt, future::BoxFuture};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -181,7 +181,7 @@ impl TransportConnector for Destination {
         client_async_tls_with_config(url.as_ref(), tcp, Some(config.tungstenite()), None)
           .await
           .map_err(connect_error)?;
-      let transport = adapt_native(socket).with(|frame| std::future::ready(read_frame(frame)));
+      let transport = adapt_with_guard(socket, read_frame);
       if matches!(destination, Self::Public(_)) {
         return Ok(Box::pin(transport.map(reject_auth)) as BoxTransport);
       }
