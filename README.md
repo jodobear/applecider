@@ -4,27 +4,42 @@ Applecider is a [Rust library and SDK](docs/PRODUCT.md) for Nostr applications o
 
 ## Try a feed on loopback
 
-With Rust 1.100.1 (pinned in `rust-toolchain.toml`) and a C compiler for aws-lc-rs, run [the recovery example](examples/recovery.rs).
+With Rust 1.100.1 and a C compiler for aws-lc-rs, run [the recovery example](examples/recovery.rs). It supplies signed fixtures and a local relay. No keys or relay URLs required. All relay traffic stays on loopback.
 
 ```sh
 cargo run --locked --example recovery
 ```
 
-Three signed notes overflow a two-slot reader. Expect one missed change, inserts 2 and 3, and a two-row page. The page recovers while the history gap stays open.
+Three signed notes overflow a two-slot reader. Expect one missed change, inserts 2 and 3, and a two-row page. The page recovers while the history gap stays open. The example stops both drivers and exits.
 
 ## Current API
 
-Use [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md#available-now) for a local timeline, live feed and independent refreshes on one store. Run the client and relay pool drivers during network reads. Shut down and await both on every exit.
+These capabilities describe `master`. See the [changelog](CHANGELOG.md) for version-specific changes.
 
-`EventStore` retains verified events, relay sightings and current profiles in memory. Unix hosts can save [restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints). For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests.
+### Library
 
-For [read-only relay access](docs/CONCURRENT-READS.md#read-only-relay-pools), pass `ReadRelayFactory::loopback()` or `ReadRelayFactory::public(&urls)?` to `RelayPool::new`.
+| Capability | Available now | Boundary |
+|---|---|---|
+| [Event verification](src/event/verified.rs) | Offline with `VerifiedEvent::try_from` | Decoding alone leaves the ID and signature unchecked. |
+| [Profile discovery](docs/NOSTR-FIELD-GUIDE.md#1-profile-identity-and-sightings) | Offline with `EventStore::profiles_of` and `seen_on` | Retained versions supply candidates. Only sightings of the winning ID count for that version. |
+| [Read-only relay pools](docs/CONCURRENT-READS.md#read-only-relay-pools) | Loopback with `ReadRelayFactory::loopback()` or public read with `ReadRelayFactory::public(&urls)?` | Supply exact WSS roots for public reads. Pass the factory to `RelayPool::new`. Both refuse publication. |
+| [Restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints) | Offline on Unix | Restoring the store grants no network access. |
 
-Use [`Client::relay_routes`](src/sdk/routes.rs) to preview destinations from a retained relay list. The host supplies an acceptable creation window and explicit relay choices. Keep URLs private. A list grants no authority.
+### SDK
 
-[`AccountSession`](src/sdk/account.rs) binds signing and publication to one public key. The host owns the signer, grant expiry and durable claims. Record intent before dispatch. Revoke and await active work. Require fresh grants after restart. A missing acknowledgement leaves delivery uncertain.
+| Capability | Available now | Boundary |
+|---|---|---|
+| [Concurrent reads](docs/CONCURRENT-READS.md#available-now) | `sdk::WebSocketClient` runs a local timeline, live feed and finite refresh on one store | `follow` maintains a subscription to a supplied filter. It does not select an author's contacts. |
+| [Route preview](src/sdk/routes.rs) | Offline with `Client::relay_routes` | Supply a creation window and explicit destinations. A retained list grants no authority. Keep URLs private. |
+| [Signing and publication](src/sdk/account.rs) | Host-approved operations with `AccountSession` | The host supplies a signer and controls grants and durable claims. After dispatch, a missing acknowledgement leaves delivery uncertain. |
+
+Run both client and relay pool drivers during network reads. Shut down and await both on every exit. For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays.
+
+An account session binds operations to one public key. Record intent before dispatch. Revoke and await active work. Require fresh grants after restart.
 
 Build a [marked reply](src/event/reply.rs) with `event::reply_draft`. Pass the verified root as both fields of `ReplyTarget` for a direct reply. For a nested reply, set `parent` to the selected reply. Approve the exact draft through [`event::sign_with`](src/event/signing.rs) before deciding where to publish. See the [signed thread test](tests/signing.rs).
+
+### Lower-level library operations
 
 - `OperationSpec`: inert, cloneable factory. `.activate()` creates independent single-use `Operation`; first poll acquires demand. Drop cancels that consumer.
 - `streams`: read/write contracts, bounded fan-out, sharing, replay, stream operators. Factories support explicit timeout/retry/repeat. Use `Shared::with_host` to supply task scheduling and reset timers.
@@ -35,6 +50,10 @@ Build a [marked reply](src/event/reply.rs) with `event::reply_draft`. Pass the v
 [Architecture](docs/ARCHITECTURE.md#current-contract-limits) describes delivery/trust limits. Use `VerifiedEvent::try_from` to check each decoded event's encoding, ID and signature. Group deduplication can discard later copies before verification. Use individual relay operations when every candidate/source matters.
 
 Default group request policy allows five-second grace after first EOSE. Drain stream to completion for remaining replies; source exhaustion or whole-request timeout can also end it. `Ok(PublishAck { accepted: false, .. })` means relay rejection. Acceptance proves no recipient delivery.
+
+## Next
+
+See the [roadmap](docs/ROADMAP.md#next-applecider-work) for consumer trials and delivery checks. The [browser adapter](docs/TESTING.md#platform-checks) runs only in tests.
 
 ## Live examples
 
