@@ -85,6 +85,46 @@ For a port, replacement or host change, pick the applicable cases below. Compare
 | Host responsiveness | During a verification burst, measure timer, input and cancellation delays on the async executor or browser main thread. A native pass cannot establish browser responsiveness. |
 | Missing behavior | Trace each public entry point through I/O, callbacks, errors and completion. Replay existing caller tests unchanged and account for omitted behavior explicitly. |
 
+## Tool checks and task measurements
+
+Run `dev/check tools` for the offline development controls, including real Git,
+Cargo and process fixtures. The native workflow runs this same command.
+Use `dev/agent-work run controls -- dev/check tools` for an isolated run.
+The behavior runner retains its logs under `APPLECIDER_EVIDENCE_DIR` when set.
+Cancelling the runner also stops its active test group.
+
+For a measurement study, choose a cohort before work begins. Keep the task
+definition, acceptance check and follow-up interval fixed. Include failed
+assignments. One task gets one stable ID within its project, even across
+retries. A fresh trial and a fixed-source replay belong in separate cohorts.
+Keep a dedicated private directory outside every checkout. From the SDK:
+
+```sh
+dev/measure record "$RECORDS" applecider consumer-v1 trial-01 "$REVISION" "$EVIDENCE" \
+  --first-pass no --tool-retries 1 --repeat yes --review-defects 0
+dev/measure summary "$RECORDS"
+```
+
+Use `applecider`, `kili` or `timeline`. Record the full revision under test
+and a reference to private evidence with the original input, first attempt,
+later attempts and outcome. The recorder checks the reference format only.
+Keep the raw records private. It refuses overwrites. Omit unknown fields.
+The summary groups by project and cohort and reports observed denominators.
+
+| Field | Count |
+|---|---|
+| `--first-pass` | Did the first submitted solution pass independent acceptance without a repair? A broken evaluator leaves this unknown. |
+| `--repeat` | Did a documented failure recur? Cite the earlier instance and shared cause in evidence. |
+| `--escaped` | Did a confirmed defect escape delivery within the agreed observation window? Leave unknown until observed. |
+| `--tool-retries` | Extra runs caused by tooling failures. Exclude planned repetitions and product fixes. |
+| `--review-defects` | Distinct confirmed defects first identified in review. |
+| `--corrections` | Human interventions to correct implementation or procedure. Exclude scope changes. |
+| `--wait-seconds` | Measured time queued for shared resources. Exclude execution time. |
+
+Use `yes` or `no` for the first three fields. Use nonnegative integers for
+the rest. Compare records with the planned task list before drawing conclusions.
+If a known failure recurs, preserve a failing control at the shared tool.
+
 ## Downstream replay
 
 Before merging a relevant SDK change, run the affected application's committed tests against both its normal pin and the reviewed SDK head. For independent consumers such as Koodu, coordinate with the maintainer through [one issue or PR](APPLICATIONS.md#independent-consumers). Koodu maintains its own `dev/check-sdk` and version checks. Use its documented commands separately from the replay helper below. Each consumer owns its runner and expectations. Keep private tests in a trusted local checkout or private CI. Never run unreviewed contributions with private sources or credentials.
@@ -108,7 +148,7 @@ The first command uses disposable local clones and ignores uncommitted edits. It
 
 When the revision changes, inspect `pair.diff` after both runs pass. It updates only Cargo's SDK revision, source and version. Run `git apply --check "$OUT/pair.diff"` in the reviewed app checkout. Review `other_pin_files` in the summary for controls and active documentation that still name the old full SHA. Preserve historical references. Run the app's normal locked checks after applying any update. A replay alone cannot verify the final Git dependency or other dependency migrations.
 
-Keep `summary.json`, `baseline.log` and `candidate.log` private. Require exit zero and a passed pair. Missing runs stay unverified. Wrong identities, failed or empty Rust suites, changed suite counts and logs reaching 8 MiB fail the pair. Counts cover Rust test summaries only. Read the logs for skipped tests and separate host checks. Run other app acceptance checks separately. The second command tests the helper with temporary repositories offline.
+Keep `summary.json`, `baseline.log` and `candidate.log` private. Require exit zero and a passed pair. Missing runs stay unverified. Wrong identities, failed or empty Rust suites, changed suite counts and logs reaching 8 MiB fail the pair. Each summary needs matching individual test names and outcomes, including ignored tests. Order within a suite can vary. Current runners print `SDK_SUITE NAME` before each suite. Older unlabelled logs use suite order. Incomplete or duplicate names fail. The report records each runner's elapsed milliseconds, including builds and host checks. This duration cannot establish application speed. Run other app acceptance checks separately. The second command tests the helper with temporary repositories offline.
 
 ## Concurrent reads
 

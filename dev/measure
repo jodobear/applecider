@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Record one private task closeout or report comparable groups. See docs/TESTING.md."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+
+COUNTS = ('tool_retries', 'review_defects', 'corrections', 'wait_seconds')
+FLAGS = ('first_pass', 'repeat', 'escaped')
+PROJECTS = ('applecider', 'kili', 'timeline')
+
+
+def validate(row):
+    required = {'project', 'cohort', 'task', 'revision', 'evidence', *COUNTS, *FLAGS}
+    if not isinstance(row, dict) or set(row) != required or row['project'] not in PROJECTS:
+        raise ValueError('invalid record fields or project')
+    for key in ('cohort', 'task'):
+        if not isinstance(row[key], str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', row[key]):
+            raise ValueError(f'invalid {key}')
+    if not isinstance(row['revision'], str) or not re.fullmatch('[0-9a-f]{40}', row['revision']):
+        raise ValueError('expected full revision')
+    if not isinstance(row['evidence'], str) or not row['evidence'].strip():
+        raise ValueError('expected private evidence reference')
+    for key in COUNTS:
+        if row[key] is not None and (type(row[key]) is not int or row[key] < 0):
+            raise ValueError(f'invalid {key}')
+    for key in FLAGS:
+        if row[key] is not None and row[key] not in ('yes', 'no'):
+            raise ValueError(f'invalid {key}')
+
+
+def summarize(rows):
+    seen = set()
+    groups = {}
+    for row in rows:
+        validate(row)
+        identity = (row['project'], row['task'])
+        if identity in seen:
+            raise ValueError(f'duplicate task {identity}')
+        seen.add(identity)
+        groups.setdefault((row['project'], row['cohort']), []).append(row)
+    if not groups:
+        raise ValueError('no closeouts')
+    for (project, cohort), tasks in sorted(groups.items()):
+        result = dict(project=project, cohort=cohort, tasks=len(tasks))
+        for key in FLAGS + COUNTS:
+            values = [r[key] for r in tasks if r[key] is not None]
+            if key in FLAGS:
+                result[key] = dict(yes=values.count('yes'), observed=len(values))
+            else:
+                result[key] = dict(total=sum(values) if values else None, observed=len(values),
+                                   median=statistics.median(values) if values else None)
+        yield result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True, dest='action')
+    record = commands.add_parser('record', help='create one task record without overwriting')
+    record.add_argument('directory', type=Path)
+    record.add_argument('project', choices=PROJECTS)
+    for name in ('cohort', 'task', 'revision', 'evidence'):
+        record.add_argument(name)
+    for key in COUNTS:
+        record.add_argument('--' + key.replace('_', '-'), type=int)
+    for key in FLAGS:
+        record.add_argument('--' + key.replace('_', '-'), choices=('yes', 'no'))
+    commands.add_parser('summary').add_argument('directory', type=Path)
+    args = vars(parser.parse_args())
+    directory = args.pop('directory').resolve()
+    try:
+        if args.pop('action') == 'summary':
+            rows = (json.loads(p.read_text()) for p in directory.glob('*.json'))
+            print(json.dumps(list(summarize(rows)), indent=2))
+            return
+        validate(args)
+        if (directory.is_relative_to(Path(__file__).resolve().parents[1]) or
+                any((root / '.git').is_file() or (root / '.git/HEAD').is_file()
+                    for root in (directory, *directory.parents))):
+            raise ValueError('keep private records outside all checkouts')
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"{args['project']}.{args['task']}.json"
+        with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+            json.dump(args, out, indent=2)
+            out.write('\n')
+        print(path)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()

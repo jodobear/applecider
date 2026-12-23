@@ -159,7 +159,8 @@ def compare(case, ts, rust):
 class Executor:
     def __init__(self, root):
         self.root = root
-        self.logs = Path(tempfile.mkdtemp(prefix='applecider-behavior-'))
+        self.logs = Path(tempfile.mkdtemp(prefix='applecider-behavior-',
+                                          dir=os.environ.get('APPLECIDER_EVIDENCE_DIR') or None))
         self.env = dict(os.environ, CARGO_TERM_COLOR='never', RUST_TEST_THREADS='1', CARGO_BUILD_JOBS='2')
         self.commands = []
         self.profile = None
@@ -168,16 +169,41 @@ class Executor:
         log = self.logs / f'{len(self.commands):02d}-{label}.log'
         self.commands.append({'command': command, 'log': str(log)})
         env = dict(self.env, **(extra or {}))
-        with log.open('w') as output:
-            process = subprocess.Popen(command, cwd=self.root, env=env, stdout=output,
-                                       stderr=subprocess.STDOUT if label != 'ts' else subprocess.PIPE,
-                                       text=True, start_new_session=True)
+        # The timeout group is outside the wrapper's process group. Forward
+        # cancellation even if it arrives while Popen is still starting.
+        process = None
+        cancelled = None
+
+        def stop():
             try:
-                _, stderr = process.communicate(timeout=900)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        def cancel(signum, frame):
+            nonlocal cancelled
+            cancelled = signum
+            if process is not None:
+                stop()
+
+        with log.open('w') as output:
+            previous = {s: signal.signal(s, cancel) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+            try:
+                process = subprocess.Popen(command, cwd=self.root, env=env, stdout=output,
+                                           stderr=subprocess.STDOUT if label != 'ts' else subprocess.PIPE,
+                                           text=True, start_new_session=True)
+                if cancelled:
+                    stop()
+                _, stderr = process.communicate(timeout=900)
+            except subprocess.TimeoutExpired:
+                stop()
                 process.communicate()
                 raise Invalid(f'{label}: stopped; see {log}')
+            finally:
+                for s, handler in previous.items():
+                    signal.signal(s, handler)
+                if cancelled:
+                    raise SystemExit(128 + cancelled)
         if stderr:
             log.with_suffix('.stderr').write_text(stderr)
             self.commands[-1]['stderr_log'] = str(log.with_suffix('.stderr'))

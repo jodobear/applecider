@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import tomllib
 
 URL = "https://github.com/jodobear/rustic-applesauce"
@@ -15,6 +16,37 @@ LABEL = {"kili": "CLI", "applecider-cli": "CLI", "applecider-timeline": "Timelin
          "applecider-dev-relay": "Development relay"}
 RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
                     r"0 measured; (\d+) filtered out;.*")
+TEST = re.compile(r"test (\S+(?: - should panic)?) \.\.\. (ok|ignored)(?:, .*)?")
+
+
+def identities(lines, suites):
+    """Archived runners have no labels. Preserve their suite order."""
+    selected = []
+    label = None
+    labels = set()
+    tests = {}
+    for line in lines:
+        if line.startswith("SDK_SUITE "):
+            name = line.removeprefix("SDK_SUITE ")
+            if label or tests or name in labels or not re.fullmatch(r"[\w-]+", name):
+                raise ValueError("Missing or duplicate SDK suite")
+            label = name
+            labels.add(name)
+        elif match := TEST.fullmatch(line):
+            name, outcome = match.groups()
+            if name in tests:
+                raise ValueError(f"Duplicate test {name}")
+            tests[name] = outcome
+        elif line.startswith("test result:"):
+            suite = suites[len(selected)]
+            if (len(tests) != suite["passed"] + suite["ignored"] or
+                    sum(v == "ok" for v in tests.values()) != suite["passed"]):
+                raise ValueError(f"Test identities incomplete for suite {label or len(selected)+1}")
+            selected.append(dict(suite=label, tests=tests))
+            label, tests = None, {}
+    if tests or label or (labels and len(labels) != len(selected)):
+        raise ValueError("Unmatched test or suite label")
+    return selected
 
 
 def git(repo, *args):
@@ -83,6 +115,7 @@ def run(work, app, sdk, name, sha, record, log):
     for key in ("E2C_SAMPLE_PATH", "SCHEDULE_TEST_ROOT", "PYTHONOPTIMIZE"):
         env.pop(key, None)
     limit = 8 * 1024 * 1024
+    start = time.monotonic()
     with log.open("xb") as out, subprocess.Popen(
         ["dev/check-sdk", sdk, sha], cwd=app, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT
@@ -92,6 +125,7 @@ def run(work, app, sdk, name, sha, record, log):
         while chunk := proc.stdout.read(65536):
             out.write(chunk[:limit - out.tell()])
     record["exit"] = proc.returncode
+    record["elapsed_ms"] = round((time.monotonic() - start) * 1000)
     if log.stat().st_size == limit:
         raise ValueError(f"Runner log reached 8 MiB in {log.name}")
     lines = log.read_text(errors="replace").splitlines()
@@ -104,6 +138,7 @@ def run(work, app, sdk, name, sha, record, log):
         raise ValueError(f"Wrong runner identity in {log.name}")
     if not summaries or any(not m or not int(m[1]) for m in summaries):
         raise ValueError(f"Missing, empty or failed Rust suite in {log.name}")
+    record["selection"] = identities(lines, record["suites"])
     for repo, expected in [(app, head), (sdk, sha)]:
         if git(repo, "status", "--porcelain") or git(repo, "rev-parse", "HEAD") != expected:
             raise ValueError(f"Runner changed {repo.name} checkout")
@@ -143,6 +178,10 @@ def replay(args, work, report):
     run(work, app, sdk, name, args.sdk_sha, report["candidate"], args.out / "candidate.log")
     if report["candidate"]["suites"] != report["baseline"]["suites"]:
         raise ValueError("Rust suite counts changed between replays")
+    for index, (old_suite, new_suite) in enumerate(zip(
+            report["baseline"]["selection"], report["candidate"]["selection"]), 1):
+        if old_suite != new_suite:
+            raise ValueError(f"Rust test identities changed in suite {old_suite['suite'] or index}")
     if old == new and pin != args.sdk_sha:
         # Same-version replays exercise the original application commit.
         prepare_patch()

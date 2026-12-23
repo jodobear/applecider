@@ -105,6 +105,6 @@ globs or force worktree removal. Keep cache storage private to its owner.
 Check lifecycle behavior with `python3 -B dev/test_agent_work.py`. Tests use real
 files, Git worktrees and child processes. They do not qualify product behavior.
 
-`dev/check` and `dev/consumer check` retain detailed logs under
+`dev/check`, `dev/behavior/check` and `dev/consumer check` retain detailed logs under
 `APPLECIDER_EVIDENCE_DIR` when set. Other commands must copy required evidence
 there before exit. Sweeping and legacy cleanup remain explicit operations.

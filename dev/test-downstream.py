@@ -17,6 +17,8 @@ test -z "$(git -C "$1" remote)"
 test "$(git -C "$1" rev-parse HEAD)" = "$2"
 echo "CLI $(git rev-parse HEAD) SDK $2"
 grep -Fqx "version = \"$(git -C "$1" show "$2:version")\"" Cargo.lock
+for test in connect revoke read close timeout stop resume; do echo "test $test ... ok"; done
+echo 'test latency ... ignored, benchmark'
 echo 'test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.10s'
 """
 
@@ -160,8 +162,44 @@ test -z "${PYTHONOPTIMIZE:-}"
         self.assertEqual(report["candidate"]["exit"], 9)
 
     def test_suite_drift(self):
-        self.check(RUNNER + f'test "$2" = "{self.pin}" || ' + RUNNER.splitlines()[-1],
+        self.check(RUNNER + f'if test "$2" != "{self.pin}"; then\n' +
+                   RUNNER[RUNNER.index("for test"):]+ "fi\n",
                    failure="counts changed")
+
+    def test_same_counts_different_tests(self):
+        runner = RUNNER.replace("for test", f'name=revoke; test "$2" = "{self.pin}" || name=retry\nfor test')
+        self.check(runner.replace("connect revoke", "connect $name"), failure="identities changed")
+
+    def test_named_suite_reordered_tests(self):
+        runner = RUNNER.replace("for test in connect revoke",
+                                f'echo SDK_SUITE process\norder="connect revoke"\n'
+                                f'test "$2" = "{self.pin}" || order="revoke connect"\nfor test in $order')
+        report = self.check(runner)
+        for side in ("baseline", "candidate"):
+            suite, = report[side]["selection"]
+            self.assertEqual(suite["suite"], "process")
+            self.assertEqual(suite["tests"]["latency"], "ignored")
+            self.assertGreaterEqual(report[side]["elapsed_ms"], 0)
+
+    def test_suite_label_changed(self):
+        self.check(RUNNER.replace("for test", f'test "$2" = "{self.pin}" && echo SDK_SUITE process '
+                                  '|| echo SDK_SUITE live\nfor test'), failure="identities changed")
+
+    def test_ignored_swap(self):
+        runner = RUNNER.replace("for test", f'pass=revoke; skip=latency; if test "$2" != "{self.pin}"; '
+                                'then pass=latency; skip=revoke; fi\nfor test')
+        self.check(runner.replace("connect revoke", "connect $pass").replace(
+            "'test latency ... ignored, benchmark'", '"test $skip ... ignored"'), failure="identities changed")
+
+    def test_duplicate_name(self):
+        self.check(RUNNER.replace("connect revoke", "connect connect"), failure="Duplicate")
+
+    def test_expected_panic(self):
+        report = self.check(RUNNER.replace('test $test ... ok', 'test $test - should panic ... ok'))
+        self.assertIn('connect - should panic', report['candidate']['selection'][0]['tests'])
+
+    def test_unreported_name(self):
+        self.check(RUNNER.replace("connect revoke", "connect"), failure="incomplete")
 
     def test_log_cap_drains_child_and_keeps_evidence(self):
         runner = RUNNER + """python3 -c 'import sys; sys.stdout.write("x" * (9 << 20))'

@@ -4,9 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 case "$#:${1-}" in
-  0:|1:reads) ;;
+  0:|1:reads|1:tools) ;;
   2:*) [[ -n $1 && -n $2 && $2 != -* ]] || exit 2 ;;
-  *) echo "usage: dev/check [reads | (lib|INTEGRATION_TEST) FILTER]" >&2; exit 2 ;;
+  *) echo "usage: dev/check [reads | tools | (lib|INTEGRATION_TEST) FILTER]" >&2; exit 2 ;;
 esac
 
 logs=$(mktemp -d "${APPLECIDER_EVIDENCE_DIR:-${TMPDIR:-/tmp}}/applecider-check.XXXXXXXX")
@@ -31,6 +31,15 @@ run_check() {
     *) echo "Passed $label" ;;
   esac
 }
+
+if [[ $# == 1 && $1 == tools ]]; then
+  export APPLECIDER_EVIDENCE_DIR="$logs"
+  for suite in dev/test_agent_work.py dev/test-downstream.py dev/test-next-task.py dev/test-release.py \
+               dev/behavior/test_*.py dev/bench/test_*.py dev/test-measure.py; do
+    run_check "$(basename "$suite" .py)" python3 -B "$suite"
+  done
+  exit
+fi
 
 if [[ $# == 1 ]]; then
   # Check counts separately so a stale or renamed suite cannot disappear.
