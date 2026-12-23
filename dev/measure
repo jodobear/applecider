@@ -76,8 +76,10 @@ def main():
             print(json.dumps(list(summarize(rows)), indent=2))
             return
         validate(args)
-        if directory.is_relative_to(Path(__file__).resolve().parents[1]):
-            raise ValueError('keep private records outside the SDK checkout')
+        if (directory.is_relative_to(Path(__file__).resolve().parents[1]) or
+                any((root / '.git').is_file() or (root / '.git/HEAD').is_file()
+                    for root in (directory, *directory.parents))):
+            raise ValueError('keep private records outside all checkouts')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / f"{args['project']}.{args['task']}.json"
         with open(path, 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as out:

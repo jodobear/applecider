@@ -43,6 +43,23 @@ class Closeouts(unittest.TestCase):
         (self.directory / 'copy.json').write_text(original)
         self.call('summary', code=2)
 
+    def test_private_records_stay_outside_other_checkouts(self):
+        root = self.directory
+        for kind in ('checkout', 'linked'):
+            with self.subTest(kind=kind):
+                repo = root / kind
+                repo.mkdir()
+                if kind == 'checkout':
+                    (repo / '.git').mkdir()
+                    (repo / '.git/HEAD').write_text('ref: refs/heads/master\n')
+                else:
+                    (repo / '.git').write_text('gitdir: ../checkout/.git/worktrees/linked\n')
+                alias = root / (kind + '-alias')
+                alias.symlink_to(repo, target_is_directory=True)
+                self.directory = alias / 'private' / 'records'
+                self.record('timeline', 'one', code=2)
+                self.assertFalse((repo / 'private').exists())
+
     def test_empty_or_invalid_data(self):
         self.call('summary', code=2)
         self.record('timeline', '../one', code=2)
