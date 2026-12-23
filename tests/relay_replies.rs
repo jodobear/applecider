@@ -84,6 +84,7 @@ struct Script {
 
 #[derive(Clone, Copy, Debug)]
 enum Reply {
+  EventBytes,
   Eose,
   EventToSiblingOnClose,
   InvalidEvents,
@@ -168,6 +169,21 @@ impl Sink<SocketFrame> for Peer {
     }
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
+        Reply::EventBytes => {
+          let id = &message[1];
+          let old: Value = serde_json::from_str(fixtures::OLD_41).unwrap();
+          if id == "ref" {
+            let pretty = serde_json::to_string_pretty(&old).unwrap();
+            let raw = format!(r#"["EVENT",{id},{pretty}]"#);
+            self
+              .replies
+              .push_back(SocketFrame::Binary(raw.into_bytes()));
+          } else if id == "sibling" {
+            let raw = format!(r#"["EVENT",{id},   {old}  ]"#);
+            self.replies.push_back(SocketFrame::Text(raw));
+          }
+          json!(["EOSE", id])
+        }
         Reply::InvalidEvents => {
           let id = &message[1];
           let duplicate = format!("{{\"kind\":0,{}", &fixtures::OLD_41[1..]);
@@ -320,6 +336,84 @@ async fn observed_reply(observer: &mut SocketEvents) -> Value {
   })
   .await
   .expect("driver never received the scripted reply")
+}
+
+#[tokio::test]
+async fn event_bytes_distinguish_refusal_from_empty_and_keep_sibling_delivery() {
+  use applecider::{
+    VerifiedEvent,
+    relay::{RelayEvent, ReqMode, TypedRelaySocket},
+    streams::SendCleanup,
+    transport::ManagedSocketEvent,
+  };
+
+  timeout(LIMIT, async {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let (socket, driver) =
+      scripted_socket(Duration::ZERO, Reply::EventBytes, Some(commands.clone()));
+    let driver = tokio::spawn(driver);
+    let codec = Nip01Codec::new(socket).operation_socket();
+    let mut replies = codec.relay_events_with_event_bytes();
+    let mut guards = Vec::new();
+    for id in ["ref", "sibling", "empty"] {
+      let session = codec.clone();
+      let cleanup = SendCleanup::new(move || session.close_req(id.into()).unwrap());
+      guards.push(
+        codec
+          .send_req(
+            id.into(),
+            vec![Filter::default()],
+            ReqMode::Request,
+            cleanup,
+          )
+          .await
+          .unwrap(),
+      );
+    }
+    let mut guards = guards.into_iter();
+    for (expected, counts) in [("ref", (0, 1)), ("sibling", (1, 0)), ("empty", (0, 0))] {
+      let mut accepted = 0;
+      let mut refused = 0;
+      loop {
+        match replies.next().await.unwrap() {
+          (RelayEvent::Parent(ManagedSocketEvent::Connection(ConnectionEvent::Opened)), None) => {}
+          (RelayEvent::Message(RelayMessage::Event { id, event }), Some(bytes)) => {
+            assert_eq!(id, expected);
+            assert_eq!(bytes, if id == "ref" { 387 } else { 358 });
+            if bytes > 370 {
+              refused += 1;
+            } else {
+              VerifiedEvent::try_from(event).unwrap();
+              accepted += 1;
+            }
+          }
+          (RelayEvent::Message(RelayMessage::Eose { id }), None) => {
+            assert_eq!(id, expected);
+            assert_eq!((accepted, refused), counts);
+            guards.next().unwrap().attempt();
+            break;
+          }
+          other => panic!("unexpected reply {other:?}"),
+        }
+      }
+    }
+    drop(replies);
+    codec.shutdown();
+    driver.await.unwrap().unwrap();
+    assert_eq!(
+      *commands.lock().unwrap(),
+      [
+        json!(["REQ", "ref", {}]),
+        json!(["REQ", "sibling", {}]),
+        json!(["REQ", "empty", {}]),
+        json!(["CLOSE", "ref"]),
+        json!(["CLOSE", "sibling"]),
+        json!(["CLOSE", "empty"]),
+      ]
+    );
+  })
+  .await
+  .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

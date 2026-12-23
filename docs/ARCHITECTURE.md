@@ -55,6 +55,10 @@ Older `Relay::req` differs: unsupported multiple filters emit `ReqEvent::Capabil
 
 JSON is sole current wire representation. `Nip01Codec` also decodes UTF-8 JSON carried in binary WebSocket messages; binary opcode selects no alternative format. [Connector](../src/transport/connection.rs) currently discards upgrade response, supplies no negotiated profile.
 
+For a per-event budget, use [`decode_relay_message_with_event_bytes`](../src/relay/wire.rs) on a frame or [`Nip01Codec::relay_events_with_event_bytes`](../src/relay/protocol.rs) on a socket. Each decoded EVENT carries the original UTF-8 byte count from opening through closing brace, including whitespace inside the object and ignored fields. Other items carry `None`. The [managed socket test](../tests/relay_replies.rs) applies a 370-byte limit to two encodings of the same signed event. It accepts 358 bytes, counts 387 bytes as a refusal and distinguishes that result from an empty reply at EOSE.
+
+The caller chooses the limit, correlates subscription IDs and verifies accepted events. The measurement happens after decoding. Keep transport limits for the full message and individual frames. Standard relay operations apply no event byte budget.
+
 Both codec directions require subscription IDs of 1..=64 Unicode scalar values, including outgoing REQ/CLOSE and relay EVENT/EOSE/CLOSED. `ClientMessage::to_json` and `RelayMessage::to_json` now reject invalid IDs with `Nip01EncodeError`; callers constructing messages directly must supply valid IDs before encoding. Multibyte characters count once per scalar, and combining marks count separately. OK event IDs and client EVENT fields remain separate from subscription-ID validation.
 
 ### Current contract limits

@@ -292,6 +292,51 @@ pub fn decode_relay_message(raw: &str) -> Result<RelayMessage, Nip01DecodeError>
   decode_relay_message_with_metadata(raw).map(|decoded| decoded.message)
 }
 
+/// Decodes one reply and measures the original EVENT object, if present.
+///
+/// The count includes both braces, internal whitespace and ignored fields in
+/// UTF-8 bytes. It excludes the subscription ID, envelope and outer whitespace.
+/// As with [`decode_relay_message`], the event remains unverified. This does
+/// not bound transport or parsing costs. Count refusals separately from EOSE.
+///
+/// ```
+/// use applecider::relay::{RelayMessage, decode_relay_message_with_event_bytes};
+///
+/// // Short, unverified fields for this decoding example.
+/// let object = r#"{"id":"","pubkey":"","created_at":0,"kind":1,"tags":[],"content":"é","sig":""}"#;
+/// let raw = format!(r#"["EVENT","ref", {object} ]"#);
+/// let (reply, bytes) = decode_relay_message_with_event_bytes(&raw)?;
+/// assert!(matches!(reply, RelayMessage::Event { id, .. } if id == "ref"));
+/// assert_eq!(bytes, Some(object.len()));
+/// # Ok::<(), applecider::relay::Nip01DecodeError>(())
+/// ```
+pub fn decode_relay_message_with_event_bytes(
+  raw: &str,
+) -> Result<(RelayMessage, Option<usize>), Nip01DecodeError> {
+  let message = decode_relay_message(raw)?;
+  let bytes = match message {
+    RelayMessage::Event { .. } => Some(event_bytes(raw).ok_or_else(|| Nip01DecodeError {
+      raw: raw.to_owned(),
+      error: "missing EVENT object boundaries".into(),
+    })?),
+    _ => None,
+  };
+  Ok((message, bytes))
+}
+
+// The validated EVENT label cannot contain a comma. Skip the JSON ID with
+// serde because it can contain commas, braces and escaped quotes. The object
+// is the last field, so the outer braces delimit it even with nested values.
+fn event_bytes(raw: &str) -> Option<usize> {
+  let (_, fields) = raw.split_once(',')?;
+  let mut id = serde_json::Deserializer::from_str(fields).into_iter::<serde::de::IgnoredAny>();
+  id.next()?.ok()?;
+  let tail = &fields[id.byte_offset()..];
+  let start = tail.find('{')?;
+  let end = tail.rfind('}')?;
+  tail.get(start..=end).map(str::len)
+}
+
 /// Decodes one JSON relay message while retaining supported optional suffixes.
 ///
 /// Accepts NIP-01 string parameters on OK/CLOSED and draft NIP-67 string-array
