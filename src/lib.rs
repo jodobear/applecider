@@ -26,6 +26,8 @@ pub mod content;
 pub mod event;
 #[cfg(test)]
 mod fixtures;
+#[cfg(feature = "nip19")]
+pub mod pointer;
 pub mod profile;
 /// NIP-01 client protocol and operations.
 pub mod relay;

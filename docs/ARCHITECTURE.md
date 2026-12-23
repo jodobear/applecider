@@ -53,6 +53,8 @@ Lazy specs and views warn when discarded, as do consuming builders whose returne
 
 Older `Relay::req` differs: unsupported multiple filters emit `ReqEvent::CapabilityMissing`, then end. Missing EOSE/CLOSED reasons emit same item category, but further polling can still send request.
 
+Enable the `nip19` feature for [offline pointer lookup](../src/pointer.rs). `pointer::decode` keeps optional author and kind constraints on `nevent` and the literal identifier on `naddr`. Reject unsupported kinds before querying. Use `target.filter()` for the request and `target.matches()` on verified results. Hints never select a destination. A host can reject uppercase input, unknown fields or excess hints under its own policy.
+
 JSON is sole current wire representation. `Nip01Codec` also decodes UTF-8 JSON carried in binary WebSocket messages; binary opcode selects no alternative format. [Connector](../src/transport/connection.rs) currently discards upgrade response, supplies no negotiated profile.
 
 For a per-event budget, use [`decode_relay_message_with_event_bytes`](../src/relay/wire.rs) on a frame or [`Nip01Codec::relay_events_with_event_bytes`](../src/relay/protocol.rs) on a socket. Each decoded EVENT carries the original UTF-8 byte count from opening through closing brace, including whitespace inside the object and ignored fields. Other items carry `None`. The [managed socket test](../tests/relay_replies.rs) applies a 370-byte limit to two encodings of the same signed event. It accepts 358 bytes, counts 387 bytes as a refusal and distinguishes that result from an empty reply at EOSE.
