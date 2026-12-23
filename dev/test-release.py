@@ -257,7 +257,8 @@ class CargoPreparationTests(unittest.TestCase):
                 crate = root / 'installed/applecider-0.1.0'
                 # Same package name, different source. Reject it even without a checkout.
                 check = subprocess.run([crate / 'dev/consumer', 'check', sdk], cwd=crate,
-                                       env=dict(env, TMPDIR=str(root)), capture_output=True, text=True)
+                                       env=dict(env, TMPDIR=str(root), APPLECIDER_EVIDENCE_DIR=str(root)),
+                                       capture_output=True, text=True)
                 self.assertNotEqual(check.returncode, 0)
                 self.assertIn('dependency differs', check.stderr)
                 evidence, = root.glob('applecider-consumer-check.*')

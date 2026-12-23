@@ -239,6 +239,40 @@ class AgentWork(unittest.TestCase):
         self.assertIn("1 passed", detail.read_text())
         self.assertFalse((run / "tmp").exists())
 
+    def behavior_command(self, script, *args):
+        return [sys.executable, "-B", "-c",
+                "import runpy,sys,pathlib; "
+                "runner=runpy.run_path(sys.argv[1])['Executor'](pathlib.Path.cwd()); "
+                "runner.run('probe',[sys.executable,'-c',*sys.argv[2:]]); "
+                "print(runner.commands[0]['log'])",
+                str(TOOL.parent.resolve() / "behavior/check"), script, *args]
+
+    def test_behavior_log_survives_cleanup(self):
+        result = self.call("run", "probe", "--", *self.behavior_command("print('observed')"))
+        evidence = Path(json.loads(result.stdout)["evidence"])
+        detail = Path(next(evidence.glob("command-*.log")).read_text().strip())
+        self.assertTrue(detail.is_relative_to(evidence))
+        self.assertEqual(detail.read_text(), "observed\n")
+
+    def test_cancel_behavior_reaps_nested_process(self):
+        ready = self.root / "pid"
+        command = self.behavior_command(
+            "import pathlib,signal,sys,os,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(20)", str(ready))
+        with subprocess.Popen([sys.executable, str(self.tool), "run", "probe", "--", *command],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as wrapper:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            wrapper.terminate()
+            stdout, stderr = wrapper.communicate(timeout=5)
+            self.assertEqual(wrapper.returncode, 2, stderr)
+            self.assertEqual(json.loads(stdout)["phase"], "finished")
+            child = int(ready.read_text())
+            self.addCleanup(self.kill_if_alive, child)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+
     def test_seed_eviction_obeys_live_lock(self):
         run = self.new()
         base = run.parent.parent
