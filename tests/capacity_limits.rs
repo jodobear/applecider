@@ -111,3 +111,115 @@ fn channel_bounds_are_distinct_from_retention() {
     "broadcast capacity must not exceed 1048576"
   );
 }
+
+#[tokio::test]
+async fn managed_socket_distinguishes_read_limits_from_disconnects() {
+  use applecider::transport::{ConnectionError, ConnectionEvent, SocketFrame, managed_socket};
+  use futures_util::{SinkExt, StreamExt};
+  use tokio::net::TcpListener;
+  use tokio_tungstenite::{
+    accept_async,
+    tungstenite::{
+      Message,
+      protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+      },
+    },
+  };
+
+  async fn read_disconnect(events: &mut applecider::transport::SocketEvents) {
+    let Some(Ok(ConnectionEvent::Disconnected { cause, will_retry })) = events.next().await else {
+      panic!("expected disconnect")
+    };
+    assert!(!will_retry);
+    assert!(matches!(*cause, ConnectionError::Read(_)));
+  }
+
+  async fn check(frame_limit: usize, message_limit: usize, fragmented: bool, bound: usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = ConnectionConfig::default();
+    config.backoff.initial_delay = Duration::ZERO;
+    config.websocket.max_frame_size = frame_limit;
+    config.websocket.max_message_size = message_limit;
+    let (socket, driver) =
+      managed_socket(format!("ws://{}", listener.local_addr().unwrap()), config).unwrap();
+    let mut events = socket.subscribe();
+    let mut sibling = socket.subscribe();
+    let driver = tokio::spawn(driver);
+    let peer = tokio::spawn(async move {
+      let mut ws = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+      for len in [bound, bound + 1] {
+        if fragmented {
+          for (opcode, size, last) in [(Data::Text, 8, false), (Data::Continue, len - 8, true)] {
+            ws.send(Message::Frame(Frame::message(
+              vec![b'a'; size],
+              OpCode::Data(opcode),
+              last,
+            )))
+            .await
+            .unwrap();
+          }
+        } else {
+          ws.send(Message::text("a".repeat(len))).await.unwrap();
+        }
+      }
+      drop(ws);
+      // Drop the next connection without a close handshake.
+      drop(
+        accept_async(listener.accept().await.unwrap().0)
+          .await
+          .unwrap(),
+      );
+    });
+    for view in [&mut events, &mut sibling] {
+      assert!(matches!(
+        view.next().await,
+        Some(Ok(ConnectionEvent::Opened))
+      ));
+      let Some(Ok(ConnectionEvent::Frame { frame })) = view.next().await else {
+        panic!("missing control")
+      };
+      assert_eq!(*frame, SocketFrame::Text("a".repeat(bound)));
+      assert_eq!(view.read_limit(), None);
+      read_disconnect(view).await;
+      let limit = view.read_limit().unwrap();
+      assert_eq!((limit.size, limit.max_size), (bound + 1, bound));
+      assert!(view.next().await.is_none());
+    }
+    let mut next = socket.subscribe();
+    assert!(matches!(
+      next.next().await,
+      Some(Ok(ConnectionEvent::Opened))
+    ));
+    read_disconnect(&mut next).await;
+    assert_eq!(next.read_limit(), None);
+    assert!(next.next().await.is_none());
+    assert_eq!(events.read_limit().unwrap().size, bound + 1);
+    let mut cancelled = socket.subscribe();
+    socket.shutdown();
+    assert!(matches!(
+      cancelled.next().await,
+      Some(Ok(ConnectionEvent::Cancelled))
+    ));
+    assert_eq!(cancelled.read_limit(), None);
+    peer.await.unwrap();
+    driver.await.unwrap().unwrap();
+  }
+
+  for (frame, message, fragmented, bound) in [
+    (16, 32, false, 16),
+    (32, 16, false, 16),
+    (12, 16, true, 16),
+    (32, 19, false, 19),
+  ] {
+    tokio::time::timeout(
+      Duration::from_secs(5),
+      check(frame, message, fragmented, bound),
+    )
+    .await
+    .unwrap();
+  }
+}

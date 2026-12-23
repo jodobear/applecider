@@ -1,20 +1,20 @@
 //! Cold, finite WebSocket session specifications.
 
 use crate::streams::BoxStream;
-use crate::transport::connection::{BoxTransport, ConnectionError, SocketFrame};
+use crate::transport::connection::{BoxTransport, ConnectionError, ReadLimit, SocketFrame};
 use futures_util::{Sink, Stream, StreamExt};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_tungstenite::connect_async_with_config;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as TungsteniteConfig;
+use tokio_tungstenite::tungstenite::{Error, Message, error::CapacityError};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Application data emitted by one cold WebSocket session.
@@ -167,20 +167,25 @@ where
 
 /// Adapts the native tungstenite socket at the sole frame/control/terminal
 /// boundary used by both cold and managed construction.
-pub(crate) fn adapt_native(socket: WebSocketStream<MaybeTlsStream<TcpStream>>) -> BoxTransport {
-  adapt_stream(socket)
+pub(crate) fn adapt_native(
+  socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+  read_limit: Option<Arc<OnceLock<ReadLimit>>>,
+) -> BoxTransport {
+  adapt_with_guard(socket, Ok, read_limit)
 }
 
+#[cfg(test)]
 pub(crate) fn adapt_stream<S>(socket: WebSocketStream<S>) -> BoxTransport
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  adapt_with_guard(socket, Ok)
+  adapt_with_guard(socket, Ok, None)
 }
 
 pub(crate) fn adapt_with_guard<S>(
   socket: WebSocketStream<S>,
   outbound: fn(SocketFrame) -> Result<SocketFrame, ConnectionError>,
+  read_limit: Option<Arc<OnceLock<ReadLimit>>>,
 ) -> BoxTransport
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -188,12 +193,14 @@ where
   Box::pin(NativeTransport {
     socket,
     outbound,
+    read_limit,
     observed_normal_close: false,
   })
 }
 
 struct NativeTransport<S> {
   outbound: fn(SocketFrame) -> Result<SocketFrame, ConnectionError>,
+  read_limit: Option<Arc<OnceLock<ReadLimit>>>,
   socket: WebSocketStream<S>,
   observed_normal_close: bool,
 }
@@ -241,6 +248,14 @@ where
         }
         Poll::Ready(Some(Ok(Message::Frame(_)))) => {}
         Poll::Ready(Some(Err(error))) => {
+          if let (Some(limit), Error::Capacity(CapacityError::MessageTooLong { size, max_size })) =
+            (&self.read_limit, &error)
+          {
+            limit.get_or_init(|| ReadLimit {
+              size: *size,
+              max_size: *max_size,
+            });
+          }
           return Poll::Ready(Some(Err(ConnectionError::Read(error.to_string()))));
         }
         Poll::Ready(None) if self.observed_normal_close => return Poll::Ready(None),
@@ -362,7 +377,7 @@ impl ColdWebSocket {
             return;
           }
         };
-        let mut transport = adapt_native(socket);
+        let mut transport = adapt_native(socket, None);
         while let Some(frame) = transport.next().await {
           match frame {
             Ok(SocketFrame::Text(text)) => yield Ok(WebSocketFrame::Text(text)),
