@@ -60,6 +60,10 @@ class Replay(unittest.TestCase):
         (self.sdk / "version").write_text(version)
         return save(self.sdk)
 
+    def rename_app(self, name):
+        manifest = self.app / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('"kili"', f'"{name}"'))
+
     def check(self, runner=RUNNER, failure=None):
         script = self.app / "dev/check-sdk"
         script.write_text(runner)
@@ -133,14 +137,29 @@ test -z "${PYTHONOPTIMIZE:-}"
         self.assertEqual(sample.read_text(), "untouched")
 
     def test_archived_cli(self):
-        manifest = self.app / "Cargo.toml"
-        manifest.write_text(manifest.read_text().replace('"kili"', '"applecider-cli"'))
+        self.rename_app("applecider-cli")
         self.check()
 
     def test_archived_relay(self):
-        manifest = self.app / "Cargo.toml"
-        manifest.write_text(manifest.read_text().replace('"kili"', '"applecider-dev-relay"'))
+        self.rename_app("applecider-dev-relay")
         self.check(RUNNER.replace('echo "CLI ', 'echo "Development relay '))
+
+    def test_pipsqueak(self):
+        self.rename_app("pipsqueak")
+        self.check(RUNNER.replace('echo "CLI ', 'echo "Timeline '))
+
+    def test_archived_timeline(self):
+        self.rename_app("applecider-timeline")
+        self.check(RUNNER.replace('echo "CLI ', 'echo "Timeline '))
+
+    def test_pipsqueak_rejects_cli_identity(self):
+        self.rename_app("pipsqueak")
+        self.check(failure="identity")
+
+    def test_unknown_app_never_runs(self):
+        self.rename_app("unknown")
+        report = self.check(failure="Expected CLI, Pipsqueak")
+        self.assertEqual(report["baseline"]["status"], "unverified")
 
     def test_kili_rejects_relay_identity(self):
         self.check(RUNNER.replace('echo "CLI ', 'echo "Development relay '), failure="identity")

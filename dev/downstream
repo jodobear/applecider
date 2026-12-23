@@ -12,8 +12,8 @@ import time
 import tomllib
 
 URL = "https://github.com/jodobear/rustic-applesauce"
-LABEL = {"kili": "CLI", "applecider-cli": "CLI", "applecider-timeline": "Timeline",
-         "applecider-dev-relay": "Development relay"}
+LABEL = {"kili": "CLI", "applecider-cli": "CLI", "pipsqueak": "Timeline",
+         "applecider-timeline": "Timeline", "applecider-dev-relay": "Development relay"}
 RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
                     r"0 measured; (\d+) filtered out;.*")
 TEST = re.compile(r"test (\S+(?: - should panic)?) \.\.\. (ok|ignored)(?:, .*)?")
@@ -157,7 +157,7 @@ def replay(args, work, report):
     new = version(sdk, args.sdk_sha)
     report.update(package=name, pin=pin, pinned_version=old, candidate_version=new)
     if name not in LABEL:
-        raise ValueError("Expected CLI, Timeline or development relay")
+        raise ValueError("Expected CLI, Pipsqueak or development relay")
     run(work, app, sdk, name, pin, report["baseline"], args.out / "baseline.log")
     report["other_pin_files"] = [
         path for path in git(app, "grep", "-lF", pin, "--").splitlines()
