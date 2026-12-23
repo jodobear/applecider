@@ -67,7 +67,7 @@ impl TransportConnector for TlsFactory {
       if !url.starts_with("wss://") || !(factory.allowed)(&url) {
         return Err(ConnectionError::Connect("WSS destination denied".into()));
       }
-      connect_websocket(url, config, Some(factory.config)).await
+      connect_websocket(url, config, Some(factory.config), None).await
     })
   }
 }

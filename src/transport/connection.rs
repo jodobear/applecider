@@ -16,9 +16,9 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{Future, FutureExt, Sink, SinkExt, Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -33,6 +33,21 @@ pub use crate::streams::StreamError;
 pub enum SocketFrame {
   Text(String),
   Binary(Vec<u8>),
+}
+
+/// A native WebSocket read exceeded a configured byte limit.
+///
+/// The transport reports the same error for individual frames and assembled
+/// messages. These counts alone cannot establish which bound was exceeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadLimit {
+  /// Byte count reported by the transport. On 32-bit targets a declared
+  /// frame length beyond `usize::MAX` can be truncated in that report.
+  /// Use the presence of this error to classify a refusal.
+  pub size: usize,
+  /// Maximum permitted bytes reported by the transport.
+  pub max_size: usize,
 }
 
 /// A recoverable transport or connection failure.
@@ -533,7 +548,7 @@ impl TransportConnector for TokioWebSocketConnector {
     url: Arc<str>,
     config: WebSocketConfig,
   ) -> BoxFuture<'static, Result<BoxTransport, ConnectionError>> {
-    Box::pin(connect_websocket(url, config, None))
+    Box::pin(connect_websocket(url, config, None, None))
   }
 }
 
@@ -541,6 +556,7 @@ pub(crate) async fn connect_websocket(
   url: Arc<str>,
   config: WebSocketConfig,
   tls: Option<Arc<rustls::ClientConfig>>,
+  read_limit: Option<Arc<OnceLock<ReadLimit>>>,
 ) -> Result<BoxTransport, ConnectionError> {
   let request = url
     .as_ref()
@@ -554,7 +570,7 @@ pub(crate) async fn connect_websocket(
   )
   .await
   .map_err(|error| ConnectionError::Connect(error.to_string()))?;
-  Ok(adapt_native(socket))
+  Ok(adapt_native(socket, read_limit))
 }
 
 #[derive(Debug)]
@@ -603,6 +619,7 @@ enum SessionState {
 }
 
 struct Session {
+  read_limit: Arc<OnceLock<ReadLimit>>,
   state: watch::Sender<SessionState>,
   events: Multicast<ConnectionEvent>,
   demand: AtomicUsize,
@@ -613,6 +630,7 @@ struct Session {
 impl Session {
   fn new(config: &ConnectionConfig) -> Arc<Self> {
     Arc::new(Self {
+      read_limit: Arc::default(),
       state: watch::channel(SessionState::Pending).0,
       events: Multicast::new(config.event_capacity),
       demand: AtomicUsize::new(0),
@@ -671,7 +689,7 @@ struct ManagerState {
   session: Mutex<SessionSnapshot>,
   url: Arc<str>,
   config: ConnectionConfig,
-  connector: Arc<dyn TransportConnector>,
+  connector: Option<Arc<dyn TransportConnector>>,
   construction_backoff: ConstructionBackoff,
   state: Latest<ConnectionState>,
   backoff: Latest<BackoffState>,
@@ -1067,6 +1085,25 @@ pub struct SocketEvents {
 }
 
 impl SocketEvents {
+  /// Returns the size violation after this stream reports a read disconnect.
+  ///
+  /// Available for [`managed_socket`]. Returns `None` for unrelated failures,
+  /// cancellation, and sockets created with a custom connector. Evidence stays
+  /// with this subscription even if the socket opens a replacement session.
+  pub fn read_limit(&self) -> Option<ReadLimit> {
+    let scope = &self.lease.scope;
+    if self.done
+      && matches!(
+        *scope.state.borrow(),
+        SessionState::Ended(LeaseSendError::Write(ConnectionError::Read(_)))
+      )
+    {
+      scope.read_limit.get().copied()
+    } else {
+      None
+    }
+  }
+
   /// Waits until the shared transport opens.
   pub async fn wait_open(&self) -> Result<(), LeaseSendError> {
     self.lease.wait_open().await
@@ -1125,7 +1162,7 @@ pub fn managed_socket(
   url: impl Into<Arc<str>>,
   config: ConnectionConfig,
 ) -> Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError> {
-  managed_socket_with_connector(url, config, Arc::new(TokioWebSocketConnector))
+  build_socket(url.into(), config, None)
 }
 
 /// Creates a demand-driven socket using a caller-supplied transport connector.
@@ -1134,10 +1171,17 @@ pub fn managed_socket_with_connector(
   config: ConnectionConfig,
   connector: Arc<dyn TransportConnector>,
 ) -> Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError> {
+  build_socket(url.into(), config, Some(connector))
+}
+
+fn build_socket(
+  url: Arc<str>,
+  config: ConnectionConfig,
+  connector: Option<Arc<dyn TransportConnector>>,
+) -> Result<(ManagedSocket, SocketDriver), ManagedSocketSetupError> {
   config
     .validate()
     .map_err(ManagedSocketSetupError::InvalidConfig)?;
-  let url = url.into();
   ColdWebSocket::with_config(url.clone(), config.websocket.clone())
     .map_err(|error| ManagedSocketSetupError::InvalidUrl(error.to_string()))?;
 
@@ -1264,7 +1308,6 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   let config = shared.config.clone();
   let backoff = shared.construction_backoff.clone();
   let url = shared.url.clone();
-  let connector = shared.connector.clone();
   let ready = backoff.wait();
   tokio::pin!(ready);
   loop {
@@ -1288,10 +1331,16 @@ async fn run_session(shared: Arc<ManagerState>, scope: Arc<Session>) {
   shared.set_state(ConnectionState::Connecting {
     attempt: backoff.failed_attempts() + 1,
   });
-  let connection = timeout(
-    config.connect_timeout,
-    connector.connect_with_config(url, config.websocket.clone()),
-  );
+  let connect = match &shared.connector {
+    Some(connector) => connector.connect_with_config(url, config.websocket.clone()),
+    None => Box::pin(connect_websocket(
+      url,
+      config.websocket.clone(),
+      None,
+      Some(scope.read_limit.clone()),
+    )),
+  };
+  let connection = timeout(config.connect_timeout, connect);
   tokio::pin!(connection);
   let connected = loop {
     let changed = shared.changed.notified();

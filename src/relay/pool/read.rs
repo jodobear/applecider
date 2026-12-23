@@ -181,7 +181,7 @@ impl TransportConnector for Destination {
         client_async_tls_with_config(url.as_ref(), tcp, Some(config.tungstenite()), None)
           .await
           .map_err(connect_error)?;
-      let transport = adapt_with_guard(socket, read_frame);
+      let transport = adapt_with_guard(socket, read_frame, None);
       if matches!(destination, Self::Public(_)) {
         return Ok(Box::pin(transport.map(reject_auth)) as BoxTransport);
       }

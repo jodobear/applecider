@@ -419,6 +419,30 @@ async fn no_io_before_the_host_runs_socket_driver() {
   );
 }
 
+#[tokio::test]
+async fn cancellation_hides_a_limit_recorded_before_session_retirement() {
+  let (socket, driver) = managed_socket("ws://127.0.0.1:1", config()).unwrap();
+  let mut events = socket.subscribe();
+  // The adapter observed a limit, but shutdown won before the driver
+  // committed the terminal cause. No socket I/O is needed for this race.
+  events
+    .lease
+    .scope
+    .read_limit
+    .set(ReadLimit {
+      size: 17,
+      max_size: 16,
+    })
+    .unwrap();
+  assert_eq!(events.read_limit(), None);
+  drop(driver);
+  assert!(matches!(
+    events.next().await,
+    Some(Ok(ConnectionEvent::Cancelled))
+  ));
+  assert_eq!(events.read_limit(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_demand_cannot_reopen_a_stopped_lifecycle() {
   use futures_util::FutureExt;
