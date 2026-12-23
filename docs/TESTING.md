@@ -87,8 +87,9 @@ For a port, replacement or host change, pick the applicable cases below. Compare
 
 ## Tool checks and task measurements
 
-Run `dev/check tools` for the offline development controls, including real Git,
-Cargo and process fixtures. The native workflow runs this same command.
+Run `dev/check tools` to validate the checked-in behavior inventory before
+running the offline Git, Cargo and process fixtures. The native workflow runs
+this same command.
 Use `dev/agent-work run controls -- dev/check tools` for an isolated run.
 The behavior runner retains its logs under `APPLECIDER_EVIDENCE_DIR` when set.
 Cancelling the runner also stops its active test group.
