@@ -13,13 +13,13 @@ Direction, not shipped app support. [Product](PRODUCT.md), [application cases](A
 | E5 | Executable application acceptance and pinned parity, [#90](https://github.com/jodobear/rustic-applesauce/issues/90) | [Behavior command](TESTING.md#executable-behavior), independent acceptance/drift checks, visible deviations/gaps, selector ordering and safe recovery; reviewed integrated evidence report before resuming F |
 | F | Scripts and agents use nak-style CLI | Machine-readable results, help and exit codes, deterministic dev relay, finite/live reads, publication rejection versus unknown, offline replay. Run Kili client and relay as separate processes of one binary |
 | G | Host executes durable authorized scheduled publication | Exact signed event or distinct sign-later mode, explicit destinations/deadline policy, exclusive claims, durable attempt before send, permission recheck. Crash before send and after acceptance, mixed destination outcomes, unknown requires explicit retry authorization |
-| I | Ghostty TUI in the Timeline repository | Build for the target. Observe feed continuity across thread close and reconnect, then restore the terminal. Document only exercised platforms. |
+| I | Ghostty TUI in the Pipsqueak repository | Build for the target. Observe feed continuity across thread close and reconnect, then restore the terminal. Document only exercised platforms. |
 
 ## Next Applecider work
 
 Use the selector for prerequisite evidence. Check merged work before assigning a task. The list below guides planning and grants no implementation authority.
 
-1. Validate a reachable SDK candidate in Kili (client and scripted relay) and Timeline. Reuse [paired replay](TESTING.md#downstream-replay), then check the actual Git pins, lockfiles and active documentation in separate consumer changes. Preserve historical measurement revisions.
+1. Validate a reachable SDK candidate in Kili (client and scripted relay) and Pipsqueak. Reuse [paired replay](TESTING.md#downstream-replay), then check the actual Git pins, lockfiles and active documentation in separate consumer changes. Preserve historical measurement revisions.
 2. Reconcile [ingestion #16](https://github.com/jodobear/rustic-applesauce/issues/16), [relay follow-ups #27](https://github.com/jodobear/rustic-applesauce/issues/27) and [discovery #50](https://github.com/jodobear/rustic-applesauce/issues/50) against current tests. Verify the dependency update window in #16. Check the existing [backfill](../tests/relay_replies/backfill.rs) and [group lag](../tests/pool_group.rs) cases before adding work. For #50 start with a caller using retained profile versions. Keep relay candidates separate from sightings of the winning event.
 3. Exercise ordered delivery under slow readers. Compare a latest-view consumer with an ordered consumer. Require explicit lag, recovery from a bounded snapshot and a visible unresolved interval when history is unavailable. Never infer missing event counts from skipped snapshots.
 4. Replay a real external signing adapter against cancellation, competing jobs and process restart. Observe child cleanup, sibling progress and no automatic retry of uncertain writes. Keep public CLI networking a separate policy decision.
@@ -29,7 +29,7 @@ Use the selector for prerequisite evidence. Check merged work before assigning a
 
 Applecider owns library and SDK behavior. [Consumer feedback](APPLICATIONS.md#independent-consumers) can trigger an SDK regression or a paired replay. Each independent project schedules its own work.
 
-For selector state from before the split, follow [state recovery](#restart-and-state-recovery). Archive the former H records without transferring completion credit. Revalidate E5 and its dependents F, G and I. Only Timeline evidence applies to I. The old grant and combined desktop inventory entries are retired. Use `required-timeline-lifecycle` for terminal checks. Historical behavior phases, including the readonly signer fixture, do not allocate work.
+For selector state from before the split, follow [state recovery](#restart-and-state-recovery). Archive the former H records without transferring completion credit. Revalidate E5 and its dependents F, G and I. Only Pipsqueak evidence applies to I. The old grant and combined desktop inventory entries are retired. Use `required-timeline-lifecycle` for terminal checks. Historical behavior phases, including the readonly signer fixture, do not allocate work.
 
 ## Behavioral and measurement gates
 
