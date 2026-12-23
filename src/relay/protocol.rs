@@ -648,6 +648,49 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   fn shutdown(&self);
 }
 
+type ReplyDecoder = fn(&str) -> Result<(RelayMessage, Option<usize>), Nip01DecodeError>;
+
+impl<S: RawRelaySocket> Nip01Codec<S> {
+  /// Opens a [`TypedRelaySocket::relay_events`] view with the original UTF-8
+  /// object size beside each [`RelayMessage::Event`]. All other items carry
+  /// `None`. See [`decode_relay_message_with_event_bytes`] for counting rules.
+  ///
+  /// Register before sending REQ on the same [`TypedRelaySocket::operation_socket`].
+  /// This view includes replies for all IDs. The caller handles correlation,
+  /// verification, byte budgets and CLOSE. Dropping the view releases its demand.
+  pub fn relay_events_with_event_bytes(
+    &self,
+  ) -> BoxStream<(RelayEvent<S::ParentEvent>, Option<usize>)> {
+    Box::pin(self.decoded_events(decode_relay_message_with_event_bytes))
+  }
+
+  fn decoded_events(
+    &self,
+    decode: ReplyDecoder,
+  ) -> impl futures_util::Stream<Item = (RelayEvent<S::ParentEvent>, Option<usize>)> + use<S> {
+    self.inner.events().map(move |event| {
+      let raw = match S::split_event(event) {
+        Ok(SocketFrame::Text(raw)) => raw,
+        Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
+          Ok(raw) => raw,
+          Err(error) => {
+            let error = Nip01DecodeError {
+              raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+              error: NOT_UTF8.into(),
+            };
+            return (RelayEvent::DecodeError(error), None);
+          }
+        },
+        Err(parent) => return (RelayEvent::Parent(parent), None),
+      };
+      match decode(&raw) {
+        Ok((message, bytes)) => (RelayEvent::Message(message), bytes),
+        Err(error) => (RelayEvent::DecodeError(error), None),
+      }
+    })
+  }
+}
+
 impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   type ParentEvent = S::ParentEvent;
 
@@ -659,28 +702,8 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(
-      self
-        .inner
-        .events()
-        .map(|event| match S::split_event(event) {
-          Ok(SocketFrame::Text(raw)) => match decode_relay_message(&raw) {
-            Ok(message) => RelayEvent::Message(message),
-            Err(error) => RelayEvent::DecodeError(error),
-          },
-          Ok(SocketFrame::Binary(bytes)) => match String::from_utf8(bytes) {
-            Ok(raw) => match decode_relay_message(&raw) {
-              Ok(message) => RelayEvent::Message(message),
-              Err(error) => RelayEvent::DecodeError(error),
-            },
-            Err(error) => RelayEvent::DecodeError(Nip01DecodeError {
-              raw: String::from_utf8_lossy(error.as_bytes()).into_owned(),
-              error: NOT_UTF8.into(),
-            }),
-          },
-          Err(parent) => RelayEvent::Parent(parent),
-        }),
-    )
+    let replies = self.decoded_events(|raw| decode_relay_message(raw).map(|reply| (reply, None)));
+    Box::pin(replies.map(|(reply, _)| reply))
   }
 
   fn send_req(

@@ -105,7 +105,7 @@ pub use protocol::{
   RelayCapability, RelayConfig, RelayDiagnostic, RelayDiagnosticSource, RelayEvent, RelayMessage,
   RelayMessageMetadata, RelayMessageSource, RelayOperationError, RelaySendError, ReqAdmissionError,
   ReqEvent, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket, decode_client_message,
-  decode_relay_message, decode_relay_message_with_metadata,
+  decode_relay_message, decode_relay_message_with_event_bytes, decode_relay_message_with_metadata,
 };
 
 mod wire;
