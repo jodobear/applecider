@@ -56,7 +56,7 @@ Reassess compatibility and support commitment before releasing `1.0.0`. Publishe
 
 ## Checks
 
-Run the relevant checks locally. Record the base and head revisions, commands, results and gaps in the GitHub PR. Have an independent reviewer check the diff and evidence before merging on GitHub. If either revision changes, recheck the resulting tree. Pushes and PRs do not start hosted checks. Maintainers can request them manually. The release candidate workflow still calls the checks workflow.
+Run focused checks locally while you work. [CI](.github/workflows/ci.yml) runs the full hosted set on every PR. Record the base and head revisions, local commands, results and gaps in the GitHub PR. Have an independent reviewer check the diff and evidence before merging on GitHub. If either revision changes, recheck the resulting tree. Require passing CI on the PR head before merging. A new push cancels the older PR run. After a merge, master repeats the checks unless its files match a PR head that already passed. Changes to dependencies or workflows always run in full. Release candidates always run the full checks workflow. Skip local repeats of checks CI already covers on the same revision.
 
 Apply every relevant row. [Testing](docs/TESTING.md#which-tool-for-which-question) lists tools and workloads. The [Lean profile pilot](docs/LEAN.md#first-pilot) runs separately in advisory CI. Normal Rust builds and checks need no Lean setup.
 

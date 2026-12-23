@@ -19,8 +19,14 @@ jobs:
       # rustup reads the version and components from rust-toolchain.toml.
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # PRs read the shared cache. Only master and manual runs write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Development tool controls
-        run: dev/check tools
+        run: |
+          dev/check tools
+          python3 -B dev/test-passed-pr.py
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
@@ -59,7 +65,14 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show
       - name: Install cargo-audit
-        run: cargo install cargo-audit --version 0.23.0 --locked
+        run: |
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Audit dependencies
         run: cargo audit
 
@@ -73,6 +86,10 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # PRs read the shared cache. Only master and manual runs write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Start strfry, nostr-rs-relay and toxiproxy
         run: docker compose -f dev/relays/compose.yaml up -d --wait
       - name: Run tests against the local relays
@@ -91,6 +108,10 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain and Android target
         run: rustup target add aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # PRs read the shared cache. Only master and manual runs write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Link profile CLI for Android ARM64
         run: |
           ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -105,6 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      CARGO_BUILD_JOBS: 4
       CC_wasm32_unknown_unknown: clang
       AR_wasm32_unknown_unknown: llvm-ar
     steps:
@@ -113,6 +135,13 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain and WASM target
         run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            .github/wasm-probe
+          # PRs read the shared cache. Only master and manual runs write it.
+          save-if: ${{ github.event_name != 'pull_request' }}
       # secp256k1-sys compiles C for the WASM target.
       - name: Install clang and llvm-ar
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
@@ -122,8 +151,14 @@ jobs:
       - name: Install wasm-bindgen test runner
         run: |
           version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' .github/wasm-probe/Cargo.lock)
-          test -n "$version" || { echo "wasm-bindgen is missing from .github/wasm-probe/Cargo.lock"; exit 1; }
-          cargo install wasm-bindgen-cli --version "$version" --locked
+          test "$version" = 0.2.130 || { echo "Lock file has wasm-bindgen '$version'. Update this step's version and SHA-256."; exit 1; }
+          archive="$RUNNER_TEMP/wasm-bindgen.tgz"
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/wasm-bindgen-$version-x86_64-unknown-linux-musl.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # The runner image provides Chrome and a matching chromedriver. Doctests
       # name the main crate, which the probe is not, so run only unit tests.
       - name: Run verification and WebSocket lifecycle tests in headless Chrome
