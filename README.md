@@ -31,7 +31,7 @@ These capabilities describe `master`. See the [changelog](CHANGELOG.md) for vers
 |---|---|---|
 | [Concurrent reads](docs/CONCURRENT-READS.md#available-now) | `sdk::WebSocketClient` runs a local timeline, live feed and finite refresh on one store | `follow` maintains a subscription to a supplied filter. It does not select an author's contacts. |
 | [Route preview](src/sdk/routes.rs) | Offline with `Client::relay_routes` | Supply a creation window and explicit destinations. A retained list grants no authority. Keep URLs private. |
-| [Signing and publication](src/sdk/account.rs) | Host-approved operations with `AccountSession` | The host supplies a signer and controls grants and durable claims. A missing acknowledgement leaves delivery uncertain. |
+| [Signing and publication](src/sdk/account.rs) | Host-approved operations with `AccountSession` | The host supplies a signer and controls grants and durable claims. After dispatch, a missing acknowledgement leaves delivery uncertain. |
 
 Run both client and relay pool drivers during network reads. Shut down and await both on every exit. For single-owner reads, `client::fetch_into` and `client::follow_into` credit only verified, matching events from explicit relays.
 
