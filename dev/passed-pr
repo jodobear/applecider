@@ -2,13 +2,14 @@
 """Tell CI when a master push has the same files as a PR head that already passed.
 
 Any doubt means a full run: missing PR, different tree, unfinished or failed run,
-skipped jobs, or a change that must refresh the shared caches.
+skipped checks, or a change that must refresh the shared caches.
 """
 import json
 import os
 from pathlib import Path
 import subprocess
 
+LOOKUP = "Look for a passing PR run"
 REFRESH = ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml")
 
 
@@ -22,9 +23,9 @@ def decide(get, repo, sha, before, workflow="ci.yml"):
     if len(files) >= 300:
         return False, "too many changed files to inspect"
     for file in files:
-        name = file["filename"]
-        if name.startswith(".github/workflows/") or Path(name).name in REFRESH:
-            return False, f"{name} changed, refresh caches"
+        for name in (file["filename"], file.get("previous_filename", "")):
+            if name.startswith(".github/workflows/") or Path(name).name in REFRESH:
+                return False, f"{name} changed, refresh caches"
     tree = get(f"repos/{repo}/git/commits/{sha}")["tree"]["sha"]
     for pull in get(f"repos/{repo}/commits/{sha}/pulls"):
         head = pull["head"]["sha"]
@@ -37,8 +38,14 @@ def decide(get, repo, sha, before, workflow="ci.yml"):
         # Newest first. An earlier pass cannot hide a later failure.
         if not runs or runs[0]["head_sha"] != head or runs[0]["conclusion"] != "success":
             continue
-        jobs = get(f"repos/{repo}/actions/runs/{runs[0]['id']}/jobs?per_page=100")["jobs"]
-        if any(job["conclusion"] == "success" for job in jobs):
+        page = get(f"repos/{repo}/actions/runs/{runs[0]['id']}/jobs?per_page=100")
+        jobs = page["jobs"]
+        if len(jobs) != page["total_count"]:
+            continue
+        # Only the push-only lookup skips on a PR. Require a real check too.
+        lookup = [job["conclusion"] for job in jobs if job["name"] == LOOKUP]
+        checks = [job["conclusion"] for job in jobs if job["name"] != LOOKUP]
+        if lookup == ["skipped"] and checks and all(result == "success" for result in checks):
             return True, f"PR #{pull['number']} passed the same files at {head}"
     return False, "no passing PR run for these files"
 
