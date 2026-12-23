@@ -9,7 +9,7 @@
 | Run a feed, handle lag and stop both drivers | [Loopback example](../examples/recovery.rs) and [concurrent reads](CONCURRENT-READS.md#available-now) |
 | Phases D through I, closure evidence, local next-task command | [Application roadmap](ROADMAP.md) |
 | Historical TS comparisons, local probes and performance measurements | [Read experiments](READ-EXPERIMENTS.md) |
-| Applesauce bug candidates, contribution evidence and next actions | [Upstream contribution log](UPSTREAM.md) |
+| Applesauce bug candidates, contribution evidence and next actions | `docs/UPSTREAM.md` in the Git checkout. The crate omits this contributor log. |
 | Which Rust dependencies to reuse and why | [Rust library reuse](ARCHITECTURE.md#rust-library-reuse) |
 | Fork agreements, rationale, open choices | [Decisions](DECISIONS.md) |
 | Nostr failure cases, porting examples, pinned sources and evidence limits | [Nostr field guide](NOSTR-FIELD-GUIDE.md) |
