@@ -4,11 +4,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 TOOL = Path(__file__).resolve().with_name("downstream")
+PYTHON = [sys.executable, "-B"] + ["-O"] * sys.flags.optimize
 URL = "https://github.com/jodobear/rustic-applesauce"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+BECH32 = REGISTRY + "#bech32@0.12.0"
+OTHER = REGISTRY + "#other@0.1.0"
 RUNNER = r"""#!/bin/sh
 set -eu
 test "$CARGO_NET_OFFLINE" = true
@@ -64,6 +69,48 @@ class Replay(unittest.TestCase):
         manifest = self.app / "Cargo.toml"
         manifest.write_text(manifest.read_text().replace('"kili"', f'"{name}"'))
 
+    def enable_nip19(self):
+        manifest, lock = self.app / "Cargo.toml", self.app / "Cargo.lock"
+        manifest.write_text(manifest.read_text().replace(
+            ' }\n', ', features = ["nip19"] }\n') + 'bech32 = "=0.12.0"\n')
+        lock.write_text(lock.read_text().replace(
+            f'#{self.pin}"\n', f'#{self.pin}"\ndependencies = ["bech32"]\n').replace(
+            'name = "other"\nversion = "0.1.0"\n',
+            f'name = "other"\nversion = "0.1.0"\nsource = "{REGISTRY}"\n'
+            'dependencies = ["bech32"]\n') +
+            f'[[package]]\nname = "bech32"\nversion = "0.12.0"\nsource = "{REGISTRY}"\n'
+            '[[package]]\nname = "kili"\nversion = "0.1.0"\n'
+            'dependencies = ["applecider", "bech32", "other"]\n')
+
+    def feature_runner(self, change=None, version="0.1.0-alpha.1"):
+        def resolution(archive, version):
+            root = f"path+file:///tmp/{archive}/app#kili@0.1.0"
+            sdk = f"path+file:///tmp/{archive}/sdk#applecider@{version}"
+
+            def node(pkg, features, **deps):
+                return dict(id=pkg, features=features, dependencies=list(deps.values()),
+                            deps=[dict(name=name, pkg=target,
+                                       dep_kinds=[dict(kind=None, target=None)])
+                                  for name, target in deps.items()])
+
+            return dict(root=root, nodes=[
+                node(root, [], applecider=sdk, bech32=BECH32, other=OTHER),
+                node(sdk, ["nip19"], bech32=BECH32),
+                node(BECH32, ["default", "std"]),
+                node(OTHER, [], bech32=BECH32),
+            ])
+
+        baseline = resolution("baseline", "0.1.0")
+        candidate = resolution("candidate", version)
+        if change:
+            change(candidate)
+        return RUNNER + f"""if test "$2" = "{self.pin}"; then
+    echo 'SDK_NIP19 {json.dumps(baseline)}'
+else
+    echo 'SDK_NIP19 {json.dumps(candidate)}'
+fi
+"""
+
     def check(self, runner=RUNNER, failure=None):
         script = self.app / "dev/check-sdk"
         script.write_text(runner)
@@ -73,7 +120,7 @@ class Replay(unittest.TestCase):
         script.write_text("#!/bin/sh\nexit 99\n")
         (self.sdk / "version").write_text("dirty")
         before = [git(path, "diff") for path in [self.app, self.sdk]]
-        result = subprocess.run([TOOL, self.app, revision, self.candidate, self.out],
+        result = subprocess.run([*PYTHON, TOOL, self.app, revision, self.candidate, self.out],
                                 cwd=self.sdk, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, int(bool(failure)), result.stderr)
         if failure:
@@ -122,6 +169,126 @@ class Replay(unittest.TestCase):
         lock.write_text(lock.read_text().replace("#" + self.pin, "#" + self.candidate))
         report = self.check(failure="disagree")
         self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_kili_nip19_replays_matching_graphs(self):
+        self.enable_nip19()
+        report = self.check(self.feature_runner(lambda graph: graph["nodes"].reverse()))
+        self.assertEqual(report["baseline"]["sdk"], self.pin)
+        self.assertEqual(report["candidate"]["sdk"], self.candidate)
+        self.assertEqual(report["baseline"]["sdk_features"], ["nip19"])
+        self.assertEqual(report["candidate"]["sdk_features"], ["nip19"])
+        self.assertEqual(report["candidate"]["suites"], [dict(passed=7, ignored=1, filtered=2)])
+        subprocess.run(["git", "apply", "--check", self.out / "pair.diff"], cwd=self.app, check=True)
+        self.assertIn(f'rev = "{self.candidate}", features = ["nip19"]',
+                      (self.out / "pair.diff").read_text())
+
+    def test_kili_nip19_same_version_replays_original(self):
+        self.enable_nip19()
+        (self.sdk / "history").write_text("Same-version candidate.")
+        self.candidate = self.sdk_commit("0.1.0")
+        report = self.check(self.feature_runner(version="0.1.0"))
+        self.assertEqual(report["candidate"]["app"], report["app"])
+        self.assertEqual(report["candidate"]["sdk_features"], ["nip19"])
+        subprocess.run(["git", "apply", "--check", self.out / "pair.diff"], cwd=self.app, check=True)
+
+    def test_kili_empty_nip19_features_rejected(self):
+        self.reject_nip19_spec('features = []')
+
+    def test_kili_extra_nip19_features_rejected(self):
+        self.reject_nip19_spec('features = ["nip19", "other"]')
+
+    def test_kili_duplicate_nip19_features_rejected(self):
+        self.reject_nip19_spec('features = ["nip19", "nip19"]')
+
+    def test_kili_wrong_nip19_source_rejected(self):
+        self.reject_nip19_spec('git = "file:///sdk", features = ["nip19"]', remove_git=True)
+
+    def reject_nip19_spec(self, spec, remove_git=False):
+        self.enable_nip19()
+        manifest = self.app / "Cargo.toml"
+        text = manifest.read_text().replace('features = ["nip19"]', spec)
+        if remove_git:
+            text = text.replace(f'git = "{URL}", ', '')
+        manifest.write_text(text)
+        report = self.check(self.feature_runner(), failure="disagree")
+        self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_pipsqueak_nip19_rejected(self):
+        self.enable_nip19()
+        self.rename_app("pipsqueak")
+        self.check(self.feature_runner(), failure="disagree")
+
+    def test_kili_nip19_lock_must_match_source(self):
+        self.enable_nip19()
+        lock = self.app / "Cargo.lock"
+        lock.write_text(lock.read_text().replace("#" + self.pin, "#" + self.candidate))
+        report = self.check(self.feature_runner(), failure="disagree")
+        self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_kili_nip19_lock_must_record_bech32_edge(self):
+        self.enable_nip19()
+        lock = self.app / "Cargo.lock"
+        lock.write_text(lock.read_text().replace('dependencies = ["bech32"]\n', "", 1))
+        report = self.check(self.feature_runner(), failure="SDK lock must include bech32")
+        self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_kili_nip19_cli_success_requires_graph(self):
+        self.enable_nip19()
+        report = self.check(failure="Expected one Kili nip19 graph")
+        self.assertEqual(report["baseline"]["exit"], 0)
+        self.assertEqual(report["candidate"]["status"], "unverified")
+
+    def test_kili_nip19_duplicate_graph_rejected(self):
+        self.enable_nip19()
+        runner = self.feature_runner()
+        self.check(runner + runner.removeprefix(RUNNER), failure="Expected one Kili nip19 graph")
+
+    def test_kili_nip19_candidate_feature_loss_rejected(self):
+        self.enable_nip19()
+        runner = self.feature_runner(lambda graph: graph["nodes"][1]["features"].clear())
+        report = self.check(runner, failure="Expected selected SDK nip19 feature")
+        self.assertEqual(report["baseline"]["status"], "passed")
+        self.assertEqual(report["candidate"]["exit"], 0)
+
+    def test_kili_nip19_matching_stripped_features_rejected(self):
+        self.enable_nip19()
+        runner = self.feature_runner().replace('"features": ["nip19"]', '"features": []')
+        report = self.check(runner, failure="Expected selected SDK nip19 feature")
+        self.assertEqual(report["baseline"]["exit"], 0)
+        self.assertEqual(report["candidate"]["status"], "unverified")
+
+    def test_kili_nip19_candidate_bech32_edge_loss_rejected(self):
+        self.enable_nip19()
+
+        def drop_edge(graph):
+            graph["nodes"][1]["deps"].clear()
+            graph["nodes"][1]["dependencies"].clear()
+
+        self.check(self.feature_runner(drop_edge), failure="Expected shared bech32 dependency")
+
+    def test_kili_nip19_candidate_wrong_sdk_path_rejected(self):
+        self.enable_nip19()
+        runner = self.feature_runner().replace("/candidate/sdk#", "/candidate/wrong#")
+        self.check(runner, failure="Expected direct archived Applecider")
+
+    def test_kili_nip19_candidate_unrelated_edge_change_rejected(self):
+        self.enable_nip19()
+
+        def drop_edge(graph):
+            graph["nodes"][3]["deps"].clear()
+            graph["nodes"][3]["dependencies"].clear()
+
+        report = self.check(self.feature_runner(drop_edge), failure="graph disagrees with lock")
+        self.assertEqual(report["baseline"]["status"], "passed")
+
+    def test_kili_nip19_candidate_unrelated_edge_kind_change_rejected(self):
+        self.enable_nip19()
+
+        def change_kind(graph):
+            graph["nodes"][3]["deps"][0]["dep_kinds"][0]["kind"] = "build"
+
+        report = self.check(self.feature_runner(change_kind), failure="Dependency graph changed")
+        self.assertEqual(report["baseline"]["status"], "passed")
 
     def test_caller_output_paths_stay_private(self):
         # The real headless runner writes timing samples to E2C_SAMPLE_PATH.
