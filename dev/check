@@ -34,6 +34,7 @@ run_check() {
 
 if [[ $# == 1 && $1 == tools ]]; then
   export APPLECIDER_EVIDENCE_DIR="$logs"
+  run_check inventory dev/behavior/check --list --json
   for suite in dev/test_agent_work.py dev/test-downstream.py dev/test-next-task.py dev/test-release.py \
                dev/behavior/test_*.py dev/bench/test_*.py dev/test-measure.py; do
     run_check "$(basename "$suite" .py)" python3 -B "$suite"

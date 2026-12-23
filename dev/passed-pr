@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Tell CI when a master push has the same files as a PR head that already passed.
+
+Any doubt means a full run: missing PR, different tree, unfinished or failed run,
+skipped checks, or a change that must refresh the shared caches.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+LOOKUP = "Look for a passing PR run"
+REFRESH = ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml")
+
+
+def api(path):
+    return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+
+def decide(get, repo, sha, before, workflow="ci.yml"):
+    """Return (passed, reason)."""
+    files = get(f"repos/{repo}/compare/{before}...{sha}")["files"]
+    if len(files) >= 300:
+        return False, "too many changed files to inspect"
+    for file in files:
+        for name in (file["filename"], file.get("previous_filename", "")):
+            if name.startswith(".github/workflows/") or Path(name).name in REFRESH:
+                return False, f"{name} changed, refresh caches"
+    tree = get(f"repos/{repo}/git/commits/{sha}")["tree"]["sha"]
+    for pull in get(f"repos/{repo}/commits/{sha}/pulls"):
+        head = pull["head"]["sha"]
+        if not pull["merged_at"] or pull["base"]["ref"] != "master":
+            continue
+        if get(f"repos/{repo}/git/commits/{head}")["tree"]["sha"] != tree:
+            continue
+        runs = get(f"repos/{repo}/actions/workflows/{workflow}/runs"
+                   f"?head_sha={head}&event=pull_request")["workflow_runs"]
+        # Newest first. An earlier pass cannot hide a later failure.
+        if not runs or runs[0]["head_sha"] != head or runs[0]["conclusion"] != "success":
+            continue
+        page = get(f"repos/{repo}/actions/runs/{runs[0]['id']}/jobs?per_page=100")
+        jobs = page["jobs"]
+        if len(jobs) != page["total_count"]:
+            continue
+        # Only the push-only lookup skips on a PR. Require a real check too.
+        lookup = [job["conclusion"] for job in jobs if job["name"] == LOOKUP]
+        checks = [job["conclusion"] for job in jobs if job["name"] != LOOKUP]
+        if lookup == ["skipped"] and checks and all(result == "success" for result in checks):
+            return True, f"PR #{pull['number']} passed the same files at {head}"
+    return False, "no passing PR run for these files"
+
+
+def main():
+    passed, reason = decide(api, os.environ["GITHUB_REPOSITORY"],
+                            os.environ["GITHUB_SHA"], os.environ["BEFORE"])
+    print(f"{'Skip' if passed else 'Run'} checks: {reason}")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"passed={str(passed).lower()}", file=output)
+
+
+if __name__ == "__main__":
+    main()
