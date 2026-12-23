@@ -220,6 +220,13 @@ class CargoPreparationTests(unittest.TestCase):
             if library:
                 (sdk / 'dev').mkdir()
                 shutil.copy(helper.with_name('consumer'), sdk / 'dev')
+                # Exercise the real package selection against both kinds of documentation.
+                include = tomllib.loads((helper.parent.parent / 'Cargo.toml').read_text())['package']['include']
+                with (sdk / 'Cargo.toml').open('a') as manifest:
+                    manifest.write(f'include = {json.dumps(include)}\n')
+                (sdk / 'docs').mkdir()
+                (sdk / 'docs/README.md').write_text('Reader guide.\n')
+                (sdk / 'docs/UPSTREAM.md').write_text('Contributor scratch directory.\n')
             env = dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1', CARGO_HOME=str(root / 'cargo-cache'))
             def run(*args, cwd=sdk):
                 result = subprocess.run(args, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -255,6 +262,8 @@ class CargoPreparationTests(unittest.TestCase):
                 with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
                     stream.extractall(root / 'installed', filter='data')
                 crate = root / 'installed/applecider-0.1.0'
+                self.assertEqual((crate / 'docs/README.md').read_text(), 'Reader guide.\n')
+                self.assertFalse((crate / 'docs/UPSTREAM.md').exists())
                 # Same package name, different source. Reject it even without a checkout.
                 check = subprocess.run([crate / 'dev/consumer', 'check', sdk], cwd=crate,
                                        env=dict(env, TMPDIR=str(root), APPLECIDER_EVIDENCE_DIR=str(root)),
