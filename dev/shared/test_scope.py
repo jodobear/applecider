@@ -217,6 +217,103 @@ class Guidance(unittest.TestCase):
         self.guide.write_text(prose)
         self.assertFalse(self.select())
 
+    def test_indented_code_and_executables_in_committed_guides(self):
+        prose = self.guide.read_text()
+        self.base = self.commit()
+        for example in (" \tRead results.", "-     Read results.",
+                        "Try kili.exe id npub 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798."):
+            for content in (prose + "\n" + example + "\n", prose):
+                self.guide.write_text(content)
+                with self.subTest(example=example, adding=content != prose):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_command_examples_inside_prose(self):
+        for text in ("  \tRead results.", "   \tRead results.", "1.     Read results.",
+                     "Read [KILI.EXE](README.md) id npub input.", "Check helper.cmd arguments.",
+                     "Check example.sh input.", "Follow tool.py instructions.", "Read helper-.exe input.",
+                     "Check Pipsqueak and Komori status.", "Read [Komori](README.md) status.",
+                     "Try unknown args.", "Check Kili id npub input.", "Read PIPSQUEAK help.",
+                     "Read komori status.", "Check helper.exe.", "Check [tool.exe](README.md)."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "- Read results.\n  Keep the evidence."))
+        self.assertTrue(plain("Read this.", "Read README.md and .github/workflows/ci.yml."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and Komori need no repeat permission."))
+
+    def test_project_lists_and_emphasis_preserve_command_arguments(self):
+        for name in ("kili", "[kili](README.md)", "KOMORI", "[Pipsqueak](README.md)",
+                     "cargo", "[git](README.md)"):
+            for separator in (" ", "\n"):
+                text = f"Read {name}{separator}Pipsqueak and\nKomori."
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        for label in ("_kili_", "__Kili__", "_komori_", "**pipsqueak**"):
+            text = f"Read [{label}](README.md) id npub input."
+            with self.subTest(label=label):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and\nKomori."))
+
+    def test_unchanged_list_fence_requires_full_checks(self):
+        for marker in ("- ", "1. ", "+ - "):
+            for fence in ("```", "~~~~"):
+                opening = marker + fence + "text\n"
+                old = opening + "\nKeep the evidence.\n"
+                new = opening + " " * len(marker) + "Read results.\n\nKeep the evidence.\n"
+                with self.subTest(marker=marker, fence=fence):
+                    self.assertFalse(plain(old, new))
+                    self.assertFalse(plain(new, old))
+                    # Blank lines isolate the fence check from edit boundaries.
+                    isolated = opening + "\n" + new.removeprefix(opening)
+                    self.assertFalse(plain(old, isolated))
+                    self.assertFalse(plain(isolated, old))
+
+    def test_unchanged_html_code_blocks_require_full_checks(self):
+        for tag in ("pre", "code", "kbd", "samp", "textarea", "script", "style", "listing", "xmp", "plaintext"):
+            for opening in (f"<{tag}>", f'<{tag.upper()} class="example">'):
+                old = f"{opening}\n\nRead results.\n\n</{tag}>"
+                new = old.replace("Read results.", "Check results.")
+                with self.subTest(opening=opening):
+                    self.assertFalse(plain(old, new))
+                    self.assertFalse(plain(new, old))
+        self.assertFalse(plain("<Pre>\n\nRead results.", "<Pre>\n\nKeep results."))
+        self.assertTrue(plain("Read results.", "Read [code](README.md)."))
+        self.assertTrue(plain("Use `<prefix>`.\n\nRead results.", "Use `<prefix>`.\n\nCheck results."))
+
+    def test_unchanged_command_before_edited_arguments(self):
+        Path("README.md").write_text("Guide.\n")
+        for label in ("kili", "_kili_", "echo"):
+            prefix = f"Read [{label}](README.md)\n"
+            self.guide.write_text(prefix)
+            self.base = self.commit()
+            for suffix in ("Pipsqueak and\nKomori.\n", ""):
+                self.guide.write_text(prefix + suffix)
+                with self.subTest(label=label, adding=bool(suffix)):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_edits_must_preserve_block_boundaries(self):
+        for old, new in (
+            ("Read kili\n\nRead results.", "Read kili\nRead results."),
+            ("Read kili\nRead results.", "Read kili\nKeep the evidence."),
+            ("Read results.\nkili id", "Keep the evidence.\nkili id"),
+            ("Read kili\n\nKeep results.", "Read kili\nRead results.\n\nKeep results."),
+            ("Read kili\n", "Read kili\n  Read results.\n"),
+            ("- Read kili\n", "- Read kili\nRead results.\n"),
+            ("Read kili\n", "Read kili\n- Read results.\n"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertFalse(plain(old, new))
+                self.assertFalse(plain(new, old))
+        for prefix in ("Read kili\n\n", "## Review\n", "- Check results.\n"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(plain(prefix + "- Read results.\n", prefix + "- Keep results.\n"))
+        self.assertTrue(plain("Check results.\n## Review", "Read results.\n## Review"))
+        self.assertTrue(plain("Read results.\n\nRead kili", "Check results.\n\nRead kili"))
+
     def test_bare_commands_have_no_argument_limit(self):
         for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
                      "- tool one two three four", "  * tool\tone two three  ",
