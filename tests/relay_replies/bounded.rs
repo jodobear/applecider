@@ -1,0 +1,337 @@
+//! Verify budgets and CLOSE through the managed socket and pool.
+use super::*;
+use applecider::{
+  client::{BoundedFetch, FetchError, FetchLimits, FetchStop, fetch_bounded_into},
+  store::EventStore,
+  streams::Capacity,
+};
+use fixtures::{ALICE, BOB_50, HIGH_42, NOTE_60, NOW, OLD_41, id, verified};
+use std::future::pending;
+
+const LIMITS: FetchLimits = FetchLimits {
+  candidates_per_relay: 10,
+  total_candidates: 20,
+  total_event_bytes: 10_000,
+};
+
+fn page(objects: fn() -> Vec<String>) -> Reply {
+  Reply::Candidates {
+    objects,
+    eose: true,
+  }
+}
+
+async fn fetch(
+  store: &mut EventStore,
+  scripts: &[Reply],
+  limits: FetchLimits,
+  stop: impl Future<Output = ()>,
+) -> BoundedFetch<FetchError<Nip01Codec<ManagedSocket>>> {
+  let logs: Vec<_> = scripts.iter().map(|_| CommandLog::default()).collect();
+  fetch_logged(store, scripts, &logs, limits, stop).await
+}
+
+type CommandLog = Arc<Mutex<Vec<Value>>>;
+
+async fn fetch_logged(
+  store: &mut EventStore,
+  scripts: &[Reply],
+  logs: &[CommandLog],
+  limits: FetchLimits,
+  stop: impl Future<Output = ()>,
+) -> BoundedFetch<FetchError<Nip01Codec<ManagedSocket>>> {
+  let mut pools = Vec::new();
+  let mut relays = Vec::new();
+  for (index, &reply) in scripts.iter().enumerate() {
+    let commands = &logs[index];
+    let (pool, driver) = RelayPool::new(
+      CountingFactory {
+        reply,
+        commands: commands.clone(),
+      },
+      PoolConfig::default().with_retry_attempts(2),
+    )
+    .unwrap();
+    relays.push(pool.relay(format!("wss://r{index}.test/")).unwrap());
+    pools.push((pool, tokio::spawn(driver), commands));
+  }
+  let filter = Filter {
+    kinds: Some(vec![0]),
+    limit: Some(1),
+    ..Filter::default()
+  };
+  let result = fetch_bounded_into(store, &relays, &[filter], limits, LIMIT, NOW, stop).await;
+  for (pool, driver, commands) in pools {
+    pool.shutdown();
+    driver.await.unwrap().unwrap();
+    let sent = commands.lock().unwrap();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0][0], "REQ");
+    assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+  }
+  result
+}
+
+fn pretty() -> Vec<String> {
+  let value: Value = serde_json::from_str(OLD_41).unwrap();
+  vec![serde_json::to_string_pretty(&value).unwrap()]
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_original_object_bytes_at_boundary_and_refuses_one_over() {
+  for (script, bytes) in [(page(pretty), 387), (page(|| vec![OLD_41.into()]), 358)] {
+    for fits in [false, true] {
+      let mut store = EventStore::new();
+      let limits = FetchLimits {
+        total_event_bytes: bytes - usize::from(!fits),
+        ..LIMITS
+      };
+      let result = fetch(&mut store, &[script], limits, pending()).await;
+      let source = &result.reports[0];
+      let used = if fits { (1, bytes) } else { (0, 0) };
+      assert_eq!((result.candidates, result.event_bytes), used);
+      assert_eq!((source.candidates, source.event_bytes), used);
+      assert_eq!(source.stop, (!fits).then_some(FetchStop::TotalEventBytes));
+      assert_eq!(source.report.is_complete(), fits);
+      assert_eq!(store.len(), usize::from(fits));
+      assert_eq!(store.seen_on(&id(OLD_41)).is_some(), fits);
+    }
+  }
+}
+
+fn noisy() -> Vec<String> {
+  let forged = HIGH_42.replace(r#""sig":"ba"#, r#""sig":"fa"#);
+  assert_ne!(forged, HIGH_42);
+  vec![
+    forged,
+    NOTE_60.into(),
+    r#"{"content":"\ud800","extra":"é"}"#.into(),
+    OLD_41.into(),
+    OLD_41.into(),
+    HIGH_42.into(),
+  ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn charge_before_filter_and_verification_without_losing_sibling_sightings() {
+  let scripts = [page(noisy), page(|| vec![HIGH_42.into(), OLD_41.into()])];
+  for (per_relay, total, stop) in [
+    (5, 20, Some(FetchStop::RelayCandidates)),
+    (10, 9, Some(FetchStop::TotalCandidates)),
+    (6, 12, None),
+  ] {
+    let limits = FetchLimits {
+      candidates_per_relay: per_relay,
+      total_candidates: total,
+      ..LIMITS
+    };
+    let mut store = EventStore::new();
+    let result = fetch(&mut store, &scripts, limits, pending()).await;
+    let [first, sibling] = result.reports.as_slice() else {
+      panic!()
+    };
+    assert_eq!(first.stop, stop);
+    let n = if stop.is_some() { 5 } else { 6 };
+    let bytes: usize = noisy().iter().take(n).map(String::len).sum();
+    assert_eq!((first.candidates, first.event_bytes), (n, bytes));
+    let r = &first.report;
+    assert_eq!(r.relay.as_str(), "wss://r0.test/");
+    assert_eq!(
+      (r.invalid, r.id_mismatch, r.unmatched, r.undecodable),
+      (1, 0, 1, 1)
+    );
+    assert_eq!(r.accepted, n - 3);
+    assert_eq!(r.is_complete(), stop.is_none());
+    assert_eq!(sibling.stop, None);
+    assert!(sibling.report.is_complete());
+    assert_eq!(sibling.report.relay.as_str(), "wss://r1.test/");
+    assert_eq!(sibling.report.accepted, 2);
+    assert_eq!(result.candidates, n + 2);
+    assert_eq!(result.event_bytes, bytes + HIGH_42.len() + OLD_41.len());
+    assert_eq!(store.len(), 2);
+    let seen = store.seen_on(&id(HIGH_42)).unwrap();
+    assert_eq!(seen.contains(&r.relay), stop.is_none());
+    assert!(seen.contains(&sibling.report.relay));
+    assert_eq!(store.seen_on(&id(OLD_41)).unwrap().len(), 2);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn byte_shares_protect_sibling_and_include_undecodable_objects() {
+  let scripts = [
+    page(|| vec!["{}".into(), OLD_41.into(), HIGH_42.into()]),
+    page(|| vec![OLD_41.into()]),
+  ];
+  for (total, fits) in [(718, false), (719, true)] {
+    let mut store = EventStore::new();
+    let limits = FetchLimits {
+      total_event_bytes: total,
+      ..LIMITS
+    };
+    let result = fetch(&mut store, &scripts, limits, pending()).await;
+    let first = &result.reports[0];
+    assert_eq!(first.stop, Some(FetchStop::TotalEventBytes));
+    assert_eq!(first.report.undecodable, 1);
+    assert_eq!(first.report.accepted, usize::from(fits));
+    assert_eq!(result.event_bytes, if fits { 718 } else { 360 });
+    assert!(result.reports[1].report.is_complete());
+    let seen = store.seen_on(&id(OLD_41)).unwrap();
+    assert!(seen.contains(&result.reports[1].report.relay));
+    assert_eq!(seen.contains(&first.report.relay), fits);
+    assert!(store.get(&id(HIGH_42)).is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusal_then_eose_leaves_revision_and_local_result_unchanged() {
+  let one = Capacity::new(1).unwrap();
+  let mut store = EventStore::new().with_event_capacity(one);
+  let _watch = store.watch_profile(ALICE).unwrap();
+  store.insert(verified(OLD_41), None, NOW);
+  let revision = store.revision();
+  let scripts = [page(|| vec![BOB_50.into()])];
+  let result = fetch(&mut store, &scripts, LIMITS, pending()).await;
+  assert_eq!(result.candidates, 1);
+  let report = &result.reports[0].report;
+  assert!(report.is_complete());
+  assert_eq!((report.dropped, report.accepted), (1, 0));
+  assert_eq!(store.revision(), revision);
+  let filter = Filter {
+    ids: Some(vec![id(BOB_50)]),
+    ..Filter::default()
+  };
+  assert!(store.timeline(&filter, one).events.is_empty());
+  assert!(store.seen_on(&id(BOB_50)).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_and_stop_keep_prior_rows_without_retrying() {
+  for cancel in [false, true] {
+    let scripts = [Reply::Candidates {
+      objects: || vec![OLD_41.into()],
+      eose: false,
+    }];
+    let mut store = EventStore::new();
+    let started = tokio::time::Instant::now();
+    let stop = tokio::time::sleep(if cancel { LIMIT / 2 } else { LIMIT * 2 });
+    let limits = FetchLimits {
+      candidates_per_relay: 1,
+      ..LIMITS
+    };
+    let result = fetch(&mut store, &scripts, limits, stop).await;
+    assert_eq!(started.elapsed(), if cancel { LIMIT / 2 } else { LIMIT });
+    let first = &result.reports[0];
+    assert_eq!(first.stop, cancel.then_some(FetchStop::Cancelled));
+    assert_eq!(first.report.is_timeout(), !cancel);
+    assert_eq!(first.report.end.is_none(), cancel);
+    assert_eq!(first.report.accepted, 1);
+    assert!(
+      store
+        .seen_on(&id(OLD_41))
+        .unwrap()
+        .contains(&first.report.relay)
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_excess_closes_without_eose_or_waiting_for_timeout() {
+  let mut store = EventStore::new();
+  let scripts = [Reply::Candidates {
+    objects: || vec![OLD_41.into(), HIGH_42.into(), BOB_50.into()],
+    eose: false,
+  }];
+  let limits = FetchLimits {
+    total_candidates: 1,
+    ..LIMITS
+  };
+  let started = tokio::time::Instant::now();
+  let result = fetch(&mut store, &scripts, limits, pending()).await;
+  assert_eq!(started.elapsed(), Duration::ZERO);
+  assert_eq!(result.reports[0].stop, Some(FetchStop::TotalCandidates));
+  assert_eq!((result.candidates, result.event_bytes), (1, 358));
+  assert_eq!(store.len(), 1);
+  assert!(store.get(&id(OLD_41)).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhaustion_closes_only_the_noisy_request_before_sibling_timeout() {
+  let scripts = [noisy as fn() -> Vec<String>, Vec::new].map(|objects| Reply::Candidates {
+    objects,
+    eose: false,
+  });
+  let logs = [CommandLog::default(), CommandLog::default()];
+  let limits = FetchLimits {
+    candidates_per_relay: 1,
+    ..LIMITS
+  };
+  let mut store = EventStore::new();
+  let (result, ()) = tokio::join!(
+    fetch_logged(&mut store, &scripts, &logs, limits, pending()),
+    async {
+      tokio::time::sleep(LIMIT / 2).await;
+      let sent = logs[0].lock().unwrap();
+      assert_eq!(sent.len(), 2);
+      assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+      assert_eq!(logs[1].lock().unwrap().len(), 1);
+    }
+  );
+  assert_eq!(result.reports[0].stop, Some(FetchStop::RelayCandidates));
+  assert!(result.reports[1].report.is_timeout());
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_allowances_and_immediate_cancellation_never_send() {
+  let commands = Arc::new(Mutex::new(Vec::new()));
+  let (pool, driver) = RelayPool::new(
+    CountingFactory {
+      reply: Reply::Eose,
+      commands: commands.clone(),
+    },
+    PoolConfig::default(),
+  )
+  .unwrap();
+  let driver = tokio::spawn(driver);
+  let relays = [pool.relay("wss://example.test/").unwrap()];
+  let mut store = EventStore::new();
+  for (limits, expected) in [
+    (
+      FetchLimits {
+        candidates_per_relay: 0,
+        ..LIMITS
+      },
+      FetchStop::RelayCandidates,
+    ),
+    (
+      FetchLimits {
+        total_candidates: 0,
+        ..LIMITS
+      },
+      FetchStop::TotalCandidates,
+    ),
+    (
+      FetchLimits {
+        total_event_bytes: 0,
+        ..LIMITS
+      },
+      FetchStop::TotalEventBytes,
+    ),
+    (LIMITS, FetchStop::Cancelled),
+  ] {
+    let result = fetch_bounded_into(
+      &mut store,
+      &relays,
+      &[Filter::default()],
+      limits,
+      LIMIT,
+      NOW,
+      async {},
+    )
+    .await;
+    assert_eq!(result.reports[0].stop, Some(expected));
+    assert_eq!((result.candidates, result.event_bytes), (0, 0));
+  }
+  pool.shutdown();
+  driver.await.unwrap().unwrap();
+  assert!(commands.lock().unwrap().is_empty());
+}

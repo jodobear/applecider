@@ -327,7 +327,7 @@ pub fn decode_relay_message_with_event_bytes(
 // The validated EVENT label cannot contain a comma. Skip the JSON ID with
 // serde because it can contain commas, braces and escaped quotes. The object
 // is the last field, so the outer braces delimit it even with nested values.
-fn event_bytes(raw: &str) -> Option<usize> {
+pub(super) fn event_bytes(raw: &str) -> Option<usize> {
   let (_, fields) = raw.split_once(',')?;
   let mut id = serde_json::Deserializer::from_str(fields).into_iter::<serde::de::IgnoredAny>();
   id.next()?.ok()?;
