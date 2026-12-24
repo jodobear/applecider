@@ -4,6 +4,11 @@ Applecider maintains the selector, PR evidence checks and their common tests in
 [shared](shared). Consumers own their workflows, job names, guide lists and
 reviewed link destinations. The tooling pin is independent of Cargo and the SDK.
 
+Guidance accepts a small vocabulary for coordination and review. An unfamiliar
+word, including one in a link label, can send an ordinary edit through full
+checks. Keep the original wording. Review vocabulary changes alongside
+command examples, additions and removals before updating a pin.
+
 ## Update or roll back
 
 Use a reviewed Applecider checkout containing the requested commit and the

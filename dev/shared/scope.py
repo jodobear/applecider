@@ -27,6 +27,40 @@ HEADINGS = {
     "Checks", "Cross-project coordination", "Different title", "Issues", "New scope",
     "PR format", "PR scope", "Review",
 }
+# Only coordination and review prose is eligible. Check every visible word,
+# including link labels. Never learn vocabulary from a proposed document.
+GUIDANCE_WORDS = frozenset("""
+a acceptance across action actionable actions actual add affected after again agents all an
+and another any applecider applecider's apply approval approved attachments authorization
+authorized avoid before behavior belongs blocked blockers caller can changes check checks ci
+cleanup close code comments communication complete consumer consumers continue control coordinate
+coordination cover covers credentials cross-links cross-project current decisions delivery
+details distinct duplicate each either evidence exact existing expected facts failures file
+first fix fixing follow for fork four github go granted green guide head honor in include includes
+independent inspect is issue issues its keep kili komori library link linked links local
+matrix merge merged merges met metadata mirrors missing more necessary need needed network no
+normal nostr observed of on one only open operations or outcome outgoing overlapping owner
+ownership owning owns pass passing patches permission pipsqueak posting pr preserve privacy
+private process project project's prs public public-relay publication publish push read record
+redacted relay releases remain repeat repeated report reports repositories repository
+repository's reproducer reproducible reproduction reproductions requesting require required
+requirements resolve result results retain return reusable review revisions routine rules same
+scope scoped sdk search second see self-contained separate setup share shared skip small smallest
+source status still straight supply tags target task task-related team's technical text that the
+their then these third-party this three through to tool traffic tree trials two use verification
+verify when where within without words work write
+""".split())
+
+# Wrapped lines still need their own continuation evidence. These additional
+# openings apply only after a sentence ends on the same line.
+LATER_PHRASES = (
+    "Add a linked issue ", "Avoid a local ", "Continue ", "Coordinate through ",
+    "Either team's ", "Honor tool approval ", "Open a second linked issue ",
+    "Publish", "Report reproduction,", "Return consumer", "Search first.",
+    "Small self-contained ", "Supply the smallest ", "Task authorization ",
+    "Tool approval ", "Use each ", "Use the existing ", "Within an authorized ",
+)
+
 PROSE_STARTS = {
     "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
     "the", "to", "with", "within",
@@ -102,22 +136,27 @@ def sentence(text, line):
 
 
 def prose_words(text):
-    return all(re.fullmatch(r"[A-Za-z]+(?:[-'][A-Za-z]+)*[.,!]?", word) for word in text.split())
+    for word in text.split():
+        if word[-1] in ".,!":
+            word = word[:-1]
+        if not word.isascii() or word.lower() not in GUIDANCE_WORDS:
+            return False
+    return True
 
 
 def prose_context(text, line):
     # An unfamiliar executable after a prompt looks like any other word.
     # Check visible text, including link labels, before any project list rewrite.
-    prompts = text.removesuffix(", with linked issues only for distinct actions.")
-    if re.search(r"(?i)\b(?:with|using|via|like|try|examples?|commands?|type|enter|such|"
-                 r"output|from|by|running|invoking|executing)\b", prompts):
-        return False
+    for part in re.split(r"(?<=[.!])\s+", text)[1:]:
+        if not sentence(part, part) and not part.startswith(LATER_PHRASES):
+            return False
     if re.search(r"(?i)\buse\b(?! (?:one (?:GitHub issue|in the repository)|"
                  r"the existing project owner|each (?:project|repository)'s existing)\b)", text):
         return False
     # Accept words with attached punctuation. Keep reviewed coordination
     # clauses, but never treat arbitrary text after a shell separator as prose.
-    words = text.removesuffix("; skip routine mirrors.").replace("tags/releases,", "tags,")
+    words = text.removesuffix(", with linked issues only for distinct actions.")
+    words = words.removesuffix("; skip routine mirrors.").replace("tags/releases,", "tags,")
     if prose_words(words):
         return True
     # Paths can also be command arguments. Accept only explicit references.

@@ -230,15 +230,43 @@ class Guidance(unittest.TestCase):
                 self.base = self.head
 
     def test_command_prompts_in_committed_guides(self):
+        Path("README.md").write_text("Project.\n")
         prose = self.guide.read_text()
         self.base = self.commit()
         for example in ("Check output with: wc README.md AGENTS.md\nKeep the result.",
-                        "Check output with ls ."):
+                        "Check output with ls .",
+                        "Check the source tree. Paste ls src tests docs into your terminal.",
+                        "Check the source tree. Paste [ls](README.md) src tests docs into your terminal.",
+                        "Check the source tree. Paste ls src tests docs\nin the terminal.",
+                        "Check the source tree and paste ls src tests docs."):
             for content in (prose + "\n" + example + "\n", prose):
                 self.guide.write_text(content)
                 with self.subTest(example=example, adding=content != prose):
                     self.assertFalse(self.select())
                 self.base = self.head
+
+    def test_only_reviewed_words_and_sentence_openings(self):
+        for text in ("Check results. Paste file evidence.", "Check results and paste file evidence.",
+                     "Check results and [paste](README.md) file evidence.",
+                     "Read [unfamiliar](README.md) and docs/input.",
+                     "Read the unfamiliar rules.", "Read the rules. Unfamiliar task.",
+                     "Check the tree. file evidence\nKeep the result.",
+                     "Check results! file evidence.", "Check results. Read results. file evidence.",
+                     "Check results. [file](README.md) evidence.", "Check results. Open file evidence.",
+                     "Check results. go work.", "Check results and ls src tests.",
+                     "Read the rules. Check ls src tests.", "Check results and ls.",
+                     "Check the rules. Use file evidence.", "Read the rules and use file evidence.",
+                     "Check the chec\u212a results.", "Check results..", "Read the unfamiliar.",
+                     "Check results. Publication rules.", "Read the [unfamiliar](README.md) rules.",
+                     "Check results and unknown-tool input."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read results.", text))
+                self.assertFalse(plain(text, "Read results."))
+        for text in ("Check the source tree. Read the rules.", "Check results! Keep the evidence.",
+                     "Check the results. Open a second linked issue only for a distinct action.",
+                     "Read the rules. Follow the rules. Record the results."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Read results.", text))
 
     def test_command_context_does_not_depend_on_the_executable_name(self):
         for text in ("Check output with tool input.", "Read results using newtool input.",
