@@ -3,7 +3,7 @@
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -27,10 +27,31 @@ use fixtures::{ALICE, LOW_42, OLD_41, id};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
-async fn bounded(work: impl Future<Output = ()>) {
-  tokio::time::timeout(LIMIT, work)
-    .await
-    .expect("profile process case exceeded watchdog");
+type Phase = Cell<&'static str>;
+
+async fn bounded(work: impl AsyncFnOnce(&Phase)) {
+  let phase = Phase::new("waiting for profile process");
+  if tokio::time::timeout(LIMIT, work(&phase)).await.is_err() {
+    panic!(
+      "profile process case exceeded watchdog ({LIMIT:?}) while {}",
+      phase.get()
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(
+  expected = "profile process case exceeded watchdog (20s) while sending update EVENT"
+)]
+async fn watchdog_reports_pending_phase_at_shared_deadline() {
+  bounded(async |phase| {
+    // Each wait fits on its own. The case has one deadline.
+    phase.set("waiting for first profile");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    phase.set("sending update EVENT");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+  })
+  .await;
 }
 
 enum Stdout {
@@ -234,10 +255,14 @@ struct Peer {
   subscription: String,
 }
 impl Peer {
-  async fn accept(listener: TcpListener) -> Self {
+  async fn accept(listener: TcpListener, phase: &Phase) -> Self {
+    phase.set("waiting for relay connection");
     let (stream, _) = listener.accept().await.unwrap();
+    phase.set("waiting for WebSocket handshake");
     let mut socket = accept_async(stream).await.unwrap();
+    phase.set("waiting for relay REQ");
     let frame = socket.next().await.unwrap().unwrap();
+    phase.set("exchanging relay messages");
     let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(request[0], "REQ");
     assert_eq!(request.as_array().unwrap().len(), 3);
@@ -310,8 +335,16 @@ impl Peer {
   }
 }
 
-async fn finish(process: ProfileProcess, peer: Peer) -> Output {
-  let (output, listener) = tokio::join!(process.finish(), peer.drain());
+async fn finish(process: ProfileProcess, peer: Peer, phase: &Phase) -> Output {
+  phase.set("waiting for process completion and peer EOF");
+  let (output, listener) = tokio::join!(
+    process
+      .finish()
+      .inspect(|_| phase.set("waiting for peer EOF")),
+    peer
+      .drain()
+      .inspect(|_| phase.set("waiting for process completion")),
+  );
   // Retain the listener after socket EOF until the child has exited, so a
   // late reconnect cannot disappear behind a refused connection.
   assert!(
@@ -349,7 +382,7 @@ fn report(output: &Output) -> &Value {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn read_import() {
-  bounded(async {
+  bounded(async |_| {
     let file = ImportFile::new();
     let output = ProfileProcess::spawn(&args("read", &[file.argument()]), Stdout::Capture)
       .finish()
@@ -379,16 +412,16 @@ async fn read_import() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn fetch_success() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let process = ProfileProcess::spawn(
       &args("fetch", &[relay_argument(&listener)]),
       Stdout::Capture,
     );
-    let mut peer = Peer::accept(listener).await;
+    let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
     peer.eose().await;
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 0);
     assert_eq!(output.lines.len(), 2);
     assert_eq!(profile(&output)["id"], id(OLD_41));
@@ -407,15 +440,15 @@ async fn fetch_success() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn partial_timeout() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let process = ProfileProcess::spawn(
       &args("fetch", &[relay_argument(&listener), "--timeout=1".into()]),
       Stdout::Capture,
     );
-    let mut peer = Peer::accept(listener).await;
+    let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 2);
     assert_eq!(output.lines.len(), 2);
     assert_eq!(profile(&output)["id"], id(OLD_41));
@@ -436,19 +469,22 @@ async fn partial_timeout() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn follow_update_after_eose() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let mut process = ProfileProcess::spawn(
       &args("follow", &[relay_argument(&listener), "--seconds=5".into()]),
       Stdout::Capture,
     );
-    let mut peer = Peer::accept(listener).await;
+    let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
     peer.eose().await;
+    phase.set("waiting for profile after EOSE");
     process.profile(Some(&id(OLD_41))).await;
+    phase.set("sending update EVENT");
     peer.event(LOW_42).await;
+    phase.set("waiting for updated profile");
     process.profile(Some(&id(LOW_42))).await;
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 0);
     assert_eq!(profile(&output)["id"], id(LOW_42));
     assert_eq!(
@@ -466,14 +502,14 @@ async fn follow_update_after_eose() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn repeated_canonical_url() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let first = relay_argument(&listener);
     let second = first.replacen("ws://", "WS://", 1) + "/";
     let process = ProfileProcess::spawn(&args("fetch", &[first, second]), Stdout::Capture);
-    let mut peer = Peer::accept(listener).await;
+    let mut peer = Peer::accept(listener, phase).await;
     peer.eose().await;
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 0);
     assert_eq!(output.lines.len(), 2);
     assert_eq!(report(&output)["end"], "eose");
@@ -490,20 +526,20 @@ async fn repeated_canonical_url() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn ctrl_c() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let process = ProfileProcess::spawn(
       &args("fetch", &[relay_argument(&listener)]),
       Stdout::Capture,
     );
     // Withholding replies after REQ also keeps the stop listener active.
-    let peer = Peer::accept(listener).await;
+    let peer = Peer::accept(listener, phase).await;
     let status = Command::new("kill")
       .args(["-s", "INT", &process.child.id().to_string()])
       .status()
       .unwrap();
     assert!(status.success());
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 2);
     assert_eq!(output.lines.len(), 2);
     assert_eq!(profile(&output)["id"], Value::Null);
@@ -518,7 +554,7 @@ async fn ctrl_c() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn credentials_rejected_without_connection() {
-  bounded(async {
+  bounded(async |_| {
     let listener = listener().await;
     let bad = format!("--relay=ws://user:SECRET@{}/", listener.local_addr().unwrap());
     let process = ProfileProcess::spawn(&args("fetch", &[relay_argument(&listener), bad]), Stdout::Capture);
@@ -537,17 +573,20 @@ async fn credentials_rejected_without_connection() {
 #[tokio::test]
 #[ignore = "requires built profile example"]
 async fn closed_stdout() {
-  bounded(async {
+  bounded(async |phase| {
     let listener = listener().await;
     let mut process = ProfileProcess::spawn(
       &args("follow", &[relay_argument(&listener)]),
       Stdout::CloseAfterFirstLine,
     );
-    let mut peer = Peer::accept(listener).await;
+    let mut peer = Peer::accept(listener, phase).await;
+    phase.set("waiting for first profile");
     process.profile(None).await;
+    phase.set("waiting for stdout reader to confirm pipe closure");
     process.stdout_finished().await; // Explicit completion follows actual pipe drop.
+    phase.set("sending update EVENT");
     peer.event(OLD_41).await;
-    let output = finish(process, peer).await;
+    let output = finish(process, peer, phase).await;
     check(&output, 0);
     assert_eq!(output.lines.len(), 1);
     assert_eq!(profile(&output)["id"], Value::Null);
