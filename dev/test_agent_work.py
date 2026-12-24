@@ -16,6 +16,17 @@ from unittest.mock import patch
 
 TOOL = Path(__file__).with_name("agent-work")
 
+# The parent signals as soon as the file exists. Publish the complete PID at once.
+TERM_IGNORING_CHILD = """
+import os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready = pathlib.Path(sys.argv[1])
+pending = ready.with_suffix(".tmp")
+pending.write_text(str(os.getpid()))
+pending.replace(ready)
+time.sleep(int(sys.argv[2]))
+"""
+
 
 class AgentWork(unittest.TestCase):
     def setUp(self):
@@ -256,9 +267,7 @@ class AgentWork(unittest.TestCase):
 
     def test_cancel_behavior_reaps_nested_process(self):
         ready = self.root / "pid"
-        command = self.behavior_command(
-            "import pathlib,signal,sys,os,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(20)", str(ready))
+        command = self.behavior_command(TERM_IGNORING_CHILD, str(ready), "20")
         with subprocess.Popen([sys.executable, str(self.tool), "run", "probe", "--", *command],
                               env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as wrapper:
             deadline = time.monotonic() + 5
@@ -319,8 +328,7 @@ class AgentWork(unittest.TestCase):
     def test_repeated_signal_reaps_term_ignoring_child(self):
         ready = self.root / "ready-pid"
         p = subprocess.Popen([sys.executable, str(self.tool), "run", "repeated", "--", sys.executable, "-c",
-                              "import os,pathlib,signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
-                              "pathlib.Path(" + repr(str(ready)) + ").write_text(str(os.getpid())); time.sleep(30)"],
+                              TERM_IGNORING_CHILD, str(ready), "30"],
                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         deadline = time.monotonic() + 5

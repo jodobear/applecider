@@ -10,7 +10,8 @@ import unittest
 
 TOOL = Path(__file__).resolve().with_name("downstream")
 PYTHON = [sys.executable, "-B"] + ["-O"] * sys.flags.optimize
-URL = "https://github.com/jodobear/rustic-applesauce"
+URL = "https://github.com/jodobear/applecider"
+LEGACY_URL = "https://github.com/jodobear/rustic-applesauce"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 BECH32 = REGISTRY + "#bech32@0.12.0"
 OTHER = REGISTRY + "#other@0.1.0"
@@ -141,6 +142,28 @@ fi
         diff = (self.out / "pair.diff").read_text()
         self.assertEqual(diff.count('+version = "0.1.0-alpha.1"'), 1)
         self.assertEqual(diff.count(self.candidate), 3)
+        self.assertIn(f'+source = "git+{URL}?rev={self.candidate}#{self.candidate}"', diff)
+
+    def test_pre_rename_pin_keeps_original_url(self):
+        for path in (self.app / "Cargo.toml", self.app / "Cargo.lock"):
+            path.write_text(path.read_text().replace(URL, LEGACY_URL))
+        self.check()
+        diff = (self.out / "pair.diff").read_text()
+        self.assertIn(f'+source = "git+{LEGACY_URL}?rev={self.candidate}#{self.candidate}"', diff)
+        self.assertNotIn(URL, diff)
+        subprocess.run(["git", "apply", "--check", self.out / "pair.diff"], cwd=self.app, check=True)
+
+    def test_mixed_repository_urls_never_run(self):
+        lock = self.app / "Cargo.lock"
+        lock.write_text(lock.read_text().replace(URL, LEGACY_URL))
+        report = self.check(failure="disagree")
+        self.assertEqual(report["baseline"]["status"], "unverified")
+
+    def test_matching_unrelated_repository_never_runs(self):
+        for path in (self.app / "Cargo.toml", self.app / "Cargo.lock"):
+            path.write_text(path.read_text().replace(URL, URL + "-fork"))
+        report = self.check(failure="disagree")
+        self.assertEqual(report["baseline"]["status"], "unverified")
 
     def test_same_version_replays_original_then_offers_dependency_patch(self):
         (self.app / "history").write_text("measured at " + self.pin)

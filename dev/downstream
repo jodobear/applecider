@@ -12,7 +12,10 @@ import tempfile
 import time
 import tomllib
 
-URL = "https://github.com/jodobear/rustic-applesauce"
+SDK_URLS = (
+    "https://github.com/jodobear/applecider",
+    "https://github.com/jodobear/rustic-applesauce",  # Archived consumer pins.
+)
 LABEL = {"kili": "CLI", "applecider-cli": "CLI", "pipsqueak": "Timeline",
          "applecider-timeline": "Timeline", "applecider-dev-relay": "Development relay"}
 RESULT = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; "
@@ -72,8 +75,8 @@ def version(sdk, sha):
     return package["version"]
 
 
-def source(sha):
-    return f"git+{URL}?rev={sha}#{sha}"
+def source(url, sha):
+    return f"git+{url}?rev={sha}#{sha}"
 
 
 def locked_edges(packages):
@@ -111,10 +114,11 @@ def pairing(app, sdk):
     pin = spec["rev"]
     lock = tomllib.loads((app / "Cargo.lock").read_text())
     entry, = [p for p in lock["package"] if p["name"] == "applecider"]
-    default = {"git": URL, "rev": pin}
+    url = spec.get("git")
+    default = {"git": url, "rev": pin}
     nip19 = name == "kili" and spec == dict(default, features=["nip19"])
-    if ((spec != default and not nip19) or entry["source"] != source(pin)
-            or entry["version"] != version(sdk, pin)):
+    if (url not in SDK_URLS or (spec != default and not nip19)
+            or entry["source"] != source(url, pin) or entry["version"] != version(sdk, pin)):
         raise ValueError("SDK pin, lock and local SDK disagree")
     feature_lock = None
     if nip19:
@@ -124,7 +128,7 @@ def pairing(app, sdk):
         package, = [p for p in lock["package"] if p["name"] == "bech32"]
         bech32 = f"{package['source']}#bech32@{package['version']}"
         feature_lock = (bech32, locked_edges(lock["package"]))
-    return name, pin, entry["version"], feature_lock
+    return name, url, pin, entry["version"], feature_lock
 
 
 def nip19_graph(lines, version, feature_lock):
@@ -182,13 +186,13 @@ def nip19_graph(lines, version, feature_lock):
     return graph
 
 
-def adapt(app, pin, old, sha, new):
+def adapt(app, url, pin, old, sha, new):
     # The runner replaces the Git dependency with an archived path, retaining the
     # locked version. Only a version change needs a disposable pairing commit.
     for filename, before, after in (
         ("Cargo.toml", f'rev = "{pin}"', f'rev = "{sha}"'),
-        ("Cargo.lock", f'name = "applecider"\nversion = "{old}"\nsource = "{source(pin)}"',
-                       f'name = "applecider"\nversion = "{new}"\nsource = "{source(sha)}"'),
+        ("Cargo.lock", f'name = "applecider"\nversion = "{old}"\nsource = "{source(url, pin)}"',
+                       f'name = "applecider"\nversion = "{new}"\nsource = "{source(url, sha)}"'),
     ):
         path = app / filename
         original = path.read_text()
@@ -253,7 +257,7 @@ def replay(args, work, report):
     for path in (app / "Cargo.toml", app / "Cargo.lock", app / "dev/check-sdk"):
         if path.resolve() != path or not path.is_file():
             raise ValueError(f"Expected regular app file {path.name}")
-    name, pin, old, feature_lock = pairing(app, sdk)
+    name, url, pin, old, feature_lock = pairing(app, sdk)
     new = version(sdk, args.sdk_sha)
     report.update(package=name, pin=pin, pinned_version=old, candidate_version=new)
     if name not in LABEL:
@@ -266,8 +270,8 @@ def replay(args, work, report):
     ]
 
     def prepare_patch():
-        adapt(app, pin, old, args.sdk_sha, new)
-        if pairing(app, sdk) != (name, args.sdk_sha, new, feature_lock):
+        adapt(app, url, pin, old, args.sdk_sha, new)
+        if pairing(app, sdk) != (name, url, args.sdk_sha, new, feature_lock):
             raise ValueError("Unexpected pairing commit")
         # Preserve blank context lines and trailing spaces in the patch.
         patch = subprocess.check_output(["git", "-C", app, "diff", "--full-index", args.app_sha, "HEAD"])
