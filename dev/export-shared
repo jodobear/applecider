@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Export the CI helpers from an immutable Applecider commit."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from shared.pin import MODULES, snapshot, verify
+
+
+def export(revision, consumer, check):
+    source = Path(__file__).resolve().parents[1]
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", source, *args])
+
+    if (not re.fullmatch("[0-9a-f]{40}", revision)
+            or git("cat-file", "-t", revision) != b"commit\n"):
+        raise ValueError("supply a full Applecider commit ID")
+    files = {}
+    for name in MODULES:
+        path = f"dev/shared/{name}"
+        if not git("ls-tree", revision, "--", path).startswith(b"100644 blob "):
+            raise ValueError(f"missing or invalid source: {path}")
+        files[name] = git("cat-file", "blob", f"{revision}:{path}")
+    expected = snapshot(revision, files)
+
+    dev = consumer / "dev"
+    if dev.is_symlink() or not dev.is_dir():
+        raise ValueError("expected a consumer with a regular dev directory")
+    destination = dev / "shared"
+    if check or destination.exists() or destination.is_symlink():
+        current = verify(destination)
+        if current == expected:
+            return
+        if check:
+            raise ValueError("consumer differs from the requested Applecider revision")
+
+    # Stage all bytes before replacing files. An interrupted update fails verification.
+    with tempfile.TemporaryDirectory(dir=dev) as scratch:
+        for name, content in expected.items():
+            (Path(scratch) / name).write_bytes(content)
+        destination.mkdir(exist_ok=True)
+        for name in expected:
+            (Path(scratch) / name).replace(destination / name)
+    verify(destination)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("revision", help="full reviewed Applecider commit ID")
+    parser.add_argument("consumer", type=Path, help="consumer repository root")
+    parser.add_argument("--check", action="store_true", help="compare without writing")
+    args = parser.parse_args()
+    try:
+        export(args.revision, args.consumer, args.check)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
