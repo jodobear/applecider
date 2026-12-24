@@ -69,15 +69,16 @@ pub use gap::HistoryGap;
 mod history;
 mod routes;
 mod session;
-pub use history::{History, HistoryPage, PageProgress};
+pub use history::{BoundedHistoryPage, History, HistoryPage, PageProgress};
 pub use routes::{RelayPurpose, RelayRoutes, RouteError, relay_list_filter};
 pub use session::{OpenError, ReadSession, SessionEnd, ShutdownError};
 
 use crate::Filter;
-use crate::client::{FetchEnd, FetchError, RelayFetch};
+use crate::client::{BoundedRelayFetch, FetchEnd, FetchError, FetchLimits, FetchStop, RelayFetch};
+use crate::event::VerifiedEvent;
 use crate::profile::{ProfileContent, PubkeyError};
 use crate::relay::{PooledRelay, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket};
-use crate::store::{EventStore, ProfileView, StoreChange, Timeline};
+use crate::store::{EventStore, InsertOutcome, ProfileView, StoreChange, Timeline};
 use crate::streams::{BoxStream, Capacity, Shutdown, StreamError};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::sync::{Arc, Weak};
@@ -129,14 +130,14 @@ pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
 
 #[derive(Clone)]
 struct ReadStatus<E> {
-  report: RelayFetch<E>,
+  fetch: BoundedRelayFetch<E>,
   oldest: Option<u64>,
 }
 
 impl<E: Clone> Live<E> {
   /// Latest counts and relay outcome. EOSE leaves a live request open.
   pub fn report(&self) -> RelayFetch<E> {
-    self.0.borrow().report.clone()
+    self.0.borrow().fetch.report.clone()
   }
 
   /// Wait for EOSE or a terminal failure, keeping the live subscription.
@@ -146,9 +147,9 @@ impl<E: Clone> Live<E> {
   pub async fn initial(&mut self) -> Result<RelayFetch<E>, ReadError> {
     self
       .0
-      .wait_for(|s| s.report.end.is_some())
+      .wait_for(|s| s.fetch.report.end.is_some())
       .await
-      .map(|s| s.report.clone())
+      .map(|s| s.fetch.report.clone())
       .map_err(|_| ReadError::Ended)
   }
 
@@ -172,6 +173,7 @@ pub struct Client<S: TypedRelaySocket> {
 }
 
 enum Command<E> {
+  Import(VerifiedEvent, oneshot::Sender<InsertOutcome>),
   Profile(
     String,
     oneshot::Sender<Result<BoxStream<ProfileView>, PubkeyError>>,
@@ -224,23 +226,19 @@ where
     rx.await.map_err(|_| ReadError::Ended)
   }
 
-  /// Like [`Self::call`], but waits for a queue slot instead of failing with
-  /// [`ReadError::Busy`]. Dropping the future gives up its place in line.
-  async fn call_when_ready<T>(
-    &self,
-    command: impl FnOnce(oneshot::Sender<T>) -> Command<FetchError<S>>,
-  ) -> Result<T, ReadError> {
-    let answered = async {
-      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
-      let (tx, rx) = oneshot::channel();
-      slot.send(command(tx));
-      rx.await.map_err(|_| ReadError::Ended)
-    };
-    tokio::select! {
-      biased;
-      _ = self.stop.cancelled() => Err(ReadError::Ended),
-      result = answered => result,
-    }
+  /// Import a verified event into the local store without relay provenance.
+  ///
+  /// Uses the store's admission rules and the driver's clock. Successful
+  /// changes notify local observers; duplicates and refusals keep the revision.
+  /// This does not publish the event or start any relay request.
+  ///
+  /// Returns [`ReadError::Busy`] if the command queue is full, or
+  /// [`ReadError::Ended`] if the driver stops before answering. Dropping this
+  /// future before the driver begins admission skips the import. Once admission
+  /// begins, cancellation cannot roll it back and the outcome may be unknown
+  /// to the caller.
+  pub async fn import(&self, event: VerifiedEvent) -> Result<InsertOutcome, ReadError> {
+    self.call(|reply| Command::Import(event, reply)).await
   }
 
   /// Open a local store watch. No relay request. The watch belongs to
@@ -280,7 +278,7 @@ where
   ///
   /// After [`StreamError::Lagged`], keep polling this reader for surviving
   /// inserts. Replacing it discards that queue. The missed count includes
-  /// overwritten sightings. Rebuild the view with [`Self::timeline`], keeping
+  /// overwritten sightings. Rebuild the view with [`Self::timeline_when_ready`], keeping
   /// the history gap open. A snapshot cannot recover evicted events.
   ///
   /// Each record describes its commit. Query an exact ID for the current row.
@@ -304,6 +302,28 @@ where
       .await
   }
 
+  /// Read one local snapshot, waiting for queue space if the driver is busy.
+  /// Use [`Self::timeline`] for immediate admission or [`Self::observe`] for updates.
+  /// Dropping the future releases a pending reservation. Shutdown returns
+  /// [`ReadError::Ended`]. This leaves any ordered insert stream untouched.
+  pub async fn timeline_when_ready(
+    &self,
+    filter: &Filter,
+    size: Capacity,
+  ) -> Result<Timeline, ReadError> {
+    let answered = async {
+      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
+      let (tx, rx) = oneshot::channel();
+      slot.send(Command::Timeline(filter.clone(), size, tx));
+      rx.await.map_err(|_| ReadError::Ended)
+    };
+    tokio::select! {
+      biased;
+      _ = self.stop.cancelled() => Err(ReadError::Ended),
+      result = answered => result,
+    }
+  }
+
   /// First snapshot on first poll, then a fresh snapshot when the store
   /// revision advances. A slow reader skips intermediate states. Unrelated
   /// changes can yield the same rows at a newer revision. No network demand.
@@ -314,9 +334,7 @@ where
     let mut revisions = self.revision.clone();
     Box::pin(async_stream::try_stream! {
       loop {
-        let page = client
-          .call_when_ready(|reply| Command::Timeline(filter.clone(), size, reply))
-          .await?;
+        let page = client.timeline_when_ready(&filter, size).await?;
         let position = page.revision;
         yield page;
         // Recheck the current revision even if a write raced snapshot delivery.
@@ -396,8 +414,14 @@ where
       .clone()
       .with_retry_attempts(0)
       .subscribe(vec![filter.clone()]);
+    let replies = op.activate().map(|item| item.map(ReadReply::Unmeasured));
     self
-      .start(relay, filter, Box::pin(op.activate()), ReqMode::Subscribe)
+      .start(
+        BoundedRelayFetch::new(relay.identity().clone()),
+        filter,
+        Box::pin(replies),
+        ReqMode::Subscribe,
+      )
       .await
   }
 
@@ -434,7 +458,8 @@ where
     filter: Filter,
     timeout: Duration,
   ) -> Result<RelayFetch<FetchError<S>>, ReadError> {
-    Ok(self.request_page(relay, filter, timeout).await?.report)
+    let status = self.request_page(relay, filter, timeout, None).await?;
+    Ok(status.fetch.report)
   }
 
   async fn request_page(
@@ -442,39 +467,61 @@ where
     relay: &PooledRelay<S>,
     filter: Filter,
     timeout: Duration,
+    limits: Option<FetchLimits>,
   ) -> Result<ReadStatus<FetchError<S>>, ReadError> {
     if timeout.is_zero() {
       return Err(ReadError::ZeroTimeout);
     }
-    let op = relay
-      .clone()
-      .with_retry_attempts(0)
-      .request_with_timeout(vec![filter.clone()], timeout);
-    let replies = op
-      .activate()
-      .map(|item| item.map(RequestEvent::into_subscription));
-    let mut lease = self
-      .start(relay, filter, Box::pin(replies), ReqMode::Request)
-      .await?;
+    let mut fetch = BoundedRelayFetch::new(relay.identity().clone());
+    let filters = vec![filter.clone()];
+    let replies: BoxStream<_> = if let Some(limits) = limits {
+      fetch.stop = fetch.exhausted(limits);
+      if fetch.stop.is_some() {
+        return Ok(ReadStatus {
+          fetch,
+          oldest: None,
+        });
+      }
+      let op = relay.measured_request(filters, timeout);
+      Box::pin(
+        op.activate()
+          .map(move |item| item.map(|(reply, bytes)| ReadReply::Measured(reply, bytes, limits))),
+      )
+    } else {
+      let op = relay
+        .clone()
+        .with_retry_attempts(0)
+        .request_with_timeout(filters, timeout);
+      Box::pin(
+        op.activate()
+          .map(|item| item.map(|reply| ReadReply::Unmeasured(reply.into_subscription()))),
+      )
+    };
+    let mut lease = self.start(fetch, filter, replies, ReqMode::Request).await?;
     loop {
       // After admission, keep partial counts even if the driver stops.
       let stopped = lease.changed().await.is_err();
       let status = lease.0.borrow();
-      if stopped || status.report.end.is_some() {
+      if status.fetch.stop.is_some() || status.fetch.report.end.is_some() {
         return Ok(status.clone());
+      }
+      if stopped {
+        let mut partial = status.clone();
+        partial.fetch.stop = Some(FetchStop::Cancelled);
+        return Ok(partial);
       }
     }
   }
 
   async fn start(
     &self,
-    relay: &PooledRelay<S>,
+    fetch: BoundedRelayFetch<FetchError<S>>,
     filter: Filter,
-    replies: BoxStream<Result<SubscriptionEvent, FetchError<S>>>,
+    replies: BoxStream<Result<ReadReply, FetchError<S>>>,
     mode: ReqMode,
   ) -> Result<Live<FetchError<S>>, ReadError> {
     let (status, rx) = watch::channel(ReadStatus {
-      report: RelayFetch::new(relay.identity().clone()),
+      fetch,
       oldest: None,
     });
     let read = Active {
@@ -488,15 +535,20 @@ where
   }
 }
 
+enum ReadReply {
+  Unmeasured(SubscriptionEvent),
+  Measured(RequestEvent, Option<usize>, FetchLimits),
+}
+
 struct Active<E> {
   status: Arc<watch::Sender<ReadStatus<E>>>,
-  replies: BoxStream<Result<SubscriptionEvent, E>>,
+  replies: BoxStream<Result<ReadReply, E>>,
   filter: Filter,
   mode: ReqMode,
 }
 
 impl<E> Active<E> {
-  async fn next(mut self) -> Option<(Self, Result<SubscriptionEvent, E>)> {
+  async fn next(mut self) -> Option<(Self, Result<ReadReply, E>)> {
     let item = tokio::select! {
       biased;
       _ = self.status.closed() => return None,
@@ -507,7 +559,7 @@ impl<E> Active<E> {
 
   fn apply(
     &self,
-    item: Result<SubscriptionEvent, E>,
+    item: Result<ReadReply, E>,
     store: &mut EventStore,
     now: &impl Fn() -> u64,
   ) -> bool
@@ -518,7 +570,18 @@ impl<E> Active<E> {
       return false;
     }
     let mut status = self.status.borrow().clone();
-    let report = &mut status.report;
+    let item = match item {
+      Ok(ReadReply::Measured(reply, bytes, limits)) => {
+        if !status.fetch.admit(limits, &reply, bytes) {
+          self.status.send_replace(status);
+          return false;
+        }
+        Ok(reply.into_subscription())
+      }
+      Ok(ReadReply::Unmeasured(reply)) => Ok(reply),
+      Err(error) => Err(error),
+    };
+    let report = &mut status.fetch.report;
     let mut keep = true;
     match item {
       Ok(SubscriptionEvent::Event(event)) => {
@@ -567,6 +630,17 @@ async fn drive<E: Clone>(
       _ = stop.cancelled() => break,
       command = commands.recv() => match command {
         None => break,
+        Some(Command::Import(event, reply)) => {
+          if !reply.is_closed() && !stop.is_shutdown() {
+            let before = store.revision();
+            let outcome = store.insert(event, None, now());
+            if before != store.revision() {
+              revision.send_replace(store.revision());
+            }
+            // Admission is synchronous; a departed caller cannot undo it.
+            let _ = reply.send(outcome);
+          }
+        }
         Some(Command::Profile(key, reply)) => {
           // A canceled caller no longer needs a result or a new watch.
           if !reply.is_closed() {
@@ -625,7 +699,7 @@ async fn drive<E: Clone>(
 /// Apply one reply and return the read if it stays open. `None` means the
 /// last lease was dropped.
 fn step<E: Clone>(
-  result: Option<(Active<E>, Result<SubscriptionEvent, E>)>,
+  result: Option<(Active<E>, Result<ReadReply, E>)>,
   store: &mut EventStore,
   now: &impl Fn() -> u64,
   revision: &watch::Sender<u64>,

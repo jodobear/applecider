@@ -1,4 +1,5 @@
 use super::{Client, FetchError, Filter, PooledRelay, ReadError, RelayFetch, TypedRelaySocket};
+use crate::client::{BoundedRelayFetch, FetchLimits};
 use crate::streams::Capacity;
 use std::time::Duration;
 
@@ -29,6 +30,16 @@ pub struct HistoryPage<E> {
   pub progress: PageProgress,
 }
 
+/// Work and cursor evidence for one [bounded page](History::next_page_bounded).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BoundedHistoryPage<E> {
+  /// Admitted candidates and bytes, local stop reason and relay report.
+  pub fetch: BoundedRelayFetch<E>,
+  /// Only a clean EOSE can advance the cursor.
+  pub progress: PageProgress,
+}
+
 /// A sequential history cursor tied to one client, source and selector.
 /// Dropping a pending call leaves the cursor unchanged.
 pub struct History<'a, S: TypedRelaySocket> {
@@ -46,7 +57,8 @@ where
   /// most one page. The smaller of `size` and the filter limit is the wire
   /// hint per page. A zero limit or inverted interval produces no requests.
   /// Set an overall deadline and page budget in the caller. A relay can
-  /// ignore the hint. Use independent cursors for independent sources.
+  /// ignore the hint. Use [`History::next_page_bounded`] to limit local work
+  /// and independent cursors for independent sources.
   pub fn history<'a>(
     &'a self,
     relay: &'a PooledRelay<S>,
@@ -83,15 +95,51 @@ where
     &mut self,
     timeout: Duration,
   ) -> Result<Option<HistoryPage<FetchError<S>>>, ReadError> {
+    let page = self.read_page(timeout, None).await?;
+    Ok(page.map(|page| HistoryPage {
+      report: page.fetch.report,
+      progress: page.progress,
+    }))
+  }
+
+  /// Like [`Self::next_page`], with inclusive limits for this call alone.
+  /// Both candidate limits apply to this one relay. The wire hint stays
+  /// unchanged. Any zero limit returns [`PageProgress::Interrupted`] without
+  /// taking a read slot or sending a request. A pending page requires a
+  /// positive timeout, otherwise this returns [`ReadError::ZeroTimeout`].
+  ///
+  /// Charge original EVENT object bytes and candidates before verification,
+  /// including duplicates and invalid events, as in
+  /// [`fetch_bounded_into`](crate::client::fetch_bounded_into). An exact fit
+  /// can reach EOSE. On excess or missing length, inspect [`BoundedRelayFetch::stop`].
+  /// The refused candidate never reaches the store. Earlier inserts remain
+  /// subject to eviction. The socket may buffer and decode more frames.
+  ///
+  /// Dropping the future or refusing a candidate attempts CLOSE only for
+  /// this request and preserves the pending interval. No automatic retry. Budget
+  /// the whole traversal, including retries, in the caller.
+  pub async fn next_page_bounded(
+    &mut self,
+    timeout: Duration,
+    limits: FetchLimits,
+  ) -> Result<Option<BoundedHistoryPage<FetchError<S>>>, ReadError> {
+    self.read_page(timeout, Some(limits)).await
+  }
+
+  async fn read_page(
+    &mut self,
+    timeout: Duration,
+    limits: Option<FetchLimits>,
+  ) -> Result<Option<BoundedHistoryPage<FetchError<S>>>, ReadError> {
     let Some(filter) = &self.pending else {
       return Ok(None);
     };
     let status = self
       .client
-      .request_page(self.relay, filter.clone(), timeout)
+      .request_page(self.relay, filter.clone(), timeout, limits)
       .await?;
-    let report = status.report;
-    let progress = if !report.is_clean() {
+    let fetch = status.fetch;
+    let progress = if !fetch.report.is_clean() {
       PageProgress::Interrupted
     } else {
       let (next, progress) = advance(
@@ -107,7 +155,7 @@ where
       });
       progress
     };
-    Ok(Some(HistoryPage { report, progress }))
+    Ok(Some(BoundedHistoryPage { fetch, progress }))
   }
 }
 

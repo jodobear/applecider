@@ -318,3 +318,105 @@ async fn restart_preserves_the_missing_second_and_requires_a_new_source_choice()
   })
   .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn bounded_page_cancellation_and_missing_size_leave_live_sibling_open() {
+  use applecider::client::{FetchLimits, FetchStop};
+  bounded_trace(async {
+    let (pool, mut peers, _driver) =
+      relays_with(&[R1], PoolConfig::default().with_retry_attempts(2));
+    let peer = &mut peers[0];
+    let size = Capacity::new(2).unwrap();
+    let (client, driver) = Client::open(EventStore::new(), size, || NOW);
+    let task = tokio::spawn(driver);
+    let mut live = client.follow(&pool[0], interval()).await.unwrap();
+    peer.accept().await;
+    let sibling = peer.sub.clone();
+    let mut pages = client.history(&pool[0], interval(), size);
+    let original = pages.pending().unwrap().clone();
+    let limits = FetchLimits {
+      candidates_per_relay: 2,
+      total_candidates: 2,
+      total_event_bytes: 1000,
+    };
+    assert!(matches!(
+      pages.next_page_bounded(Duration::ZERO, limits).await,
+      Err(ReadError::ZeroTimeout)
+    ));
+    let mut request = Box::pin(pages.next_page_bounded(TIMEOUT, limits));
+    tokio::select! {
+      _ = &mut request => panic!("premature reply"),
+      filter = peer.accept() => assert_eq!(filter.as_slice(), std::slice::from_ref(&original)),
+    }
+    assert!(matches!(
+      client.refresh(&pool[0], interval(), TIMEOUT).await,
+      Err(ReadError::Busy)
+    ));
+    // Neither slot is available. Zero limits must finish without admission.
+    let mut other = client.history(&pool[0], interval(), size);
+    for (zero, stop) in [
+      (
+        FetchLimits {
+          candidates_per_relay: 0,
+          ..limits
+        },
+        FetchStop::RelayCandidates,
+      ),
+      (
+        FetchLimits {
+          total_candidates: 0,
+          ..limits
+        },
+        FetchStop::TotalCandidates,
+      ),
+      (
+        FetchLimits {
+          total_event_bytes: 0,
+          ..limits
+        },
+        FetchStop::TotalEventBytes,
+      ),
+    ] {
+      let Some(Ok(Some(page))) = other.next_page_bounded(TIMEOUT, zero).now_or_never() else {
+        panic!("zero budget should return the interruption on first poll");
+      };
+      assert_eq!(page.progress, PageProgress::Interrupted);
+      assert_eq!(page.fetch.stop, Some(stop));
+      assert!(page.fetch.report.end.is_none());
+      assert_eq!(other.pending(), Some(&original));
+    }
+    drop(request);
+    let cancelled = peer.sub.clone();
+    assert_eq!(pages.pending(), Some(&original));
+    let start = tokio::time::Instant::now();
+    let (page, ()) = tokio::join!(pages.next_page_bounded(TIMEOUT, limits), async {
+      assert_eq!(
+        peer.accept().await.as_slice(),
+        std::slice::from_ref(&original)
+      );
+      // ManualSocket supplies no wire lengths. Leave the request silent after EVENT.
+      peer.send(notes()[0].clone());
+    });
+    let page = page.unwrap().unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(page.fetch.stop, Some(FetchStop::MissingEventBytes));
+    assert_eq!((page.fetch.candidates, page.fetch.event_bytes), (0, 0));
+    assert!(page.fetch.report.end.is_none());
+    assert_eq!(pages.pending(), Some(&original));
+    assert_eq!(
+      client.timeline(&interval(), size).await.unwrap().revision,
+      0
+    );
+    assert_eq!(*peer.closed.lock().unwrap(), [cancelled, peer.sub.clone()]);
+    peer.sub = sibling;
+    peer.send(notes()[1].clone());
+    peer.eose();
+    assert_eq!(live.initial().await.unwrap().accepted, 1);
+    assert!(peer.reqs.try_recv().is_err());
+    drop(live);
+    client.shutdown();
+    assert_eq!(task.await.unwrap().len(), 1);
+  })
+  .await
+}

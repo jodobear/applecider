@@ -3,9 +3,10 @@
 
 use applecider::{
   Filter,
-  relay::{WebSocketPool, WebSocketRelayFactory},
-  sdk::{ReadError, WebSocketClient},
-  store::{EventStore, Timeline},
+  client::FetchLimits,
+  relay::ReadRelayFactory,
+  sdk::ReadSession,
+  store::EventStore,
   streams::{Capacity, StreamError},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -16,72 +17,6 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-async fn snapshot(
-  client: &WebSocketClient,
-  filter: &Filter,
-  size: Capacity,
-) -> std::result::Result<Timeline, ReadError> {
-  match client.timeline(filter, size).await {
-    // Queue one local read within the demo deadline. Keep the ordered reader.
-    Err(ReadError::Busy) => client
-      .observe(filter.clone(), size)
-      .next()
-      .await
-      .ok_or(ReadError::Ended)?,
-    result => result,
-  }
-}
-
-async fn read(
-  client: &WebSocketClient,
-  pool: &WebSocketPool,
-  url: &str,
-  output: &mut impl Write,
-) -> Result<()> {
-  let size = Capacity::new(2)?;
-  let filter = Filter::default();
-  let mut inserts = client.watch_inserts().await?;
-  let mut page = client.timeline(&filter, size).await?;
-  let mut unresolved = false;
-
-  // Wait for the whole batch before polling a reader with two slots.
-  let report = client
-    .refresh(&pool.relay(url)?, filter.clone(), Duration::from_secs(5))
-    .await?;
-  if !report.is_complete() || report.accepted != 3 {
-    return Err(format!("unexpected batch: {report:?}").into());
-  }
-
-  // The fixture sends exactly three inserts. A live reader would keep polling.
-  while let Some(item) = inserts.next().await {
-    match item {
-      Err(StreamError::Lagged { missed }) => {
-        unresolved = true;
-        writeln!(output, "overwritten store changes {missed}")?;
-        page = snapshot(client, &filter, size).await?;
-      }
-      Ok(change) => {
-        // Emit ordered evidence even when the page already includes this commit.
-        writeln!(output, "insert {} {}", change.revision, change.id)?;
-        if change.revision > page.revision {
-          page = snapshot(client, &filter, size).await?;
-        }
-        if change.revision == 3 {
-          break;
-        }
-      }
-    }
-  }
-  drop(inserts);
-  writeln!(
-    output,
-    "view {} rows at {}, history unresolved {unresolved}",
-    page.events.len(),
-    page.revision
-  )?;
-  Ok(())
-}
 
 // One finite reply using the signed notes from the public history trace.
 async fn reply(listener: TcpListener) -> Result<()> {
@@ -113,24 +48,71 @@ async fn demo(output: &mut impl Write) -> Result<()> {
   let url = format!("ws://{}/", listener.local_addr()?);
   let mut store = EventStore::new().with_event_capacity(Capacity::new(2)?);
   store.set_change_capacity(2)?;
-  let (client, driver) = WebSocketClient::open(store, Capacity::new(1)?, || 1000);
-  let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
-  let owner = tokio::spawn(driver);
-  let transport = tokio::spawn(network);
-  let run = async { tokio::try_join!(read(&client, &pool, &url, output), reply(listener)) };
+  let (session, relay) = ReadSession::open(
+    ReadRelayFactory::loopback(),
+    &url,
+    store,
+    Capacity::new(1)?,
+    || 1000,
+  )?;
+  let client = session.client();
+  let read = async {
+    let size = Capacity::new(2)?;
+    let filter = Filter::default();
+    let mut inserts = client.watch_inserts().await?;
+    let mut page = client.timeline(&filter, size).await?;
+    let mut unresolved = false;
+
+    // Wait for the whole batch before polling a reader with two slots.
+    let limits = FetchLimits {
+      candidates_per_relay: 3,
+      total_candidates: 3,
+      total_event_bytes: 4096,
+    };
+    let batch = client
+      .history(&relay, filter.clone(), Capacity::new(3)?)
+      .next_page_bounded(Duration::from_secs(5), limits)
+      .await?
+      .ok_or("missing history page")?;
+    if !batch.fetch.report.is_clean() || batch.fetch.report.accepted != 3 {
+      return Err(format!("unexpected batch: {batch:?}").into());
+    }
+
+    // The fixture sends exactly three inserts. A live reader would keep polling.
+    while let Some(item) = inserts.next().await {
+      match item {
+        Err(StreamError::Lagged { missed }) => {
+          unresolved = true;
+          writeln!(output, "overwritten store changes {missed}")?;
+          page = client.timeline_when_ready(&filter, size).await?;
+        }
+        Ok(change) => {
+          // Emit ordered evidence even when the page already includes this commit.
+          writeln!(output, "insert {} {}", change.revision, change.id)?;
+          if change.revision > page.revision {
+            page = client.timeline_when_ready(&filter, size).await?;
+          }
+          if change.revision == 3 {
+            break;
+          }
+        }
+      }
+    }
+    drop(inserts);
+    writeln!(
+      output,
+      "view {} rows at {}, history unresolved {unresolved}",
+      page.events.len(),
+      page.revision
+    )?;
+    Ok::<_, Box<dyn std::error::Error>>(())
+  };
+  let run = async { tokio::try_join!(read, reply(listener)) };
   let result = tokio::time::timeout(Duration::from_secs(10), run).await;
-  client.shutdown();
-  pool.shutdown();
-  let (stopped, drained) = tokio::join!(owner, transport);
-  if stopped.is_err() {
-    eprintln!("store driver failed during shutdown");
-  }
-  if !matches!(drained, Ok(Ok(_))) {
-    eprintln!("relay driver failed during shutdown");
-  }
+  let end = session.shutdown().await;
+  let stopped = end.shutdown.inspect_err(|e| eprintln!("{e}"));
   result??;
   stopped?;
-  drained??;
   Ok(())
 }
 
@@ -152,7 +134,10 @@ async fn rebuilt_view_keeps_gap_and_queued_inserts() {
 
 #[tokio::test]
 async fn busy_rebuild_preserves_the_page_until_a_snapshot_succeeds() {
-  use applecider::{Event, VerifiedEvent};
+  use applecider::{
+    Event, VerifiedEvent,
+    sdk::{ReadError, WebSocketClient},
+  };
   use futures_util::FutureExt;
 
   let size = Capacity::new(2).unwrap();
@@ -180,7 +165,7 @@ async fn busy_rebuild_preserves_the_page_until_a_snapshot_succeeds() {
       client.timeline(&filter, size).now_or_never(),
       Some(Err(ReadError::Busy))
     ));
-    let mut pending = Box::pin(snapshot(&client, &filter, size));
+    let mut pending = Box::pin(client.timeline_when_ready(&filter, size));
     assert!(pending.as_mut().now_or_never().is_none());
     assert_eq!(page.revision, 0);
     if stop {
