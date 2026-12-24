@@ -5,8 +5,10 @@ import posixpath
 import re
 import subprocess
 
-LINK = re.compile(r'\[([^\[\]\n]+)\]\(([^()\s]+)(?: +(?:"[^"\n]*"|\'[^\'\n]*\'))?\)')
-PLAIN_PATH = re.compile(r"\b(?:[\w.-]+/)+[\w.-]+|\b[\w-]+\.(?:md|rs|py|toml|json|yml)\b")
+LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
+SIMPLE_LINK = re.compile(LINK_START + r"\)")
+LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
+PLAIN_PATH = re.compile(r"(?<![\w./-])(?:(?:[\w.-]+/)+[\w.-]+|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 
 
 def git(*args):
@@ -33,7 +35,8 @@ def plain(old, new):
     if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\x00", text) for text in (old, new)):
         return False
     for line in edits(old, new):
-        text = LINK.sub(r"Link \1", line)
+        # Leave titled links intact so their brackets require full checks.
+        text = SIMPLE_LINK.sub(r"Link \1", line)
         if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|(?<!\w)-\w|://|^ *[./]/|\bdev/|^ */\w", text)
                 or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo)\s+\S", text)
                 or re.fullmatch(r" *(?:[-*] )?[a-z][\w-]*(?: +[\w-]+){0,2}", text)):
@@ -89,6 +92,7 @@ def check_target(revision, files, source, target):
     path = path or source
     if not re.fullmatch(r"[\w./-]+", path) or ".." in path.split("/") or path.startswith("/"):
         raise ValueError(f"invalid local link in {source}")
+    path = posixpath.normpath(path)
     if path not in files:
         raise ValueError(f"missing file in {source}")
     if separator and anchor not in headings(document(revision, path)):

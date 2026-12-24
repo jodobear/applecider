@@ -166,6 +166,32 @@ class Guidance(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "missing file"):
                     check_guidance(self.merge, changed, self.files, set())
 
+    def test_link_titles_require_full_checks(self):
+        for title in ('"Run cargo test"', '"unknown-tool -x input.txt"', "'Docs'"):
+            with self.subTest(title=title):
+                self.guide.write_text(f"Check [guide](CONTRIBUTING.md {title}).\n")
+                self.assertFalse(self.select())
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_relative_links_and_hidden_paths(self):
+        workflow = Path(".github/workflows/ci.yml")
+        workflow.parent.mkdir(parents=True)
+        workflow.touch()
+        self.base = self.commit()
+        self.guide.write_text("Read [rules](./CONTRIBUTING.md#review) and .github/workflows/ci.yml.\n")
+        changed = self.select()
+        self.assertTrue(changed)
+        check_guidance(self.merge, changed, self.files, set())
+        check_references(self.base, self.merge, self.files, set())
+        for target, error in (("./CONTRIBUTING.md#missing", "missing anchor"),
+                              ("../CONTRIBUTING.md", "invalid local link"),
+                              ("/CONTRIBUTING.md", "invalid local link")):
+            with self.subTest(target=target):
+                self.guide.write_text(f"Read [rules]({target}).\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, error):
+                    check_references(self.base, self.merge, self.files, set())
+
     def test_wrapped_project_links(self):
         self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
 
