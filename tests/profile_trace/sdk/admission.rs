@@ -10,6 +10,44 @@ fn notes() -> Filter {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn delayed_reader_keeps_the_first_eose_revision() {
+  use fixtures::{CAROL_NOTE_2100, NOTE_60};
+
+  bounded_trace(async {
+    let (pool, mut remote, _driver) = relays(&[R1]);
+    let r = &mut remote[0];
+    let size = Capacity::new(3).unwrap();
+    let mut store = EventStore::new();
+    store.insert(verified(OLD_41), None, NOW);
+    let (client, driver) = Client::open(store, size, || NOW);
+    let task = tokio::spawn(driver);
+    let mut inserts = client.watch_inserts().await.unwrap();
+    let mut live = client.follow(&pool[0], notes()).await.unwrap();
+    r.accept().await;
+    assert_eq!(live.eose_revision(), None);
+    r.send(event(NOTE_60));
+    r.eose();
+    r.send(event(CAROL_NOTE_2100));
+
+    // Let both notes commit before the caller even polls initial().
+    let first = inserts.next().await.unwrap().unwrap();
+    let next = inserts.next().await.unwrap().unwrap();
+    assert_eq!(first.id, id(NOTE_60));
+    assert_eq!(next.id, id(CAROL_NOTE_2100));
+    assert!(live.initial().await.unwrap().is_clean());
+    let page = client.observe(notes(), size).next().await.unwrap().unwrap();
+    assert_eq!(page.events[0].as_event().id, next.id);
+    assert_eq!(page.revision, next.revision);
+    assert_eq!(live.eose_revision(), Some(first.revision));
+    assert!(next.revision > first.revision);
+
+    client.shutdown();
+    assert_eq!(task.await.unwrap().revision(), next.revision);
+  })
+  .await
+}
+
 /// Queue abandoned snapshot reads until direct admission fails fast.
 fn fill_queue(client: &Client<ManualSocket>) -> usize {
   let size = Capacity::new(1).unwrap();
@@ -112,6 +150,7 @@ async fn dropping_the_last_lease_frees_its_slot_for_the_next_follow() {
     client.shutdown();
     task.await.unwrap();
     assert!(last.report().end.is_none());
+    assert_eq!(last.eose_revision(), None);
   })
   .await
 }

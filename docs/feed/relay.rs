@@ -58,18 +58,23 @@ async fn serve(
   }
   if matches!(
     mode,
-    Some("live" | "initial" | "profile" | "closed" | "broken")
+    Some("live" | "initial" | "immediate" | "profile" | "closed" | "broken")
   ) {
-    if mode == Some("initial") {
+    if matches!(mode, Some("initial" | "immediate")) {
       socket
         .send(Message::text(
           json!(["EVENT", req[1], notes[1]]).to_string(),
         ))
         .await?;
     }
+    let update = Message::text(json!(["EVENT", req[1], notes[0]]).to_string());
     socket
-      .send(Message::text(json!(["EOSE", req[1]]).to_string()))
+      .feed(Message::text(json!(["EOSE", req[1]]).to_string()))
       .await?;
+    if mode == Some("immediate") {
+      socket.feed(update.clone()).await?;
+    }
+    socket.flush().await?;
     let request = socket.next().await.ok_or("missing profile REQ")??;
     let profile: Value = serde_json::from_str(request.to_text()?)?;
     let cached = if matches!(mode, Some("profile" | "broken")) {
@@ -84,11 +89,9 @@ async fn serve(
     {
       return Err("expected a separate profile REQ".into());
     }
-    socket
-      .send(Message::text(
-        json!(["EVENT", req[1], notes[0]]).to_string(),
-      ))
-      .await?;
+    if mode != Some("immediate") {
+      socket.send(update).await?;
+    }
     if mode == Some("profile") {
       socket
         .send(Message::text(

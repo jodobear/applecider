@@ -84,13 +84,14 @@ To try a silent relay, run `./target/debug/examples/relay silent` and repeat the
 
 If verification fails, restore the original signed note. Editing even one content byte can change its ID. The caller refuses invalid cache input before connecting and keeps the rejected note out of diagnostics.
 
-After EOSE the caller records the newest note before starting the refresh. Only a subsequent change to that row appears as `live`. Run `python3 check.py` for the other fixtures.
+The caller registers `watch_inserts` before `follow`. Then `live.eose_revision()` gives the store revision at the first EOSE. The caller prints one `live` ID when a later insert matches the newest retained note, even if it arrived before `initial()` returned. Run `python3 check.py` for the other fixtures.
 
 | Fixture | Expected result |
 |---|---|
 | `initial` | The first batch changes the cached row. Only the next arrival prints as `live` |
+| `immediate` | Same output as `initial`. The peer sends the next note with EOSE before reading the profile request |
 | `closed` | The live subscription closes while the profile request stalls. Both failures appear on stderr |
 | `broken` | With `NOTE_60` as input, the profile signature verifies but the metadata is unreadable. The reader also reports the timeout and history gap |
 | `profile` | With `NOTE_60` from `examples/events.json` as input, the feed advances and prints `profile "alice-x"` from the refreshed store |
 
-Snapshots can skip intermediate changes. Even a successful profile response says nothing about missing note history. Use [ordered inserts](../CONCURRENT-READS.md#available-now) when each surviving change matters.
+The insert stream covers the whole store, including profiles. The caller checks the current notes page and stops on [insert lag](../CONCURRENT-READS.md#recovering-from-lag). Even a successful profile response says nothing about missing note history.

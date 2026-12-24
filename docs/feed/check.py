@@ -80,7 +80,7 @@ def check(mode, data=None):
             url = line(peer.stdout, time.monotonic() + 4)
             if not url.startswith("ws://127.0.0.1:"):
                 raise RuntimeError("fixture did not supply its loopback URL")
-            if mode in ("live", "initial", "silent", "profile", "closed", "broken"):
+            if data is not None:
                 live_run(url, data, mode)
             else:
                 run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
@@ -128,6 +128,7 @@ if __name__ == "__main__":
     check("partial")
     check("live", cache)
     check("initial", cache)
+    check("immediate", cache)
     check("silent", cache)
     check("closed", cache)
     for mode in ("profile", "broken"):
