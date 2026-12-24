@@ -8,15 +8,13 @@ Start with an independent review of the public API, examples and packaged crate.
 
 | Priority | Work | Acceptance |
 |---|---|---|
-| 1 | Simplify [SDK startup and shutdown](https://github.com/jodobear/applecider/issues/162) | A reader can run without spawning and joining two drivers by hand. Success, error and cancellation all release resources. Shutdown errors stay visible. Keep manual control available. |
-| 2 | Shorten the [finite reader](feed/first.rs) | Target under 30 formatted lines. Return verified rows on timeout, report incomplete results and reject a forged copy even when it arrives first. |
-| 3 | Shorten the [live reader](feed/live.rs) | Target under 60 formatted lines. Reject a bad cache before connecting. Distinguish the initial snapshot from live updates. Keep the feed responsive during profile refresh. |
-| 4 | Bound work per relay | Count candidate events before verification, including duplicates and invalid signatures. A relay ignoring `limit` must leave capacity for other relays. |
-| 5 | Bound multi-relay reads | Cap total candidates and event bytes separately from WebSocket frame size and store capacity. Keep verified results, exact relay sightings and the reason each request stopped. |
-| 6 | Simplify recovery after lag | Return a rebuilt page and unresolved intervals per relay. Preserve queued inserts. A successful refresh alone cannot establish complete history. |
-| 7 | Share profile requests | Coalesce compatible kind-0 lookups across views. Keep relay and account scopes separate. Cancel the request when its last reader leaves. |
+| 1 | Shorten the [live reader](feed/live.rs), continuing [SDK lifetime work](https://github.com/jodobear/applecider/issues/162) | Target under 60 formatted nonblank lines, including error handling and cleanup. Preserve cache rejection before connecting, the EOSE revision boundary, responsive profile refresh and visible shutdown errors. Keep manual driver control. |
+| 2 | Put bounded multi-relay reads behind the SDK client | Reuse `fetch_bounded_into` accounting with the shared store driver. Preserve per-relay and total candidate limits, EVENT byte limits, verified rows, exact sightings and stop reasons. |
+| 3 | Combine page recovery with unresolved history | Build on snapshots, bounded history pages and Unix `HistoryGap` records. Return the rebuilt page and unresolved intervals per relay without replacing the insert reader or discarding queued inserts. A refresh cannot establish complete history. |
 
-Count error handling and cleanup in both examples. Test [concurrent reads](CONCURRENT-READS.md) with a full store. A refused insert followed by EOSE must report the drop and leave the revision unchanged.
+`ReadSession` already owns driver startup and shutdown. The [finite reader](feed/first.rs) meets its under-30-line target at 29 formatted nonblank lines. The live reader still exceeds its target, so #162 stays open. Count error handling and cleanup in both. Existing [bounded fetches](../src/client.rs) count duplicates and invalid candidates before verification; unused relay shares stay reserved.
+
+Test [concurrent reads](CONCURRENT-READS.md) with a full store. A refused insert followed by EOSE must report the drop and leave the revision unchanged.
 
 ### Candidate checks
 
@@ -34,7 +32,7 @@ Count error handling and cleanup in both examples. Test [concurrent reads](CONCU
 
 ## Later
 
-Deletion requests, list editing, durable event storage, relay counts, search and authentication. Shared scheduling follows immediate publication and recovery. Kili keeps its existing scheduled jobs.
+Deletion requests, list editing, durable event storage, relay counts, search and authentication. Profile-request sharing stays deferred until callers demonstrate duplicate compatible requests. Any sharing must preserve relay and account scopes and cancel on last-reader drop. Scheduled sends have low priority. Kili keeps its existing scheduled jobs.
 
 ## Out of scope
 

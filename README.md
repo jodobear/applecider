@@ -6,6 +6,8 @@ The functional core handles filter matching, thread resolution and replaceable e
 
 In [paired benchmarks](docs/BENCHMARKS.md#applesauce-comparison), Applecider returned the latest 50 of 8,192 cached notes about 25× faster than TypeScript Applesauce. Both stores were warm. The timing excludes verification and network I/O.
 
+For Applesauce users, start with local snapshots and watches, then add explicit relay reads. Applecider keeps sightings on each exact event version and orders equal-time notes by lower ID. General model composition remains open. See the [pinned capability comparison](docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for differences and gaps.
+
 ## Try it locally
 
 Requires Rust 1.100.1 and a C compiler for aws-lc-rs. Run from the repository root.
@@ -26,11 +28,12 @@ These links track `master`. See the [changelog](CHANGELOG.md) for version-specif
 
 | Task | Start here |
 |---|---|
-| Verify a decoded event | [`VerifiedEvent::try_from`](src/event/verified.rs) checks the ID and signature |
+| Import a decoded event | [`VerifiedEvent::try_from`](src/event/verified.rs) checks the ID and signature; [`Client::import`](src/sdk.rs) inserts it without relay attribution |
+| Start and stop SDK reads | [`ReadSession::open`](src/sdk/session.rs) starts both drivers; await `shutdown()` and inspect its result |
 | Resolve `nevent` or `naddr` | [`pointer::decode`](src/pointer.rs) with feature `nip19` builds a lookup target offline |
 | Read a profile | [Profile history](examples/profile_history.rs) distinguishes the winning event's sources from older sightings |
-| Follow a feed while paging history | [`sdk::WebSocketClient`](docs/CONCURRENT-READS.md) shares one store across readers |
-| Fetch into a store you own | [`fetch_into` and `follow_into`](src/client.rs) verify matching events independently per relay |
+| Follow a feed while paging history | [Concurrent reads](docs/CONCURRENT-READS.md) covers `Live::eose_revision`, bounded history pages and recovery after lag |
+| Fetch into a store you own | [`fetch_bounded_into`](src/client.rs) caps candidates per relay and total candidates and EVENT bytes; `follow_into` adds explicit reconnect policy |
 | Inspect a conversation | [`resolve_note_thread`](src/event/thread.rs) follows marked replies and reports missing parents |
 | Compose a reply | [`reply_draft`](src/event/reply.rs) takes a verified root and parent and returns an unsigned draft |
 | Preview relay routes | [`Client::relay_routes`](src/sdk/routes.rs) intersects a retained NIP-65 list with your destinations |
@@ -55,6 +58,8 @@ If your app enables multiple rustls providers, install a process default before 
 The [profile CLI](examples/profile/main.rs) writes JSON lines to stdout and diagnostics to stderr. The [group demo](examples/demo/demos/relay_group.rs) queries a NIP-66 monitor and contacts only discovered URLs that match `--allow-relay`. Without that flag it queries only the monitor.
 
 ## Documentation
+
+The full crate depends on Tokio networking and cannot target browser WASM. Checkpoint and history-gap persistence require Unix. See [platform checks](docs/TESTING.md#platform-checks) for target coverage.
 
 Run `cargo doc --locked --no-deps --open` for the API reference. See the [guides](docs/README.md), [roadmap](docs/ROADMAP.md) and [contributing instructions](CONTRIBUTING.md).
 
