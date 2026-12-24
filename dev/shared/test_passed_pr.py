@@ -3,7 +3,7 @@
 import copy
 import unittest
 
-from shared.passed_pr import decide
+from shared.passed_pr import decide, inventory, verdict
 
 BASE, HEAD, MERGE, TESTED, TREE = (c * 40 for c in "abcde")
 ROOT = "repos/o/r"
@@ -16,7 +16,7 @@ LOOKUP = "Look for a passing PR run"
 CHANGE = {"filename": "src/lib.rs", "status": "modified", "changes": 2, "patch": "@@ -1 +1 @@\n-a\n+b"}
 
 
-def receipt(workflow, checks):
+def receipt(workflow, checks, prose=False):
     pull = {"number": 7, "merged_at": "now", "merge_commit_sha": MERGE,
             "base": {"ref": "master", "sha": BASE}, "head": {"sha": HEAD}}
     ref = {"path": f"o/r/.github/workflows/{workflow}@{TESTED}",
@@ -24,12 +24,13 @@ def receipt(workflow, checks):
     run = {"id": 42, "run_attempt": 2, "event": "pull_request", "head_sha": HEAD,
            "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success",
            "pull_requests": [], "referenced_workflows": [ref]}
+    skipped = {LOOKUP, *checks} if prose else {LOOKUP, "checks / Guidance"}
     jobs = [{"name": name, "run_id": 42, "run_attempt": 2, "head_sha": HEAD,
-             "status": "completed", "conclusion": "skipped" if name == LOOKUP else "success"}
-            for name in [LOOKUP, *checks]]
+             "status": "completed", "conclusion": "skipped" if name in skipped else "success"}
+            for name in [LOOKUP, *checks, "Select checks", "checks / Guidance", "CI result"]]
     return {
         COMPARE: {"merge_base_commit": {"sha": BASE},
-                  "files": [CHANGE]},
+                  "files": [dict(CHANGE, filename="AGENTS.md") if prose else CHANGE]},
         PULLS: [pull], RUNS: {"workflow_runs": [run]},
         JOBS: {"total_count": len(jobs), "jobs": jobs},
         f"{COMMITS}/{HEAD}": {"sha": HEAD, "tree": {"sha": TREE}},
@@ -127,14 +128,68 @@ class PassedPr(unittest.TestCase):
                        {"conclusion": "failure"}, {"conclusion": None}, {"conclusion": "cancelled"},
                        {"run_id": 43}, {"run_attempt": 1}, {"head_sha": BASE}, {"status": "queued"}):
             with self.subTest(fields=fields):
-                bad = [*jobs[:-1], dict(jobs[-1], **fields)]
+                bad = [jobs[0], dict(jobs[1], **fields), *jobs[2:]]
                 self.data[JOBS] = {"total_count": len(bad), "jobs": bad}
                 self.assertFalse(self.passed())
 
+    def test_guidance_reuse_needs_the_same_plan_and_substantive_success(self):
+        self.data = receipt("native.yml", self.checks, prose=True)
+        self.assertFalse(self.passed())
+
+        def reuse():
+            return decide(self.data.__getitem__, "o/r", MERGE, BASE, "native.yml",
+                          self.checks, guides=("AGENTS.md",))[0]
+
+        self.assertTrue(reuse())
+        self.data[COMPARE]["files"].append(CHANGE)
+        self.assertFalse(reuse())
+        self.data[COMPARE]["files"].pop()
+        jobs = self.data[JOBS]["jobs"]
+        for job in jobs:
+            original = job["conclusion"]
+            job["conclusion"] = "skipped" if original == "success" else "success"
+            self.assertFalse(reuse(), job["name"])
+            job["conclusion"] = original
+        jobs.pop(-2)
+        self.data[JOBS]["total_count"] -= 1
+        self.assertFalse(reuse())
+
+    def test_live_verdict(self):
+        for prose in (False, True):
+            data = receipt("native.yml", self.checks, prose)
+            run = data[RUNS]["workflow_runs"][0]
+            page = data[JOBS]
+            expected = inventory(self.checks, prose)
+
+            def result():
+                return verdict(data.__getitem__, "o/r", run, expected)
+
+            self.assertFalse(result())
+            page["jobs"][-1].update(status="in_progress", conclusion=None)
+            self.assertTrue(result())
+            for job in page["jobs"]:
+                original = job.copy()
+                for fields in ({"conclusion": "failure"}, {"status": "queued"}, {"run_attempt": 1}):
+                    job.update(fields)
+                    self.assertFalse(result(), job["name"])
+                    job.update(original)
+            page["total_count"] += 1
+            self.assertFalse(result())
+
+    def test_master_reuse_and_fallback(self):
+        common = {"Select checks": "skipped", LOOKUP: "success", "CI result": "success"}
+        self.assertEqual(inventory(self.checks, False, push=True, reused=True),
+                         {**common, "checks": "skipped"})
+        self.assertEqual(inventory(self.checks, False, push=True),
+                         {**common, "checks / Guidance": "skipped", **dict.fromkeys(self.checks, "success")})
+        with self.assertRaises(ValueError):
+            inventory(self.checks, False, reused=True)
+
     def test_invalid_policy(self):
-        for self.checks in ((), (LOOKUP,), ("a", "a")):
+        for self.checks in ((), (LOOKUP,), ("checks / a", "checks / a")):
             self.data = receipt("native.yml", self.checks)
-            self.assertFalse(self.passed())
+            with self.assertRaises(ValueError):
+                self.passed()
 
     def test_new_run_or_attempt_during_lookup(self):
         for fields in ({"id": 43}, {"run_attempt": 3}, {"conclusion": "failure"}):

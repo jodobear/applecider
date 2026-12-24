@@ -1,0 +1,124 @@
+"""Exercise guidance selection against real Git objects without network access."""
+
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from shared.scope import check_guidance, git, guidance, plain
+
+
+class Guidance(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(scratch.name)
+        git("init", "--initial-branch=master", "--quiet")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        self.files = ("AGENTS.md", "CONTRIBUTING.md")
+        self.guide = Path(self.files[0])
+        self.guide.write_text("Read [rules](CONTRIBUTING.md#review).\n")
+        Path(self.files[1]).write_text("# Review\nCheck results.\n")
+        self.base = self.commit()
+        self.guide.write_text("Follow [rules](CONTRIBUTING.md#review).\n")
+
+    def commit(self):
+        git("add", "-A")
+        git("commit", "-qm", "fixture")
+        return git("rev-parse", "HEAD").strip()
+
+    def select(self):
+        self.head = self.commit()
+        self.merge = git("commit-tree", "HEAD^{tree}", "-p", self.base, "-p", self.head,
+                         "-m", "merge").strip()
+        return guidance(self.base, self.merge, self.head, self.files)
+
+    def test_regular_edits_and_source_binding(self):
+        changed = self.select()
+        self.assertEqual(list(changed), ["AGENTS.md"])
+        check_guidance(self.merge, changed, self.files, set())
+        self.assertFalse(guidance(self.head, self.merge, self.base, self.files))
+        self.assertFalse(guidance(self.base, self.merge, self.head, ("README.md",)))
+        other = git("commit-tree", self.base + "^{tree}", "-p", self.base, "-p", self.head,
+                    "-m", "different tree").strip()
+        self.assertFalse(guidance(self.base, other, self.head, self.files))
+
+    def test_adapter_against_committed_objects(self):
+        adapter = Path(__file__).resolve().parents[1] / "passed-pr"
+        if "AGENTS.md" not in runpy.run_path(str(adapter))["GUIDES"]:
+            git("restore", "AGENTS.md")
+            Path("CONTRIBUTING.md").write_text("# Review\nCheck all results.\n")
+        self.select()
+        # The checkout can differ. Only the exact event revisions count.
+        self.guide.write_text("Uncommitted `example`.\n")
+        env = dict(os.environ, GITHUB_SHA=self.merge, BEFORE=self.base, PR_HEAD=self.head,
+                   GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="pull_request", GITHUB_OUTPUT="result")
+        command = [sys.executable, "-B", str(adapter)]
+        subprocess.run([*command, "plan"], env=env, capture_output=True, check=True)
+        self.assertEqual(Path("result").read_text(), "scope=guidance\n")
+        subprocess.run([*command, "guidance"], env=env, capture_output=True, check=True)
+        env["PR_HEAD"] = self.base
+        subprocess.run([*command, "plan"], env=env, capture_output=True, check=True)
+        self.assertEqual(Path("result").read_text(), "scope=guidance\nscope=full\n")
+        failed = subprocess.run([*command, "guidance"], env=env, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+
+    def test_mixed_change(self):
+        Path("Cargo.lock").touch()
+        self.assertFalse(self.select())
+
+    def test_mode_change(self):
+        self.guide.chmod(0o755)
+        self.assertFalse(self.select())
+
+    def test_rename(self):
+        self.guide.rename("README.md")
+        self.assertFalse(self.select())
+
+    def test_delete(self):
+        self.guide.unlink()
+        self.assertFalse(self.select())
+
+    def test_symlink(self):
+        self.guide.unlink()
+        self.guide.symlink_to(self.files[1])
+        self.assertFalse(self.select())
+
+    def test_broken_incoming_anchor(self):
+        Path(self.files[1]).write_text("# Different title\n")
+        changed = self.select()
+        self.assertTrue(changed)
+        with self.assertRaisesRegex(ValueError, "anchor"):
+            check_guidance(self.merge, changed, self.files, set())
+
+    def test_unreviewed_external_link(self):
+        self.guide.write_text("Read [more](https://example.invalid).\n")
+        changed = self.select()
+        with self.assertRaisesRegex(ValueError, "external"):
+            check_guidance(self.merge, changed, self.files, set())
+        check_guidance(self.merge, changed, self.files, {"https://example.invalid"})
+
+    def test_missing_path(self):
+        self.guide.write_text("Read docs/missing.md.\n")
+        changed = self.select()
+        self.assertTrue(changed)
+        with self.assertRaises(subprocess.CalledProcessError):
+            check_guidance(self.merge, changed, self.files, set())
+
+    def test_wrapped_project_links(self):
+        self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
+
+    def test_examples_and_commands_stay_full(self):
+        for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
+                     "Run `unknown command`.", "cargo test", "$ do-something", "do-new --help",
+                     "Run $(touch unexpected).", "Run [`echo hi`](guide.md).", "dev/check tools", "<pre>sample</pre>"):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertFalse(Path("unexpected").exists())
