@@ -46,10 +46,14 @@ Library candidate runs extracted-crate all-target tests, doctests and warning-fr
 docs for default features and `nip19`. Fresh consumers check default API imports
 and execute nevent/naddr filter, verified-match and refusal controls. Cargo
 metadata must resolve exactly the extracted Applecider source for each consumer.
+Each Cargo test invocation must report a positive aggregate passed count,
+including doctests. The pointer consumer must print its exact success marker.
+Documentation warnings fail the candidate even with encoded rustdoc flags.
 
 Candidate also copies the standalone `docs/feed` project, replaces its parsed
 Applecider dependency with the extracted path, builds both binaries plus relay,
-and runs `check.py`. Public Git pin compatibility remains a separate check.
+and runs `check.py`. It copies the packaged history and signed event fixtures
+into `examples`. Public Git pin compatibility remains a separate check.
 
 Clients require Linux x86-64 GNU host. Candidate never tags or publishes.
 

@@ -145,6 +145,8 @@ class PreparationTests(unittest.TestCase):
             self.assertTrue(manifest.is_file())
             if args[1] == 'doc':
                 self.assertTrue(kwargs['env']['RUSTDOCFLAGS'].endswith(' -D warnings'))
+                if 'CARGO_ENCODED_RUSTDOCFLAGS' in kwargs['env']:
+                    self.assertEqual(kwargs['env']['CARGO_ENCODED_RUSTDOCFLAGS'].split('\x1f')[-2:], ['-D', 'warnings'])
             if args[1] == 'run':
                 consumer = tomllib.loads(manifest.read_text())
                 dependency = consumer['dependencies']['applecider']
@@ -154,10 +156,12 @@ class PreparationTests(unittest.TestCase):
                 self.assertIn('pointer::{decode, Target}', source)
                 self.assertIn('pointer.target.matches(&candidate)', source)
                 self.assertIn('assert!(decode(', source)
-            return 'test result: ok. 1 passed\n'
+            return 'packaged nip19 consumer passed\n' if args[1] == 'run' else 'test result: ok. 0 passed\ntest result: ok. 1 passed\n'
         if args[0] == sys.executable:
             self.assertEqual(args[1:], ('-B', 'check.py'))
             self.assertTrue((kwargs['cwd'] / 'check.py').is_file())
+            self.assertEqual((kwargs['cwd'] / 'examples/events.json').read_bytes(),
+                             (Path(spec.origin).parent / 'behavior/reference/events.json').read_bytes())
             return ''
         if args[:2] == ('cargo', 'build'):
             if '--bins' in args:
@@ -224,6 +228,42 @@ class PreparationTests(unittest.TestCase):
             self.assertIn('--target', build)
             self.assertEqual(identity['target'], self.host)
 
+    def test_each_test_invocation_requires_positive_passed_count(self):
+        for selected in range(4):
+            for stdout in ['', 'test result: ok. 0 passed; 0 failed; 1 ignored\n']:
+                with self.subTest(selected=selected, stdout=stdout):
+                    calls = 0
+                    def empty(*args, **kwargs):
+                        nonlocal calls
+                        result = self.command(*args, **kwargs)
+                        if args[:2] == ('cargo', 'test'):
+                            calls += 1
+                            if calls == selected + 1:
+                                return stdout
+                        return result
+                    output = self.root / f'empty-{selected}-{len(stdout)}'
+                    with patch.object(release, 'run', side_effect=empty):
+                        with self.assertRaisesRegex(ValueError, 'No tests passed'):
+                            release.prepare('0.1.0', output)
+                    self.assertFalse((output / 'SHA256SUMS').exists())
+
+    def test_consumer_requires_exact_success_marker(self):
+        for index, stdout in enumerate(['', 'packaged nip19 consumer passed extra\n',
+                                         'prefix packaged nip19 consumer passed\n']):
+            def noop(*args, **kwargs):
+                result = self.command(*args, **kwargs)
+                return stdout if args[:2] == ('cargo', 'run') else result
+            output = self.root / f'noop-{index}'
+            with self.subTest(stdout=stdout), patch.object(release, 'run', side_effect=noop):
+                with self.assertRaisesRegex(ValueError, 'success marker'):
+                    release.prepare('0.1.0', output)
+            self.assertFalse((output / 'SHA256SUMS').exists())
+
+    def test_encoded_rustdoc_flags_keep_warnings_denied(self):
+        for index, flags in enumerate(['', '-A\x1fwarnings']):
+            with self.subTest(flags=flags), patch.dict(os.environ, {'CARGO_ENCODED_RUSTDOCFLAGS': flags}):
+                release.prepare('0.1.0', self.root / f'encoded-{index}')
+
     def test_source_identity_refuses_alternate_sources(self):
         crate = self.root / 'unpacked/applecider-0.1.0'
         good = dict(name='applecider', source=None, manifest_path=str(crate / 'Cargo.toml'))
@@ -289,7 +329,7 @@ class CargoPreparationTests(unittest.TestCase):
             sdk.mkdir()
             (sdk / 'src').mkdir()
             (sdk / 'Cargo.toml').write_text('[package]\nname="applecider"\nversion="0.1.0"\nedition="2024"\nlicense="MIT"\ndescription="Release test fixture"\n')
-            (sdk / 'src/lib.rs').write_text('#[derive(Default)] pub struct Store;\npub mod store { pub type EventStore = super::Store; }\npub mod sdk { pub struct WebSocketClient; }\n#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n')
+            (sdk / 'src/lib.rs').write_text('/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\n#[derive(Default)] pub struct Store;\npub mod store { pub type EventStore = super::Store; }\npub mod sdk { pub struct WebSocketClient; }\n#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n')
             (sdk / '.gitignore').write_text('/target\n')
             (sdk / 'CHANGELOG.md').write_text('## [0.1.0]\nLocal fixture.\n')
             if library:
@@ -347,7 +387,8 @@ pub mod pointer {
                 (feed / 'Cargo.toml.example').write_text('[package]\nname="feed"\nversion="0.1.0"\nedition="2024"\n[dependencies]\napplecider={git="https://example.invalid/sdk",rev="unused"}\n')
                 for name in ['first.rs', 'live.rs', 'relay.rs']:
                     (feed / name).write_text('fn main() {}\n')
-                (feed / 'check.py').write_text('from pathlib import Path\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\n')
+                (feed / 'relay.rs').write_text('fn main() { assert!(!include_str!("events.json").is_empty()); }\n')
+                (feed / 'check.py').write_text('from pathlib import Path\nimport json\nassert json.loads(Path("examples/events.json").read_text())["OLD_41"]\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\n')
                 (sdk / 'tests/profile_trace/sdk').mkdir(parents=True)
                 (sdk / 'tests/profile_trace/sdk/history.json').write_text('[]')
                 (sdk / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
@@ -377,6 +418,31 @@ pub mod pointer {
                 commit(project)
             env['CARGO_NET_OFFLINE'] = 'true'
             run(sys.executable, '-B', str(helper), '0.1.0', '--check', cwd=project)
+            host = run('rustc', '-vV').split('host: ', 1)[1].splitlines()[0]
+            runner_env = {'CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER': 'true'}
+            noop = subprocess.run([sys.executable, '-B', str(helper), '0.1.0',
+                                   str(root / 'noop-tests')], cwd=project,
+                                  env=dict(env, **runner_env), capture_output=True, text=True)
+            self.assertNotEqual(noop.returncode, 0, noop.stdout + noop.stderr)
+            self.assertIn('No tests passed', noop.stderr)
+            self.assertFalse((root / 'noop-tests/SHA256SUMS').exists())
+            if library:
+                source_file = sdk / 'src/lib.rs'
+                original = source_file.read_text()
+                source_file.write_text(original + '\n/// [MissingReleaseItem]\npub struct Warning;\n')
+                run('git', 'add', 'src/lib.rs')
+                run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Add warning control')
+                warning = subprocess.run([sys.executable, '-B', str(helper), '0.1.0',
+                                          str(root / 'warning-artifacts')], cwd=project,
+                                         env=dict(env, CARGO_ENCODED_RUSTDOCFLAGS='-A\x1fwarnings'),
+                                         capture_output=True, text=True)
+                self.assertNotEqual(warning.returncode, 0, warning.stdout + warning.stderr)
+                self.assertIn('MissingReleaseItem', warning.stdout + warning.stderr)
+                self.assertFalse((root / 'warning-artifacts/SHA256SUMS').exists())
+                source_file.write_text(original)
+                run('git', 'add', 'src/lib.rs')
+                run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Restore warning-free fixture')
+                sha = run('git', 'rev-parse', 'HEAD')
             output = root / 'artifacts'
             run(sys.executable, '-B', str(helper), '0.1.0', str(output), cwd=project)
             identity = json.loads((output / 'release.json').read_text())
@@ -388,6 +454,11 @@ pub mod pointer {
                 with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
                     stream.extractall(root / 'installed', filter='data')
                 crate = root / 'installed/applecider-0.1.0'
+                noop_scratch = root / 'noop-pointer'
+                noop_scratch.mkdir()
+                with patch.dict(os.environ, dict(env, **runner_env)):
+                    with self.assertRaisesRegex(ValueError, 'success marker'):
+                        release.check_nip19_consumer(crate, noop_scratch)
                 self.assertEqual((crate / 'docs/README.md').read_text(), 'Reader guide.\n')
                 self.assertFalse((crate / 'docs/UPSTREAM.md').exists())
                 # Same package name, different source. Reject it even without a checkout.

@@ -54,10 +54,17 @@ def build_artifacts(package, version, output, scratch):
     for features in [(), ("--features", "nip19")]:
         common = ("--locked", "--manifest-path", str(crate / "Cargo.toml"),
                   "--target-dir", str(scratch / "tests"), *features)
-        run("cargo", "test", "--all-targets", *common)
-        run("cargo", "test", "--doc", *common)
+        for selection in ["--all-targets", "--doc"]:
+            output_text = run("cargo", "test", selection, *common)
+            passed = sum(map(int, re.findall(r"^test result: ok\. (\d+) passed\b", output_text, re.MULTILINE)))
+            if not passed:
+                raise ValueError(f"No tests passed: cargo test {selection} {features}")
+        doc_env = dict(os.environ, RUSTDOCFLAGS=os.environ.get("RUSTDOCFLAGS", "") + " -D warnings")
+        if "CARGO_ENCODED_RUSTDOCFLAGS" in doc_env:
+            encoded = doc_env["CARGO_ENCODED_RUSTDOCFLAGS"]
+            doc_env["CARGO_ENCODED_RUSTDOCFLAGS"] = (encoded + "\x1f" if encoded else "") + "-D\x1fwarnings"
         run("cargo", "doc", "--no-deps", *common,
-            env=dict(os.environ, RUSTDOCFLAGS=os.environ.get("RUSTDOCFLAGS", "") + " -D warnings"))
+            env=doc_env)
     consumer = scratch / "consumer"
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text('[package]\nname="release-consumer"\nversion="0.0.0"\nedition="2024"\n[dependencies]\napplecider={path=' + json.dumps(str(crate)) + '}\n')
@@ -101,6 +108,7 @@ def check_feed_consumer(crate, scratch):
         (guide / "first.rs", "src/main.rs"), (guide / "live.rs", "src/bin/live.rs"),
         (guide / "relay.rs", "examples/relay.rs"), (guide / "check.py", "check.py"),
         (crate / "tests/profile_trace/sdk/history.json", "examples/history.json"),
+        (crate / "dev/behavior/reference/events.json", "examples/events.json"),
         (crate / "rust-toolchain.toml", "rust-toolchain.toml"),
     ]:
         shutil.copy2(source, consumer / destination)
@@ -170,8 +178,10 @@ fn main() {
         source.replace("NAMED_FIXTURE", event_fields(fixtures["STRAY_D_44"]))
               .replace("FIXTURE", event_fields(fixtures["OLD_41"])))
     verify_consumer_source(consumer, crate)
-    run("cargo", "run", "--locked", "--manifest-path", str(consumer / "Cargo.toml"),
+    output = run("cargo", "run", "--locked", "--manifest-path", str(consumer / "Cargo.toml"),
         "--target-dir", str(scratch / "nip19-consumer-target"))
+    if "packaged nip19 consumer passed" not in output.splitlines():
+        raise ValueError("Packaged nip19 consumer missing success marker")
 
 
 def prepare(version, output):
