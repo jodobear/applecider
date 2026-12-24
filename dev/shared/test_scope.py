@@ -10,12 +10,17 @@ import unittest
 from unittest.mock import patch
 
 from shared import passed_pr
+from shared.test_passed_pr import JOBS, receipt
 from shared.scope import (check_guidance, check_references, git, guidance, plain, reference_blocks,
                           referenced_paths, unwrap_emphasis)
 
 
 class Guidance(unittest.TestCase):
     def setUp(self):
+        # Keep fixture warnings out of the real workflow annotations.
+        annotations = patch("shared.scope.print", create=True)
+        self.output = annotations.start()
+        self.addCleanup(annotations.stop)
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.addCleanup(os.chdir, os.getcwd())
@@ -277,6 +282,78 @@ class Guidance(unittest.TestCase):
                         patch.object(passed_pr, "verdict", return_value=True):
                     with self.assertRaisesRegex(ValueError, "missing file"):
                         passed_pr.main("checks.yml", ["checks / native"], self.files, set())
+
+    def test_rendered_paths_reach_full_verdict(self):
+        Path("README.md").touch()
+        Path("dev").mkdir()
+        for name in ("check-g4", "check-g4-suite", "check-publish"):
+            Path("dev", name).touch()
+        self.base = self.commit()
+        checks = ["checks / native"]
+        for missing, tracked in (
+            ("*See **deev/check-g4-suite** for details.*", "*See **dev/check-g4-suite** for details.*"),
+            ("> Read README.md and\ntools/check-publish.", "> Read README.md and\ndev/check-publish."),
+            ("See `\ndeev/check-g4-suite\n`.", "See `\ndev/check-g4-suite\n`."),
+            ("See **dev/check-g4**-sutie.", "See **dev/check-g4**-suite."),
+            ("See **dev/check**-publsh.", "See **dev/check**-publish."),
+        ):
+            for text in (missing, tracked):
+                with self.subTest(text=text):
+                    self.guide.write_text(text + "\n")
+                    self.assertFalse(self.select())
+                    env = dict(GITHUB_SHA=self.merge, BEFORE=self.base, PR_HEAD=self.head,
+                               GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="pull_request",
+                               GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="2", SCOPE="full", CHECK_RESULT="success")
+                    data = receipt("checks.yml", checks)
+                    for job in data[JOBS]["jobs"]:
+                        job["head_sha"] = self.head
+                    data[JOBS]["jobs"][-1].update(status="in_progress", conclusion=None)
+                    with patch.dict(os.environ, env), patch.object(sys, "argv", ["passed-pr", "verdict"]), \
+                            patch.object(passed_pr, "api", data.__getitem__):
+                        if text == missing:
+                            with self.assertRaisesRegex(ValueError, "missing file"):
+                                passed_pr.main("checks.yml", checks, self.files, set())
+                        else:
+                            passed_pr.main("checks.yml", checks, self.files, set())
+
+    def test_rendered_path_boundaries(self):
+        for text in ("*See **tools/check** for details.*", "**See *tools/check* for details.**",
+                     "*See **tools/check***.", "**See *tools/check***.",
+                     "*See **_tools/check_** for details.*", "See ``\ntools/check\n``.",
+                     "See *`\ntools/check\n`*.", "*See **tools/check**--it works.*"):
+            with self.subTest(text=text):
+                self.assertEqual(list(referenced_paths(text, set(), set())), ["tools/check"])
+        for text in ("See **dev/check**-publish.", "See _dev/check_-publish.",
+                     "*See **dev/check**-publish.*", "See **dev/check**-**publish**."):
+            with self.subTest(text=text):
+                self.assertEqual(list(referenced_paths(text, set(), set())), ["dev/check-publish"])
+        for text in ("> Read README.md and\ntools/check.", ">> Read README.md and\n> tools/check.",
+                     "> Read README.md\nand\n> tools/check."):
+            with self.subTest(text=text):
+                self.assertEqual(list(reference_blocks(text)), [text.replace(">", "").replace("\n ", "\n").strip()])
+        for end in ("\n\ntools/check.", "\n- tools/check.", "\n## tools/check.", "\n>> tools/check."):
+            with self.subTest(end=end):
+                self.assertEqual(len(list(reference_blocks("> Read README.md and" + end))), 2)
+
+    def test_ambiguous_reference_requires_review_and_keeps_link_checks(self):
+        self.guide.write_text("Compare *input/output* formats.\n")
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+        self.output.assert_called_once()
+        self.assertIn("::warning file=AGENTS.md::", self.output.call_args.args[0])
+        self.assertNotIn("input/output", self.output.call_args.args[0])
+        self.guide.write_text("Compare *input/output* formats. Read [rules](missing.md).\n")
+        self.assertFalse(self.select())
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
+
+    def test_formatted_root_filename_requires_review(self):
+        Path("README.md").touch()
+        self.guide.write_text("See **README.md**-backup.\n")
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+        self.output.assert_called_once()
+        self.assertIn("::warning file=AGENTS.md::", self.output.call_args.args[0])
 
     def test_emphasis_preserves_inline_filenames(self):
         Path("dev").mkdir()

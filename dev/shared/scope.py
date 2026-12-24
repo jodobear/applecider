@@ -10,26 +10,15 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
-INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
+INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
-# A slash after a dash can belong to prose such as "--CI/CD". Require
-# a later closing mark before treating the dash as part of a filename.
-EMPHASIS_END = r"(?:\s+[^\W_]+)*\**_+(?!\w)"
+# Keep internal underscores when the surrounding phrase closes later.
 INTERNAL_UNDERSCORE = re.compile(
-    r"(?<=[\w.-])(?<!_)_+(?!_)"
-    rf"(?=(?:-[\w./-]*)?{EMPHASIS_END})"
-)
-# An emphasized sentence can include a list. Capture its continuation
-# without consuming it so each path can be checked independently.
-DASHED_LIST_PATH = re.compile(
-    r"(?<!\S)([^\W_][\w./-]*?)(_+)"
-    rf"(?=-[\w./-]+(?P<items>(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+){EMPHASIS_END})",
-    re.IGNORECASE,
+    r"(?<=[\w.-])(?<!_)_+(?!_)(?=(?:-[\w./-]*)?(?:\s+[^\W_]+)*\**_+(?!\w))"
 )
 EMPHASIS = re.compile(
-    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
-    r"(?:(?<=[`*])(?P=mark)|(?P=mark)(?!/|\.\w))(?!\w)",
-    re.DOTALL,
+    r"(?<![\w./-])(?P<mark>_{1,3})(?P<body>\S(?:.*?\S)?)"
+    r"(?:(?<=`)(?P=mark)|(?P=mark)(?!/|\.\w))(?!\w)", re.DOTALL,
 )
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
@@ -236,6 +225,13 @@ def executable(text):
                           r"sudo|echo|printf|kili|pipsqueak|komori)(?:\s+\S|$)", text))
 
 
+def review_paths(text):
+    # Inline links have explicit destinations. Formatted paths in prose
+    # require the full run and a human check of the rendered text.
+    prose = SIMPLE_LINK.sub(" ", text)
+    return bool(re.search(r"[*_`>]", prose) and ("/" in prose or PLAIN_PATH.search(prose)))
+
+
 def plain(old, new):
     # Do not try to parse or execute snippets, including unchanged fences
     # around edited lines. Any change to inline commands goes through full CI.
@@ -257,6 +253,8 @@ def plain(old, new):
         if not boundary(document_lines, start) or not boundary(document_lines, end):
             return False
         lines = document_lines[start:end]
+        if review_paths("\n".join(lines)):
+            return False
         for index, line in enumerate(lines):
             if heading := re.fullmatch(r"#{1,6} (.+)", line.strip()):
                 if heading[1] not in HEADINGS:
@@ -373,10 +371,13 @@ def reference_blocks(text):
         line = line[quote.end():]
         heading = re.match(r"#{1,6}\s", line)
         item = re.match(r"(?:[-+*]|\d+[.)])\s", line)
-        if lines and (not line or heading or item or level != depth):
+        # A lazy continuation may omit some or all quote markers. Keep
+        # the paragraph's original depth until an actual block boundary.
+        if lines and (not line or heading or item or level > depth):
             yield "\n".join(lines)
             lines.clear()
-        depth = level
+        if not lines:
+            depth = level
         if heading:
             yield line
         elif line:
@@ -385,45 +386,32 @@ def reference_blocks(text):
         yield "\n".join(lines)
 
 
-def mask_list_underscore(match):
-    # A new span like "and _run tests_" cannot close the previous one.
-    # Keep paired filename underscores in lists like "tools/_check_-name
-    # and _tools/example", where both items are paths.
-    component = match[1].rsplit("/", 1)[-1]
-    for word in match["items"].split():
-        if word.startswith("_") and not ("_" in component and "/" in word):
-            return match[0]
-    return match[1] + "x" * len(match[2])
-
-
 def unwrap_emphasis(text):
-    # Find delimiters outside complete code spans and links. Keep offsets
-    # identical so every filename comes from the original text.
+    # Keep offsets into the original so that inline code, links and path
+    # components retain their literal spelling.
     masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
-    masked = DASHED_LIST_PATH.sub(mask_list_underscore, masked)
+    # A paired component like /_entry_--name/check is literal.
+    masked = re.sub(r"(?<=[/.-])_\w+_(?=-(?:\w|-[\w.-]+/))", lambda m: "x" * len(m[0]), masked)
     masked = INTERNAL_UNDERSCORE.sub(lambda m: "x" * len(m[0]), masked)
-    parts = []
-    start = 0
+    visible = ["" if mark == "*" else char for mark, char in zip(masked, text)]
     for pair in EMPHASIS.finditer(masked):
         body = pair["body"]
-        dash = text.startswith("-", pair.end())
-        # Keep leading underscores in filenames like _entry_--name.md.
-        # A dash after a complete emphasized path starts the next words.
-        if dash and pair["mark"].startswith("_") and not body.endswith(("`", "*")) and "/" not in body:
+        if text.startswith("-", pair.end()) and "/" not in body and not body.endswith(("`", "*")):
             continue
-        parts.append(text[start:pair.start()])
-        parts.append(text[pair.start("body"):pair.end("body")])
-        if dash and "/" in body:
-            parts.append(" ")
-        start = pair.end()
-    parts.append(text[start:])
-    return "".join(parts)
+        for i in range(len(pair["mark"])):
+            visible[pair.start() + i] = visible[pair.end("body") + i] = ""
+    # A hyphen joins a filename suffix. Separate dash punctuation from prose.
+    for dash in re.finditer(r"--|-[\w.-]+/", masked):
+        i = dash.start()
+        if i and not visible[i - 1] and "/" in masked[:i]:
+            visible[i - 1] = " "
+    return "".join(visible)
 
 
 def referenced_paths(line, roots, files):
     # Keep links in the list so a following path stays explicit even if its
     # first directory is misspelled. Outside lists, allow prose like tags/releases.
-    for _ in range(2):  # Bold and italic can nest.
+    if "*" in line or "_" in line:
         line = unwrap_emphasis(line)
     end = 0
     explicit = False
@@ -470,6 +458,12 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-        for block in Counter(reference_blocks(new)) - Counter(reference_blocks(old)):
+        blocks = Counter(reference_blocks(new)) - Counter(reference_blocks(old))
+        # The full run checks explicit destinations above independently of
+        # prose. Call out formatted paths without printing contributor text.
+        if any(review_paths(block) for block in blocks):
+            print(f"::warning file={path}::Review formatted paths in the changed guide. "
+                  "Use a Markdown link for an unambiguous destination.")
+        for block in blocks:
             for name in referenced_paths(block, roots, files):
                 check_target(revision, files, path, name)
