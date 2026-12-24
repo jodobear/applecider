@@ -883,6 +883,19 @@ impl ManagedSocket {
   /// Enqueues a frame for the currently open transport without waiting for its
   /// write acknowledgement. This is intended for best-effort cleanup from a
   /// stream's `Drop` implementation.
+  ///
+  /// `socket.try_send(frame)` returns [`LeaseSendError`] on failure. When
+  /// forwarding through a [`Sender`] adapter, call [`Sender::try_send`]
+  /// explicitly to get [`SendError`]. Both methods report queue admission only.
+  ///
+  /// ```
+  /// use applecider::streams::{SendError, Sender};
+  /// use applecider::transport::{ManagedSocket, SocketFrame};
+  ///
+  /// fn forward(socket: &ManagedSocket, frame: SocketFrame) -> Result<(), SendError> {
+  ///   Sender::try_send(socket, frame)
+  /// }
+  /// ```
   pub fn try_send(&self, frame: SocketFrame) -> Result<(), LeaseSendError> {
     let (result, _response) = oneshot::channel();
     self.try_enqueue(Command::Send {
