@@ -217,6 +217,31 @@ class Guidance(unittest.TestCase):
         self.guide.write_text(prose)
         self.assertFalse(self.select())
 
+    def test_indented_code_and_executables_in_committed_guides(self):
+        prose = self.guide.read_text()
+        self.base = self.commit()
+        for example in (" \tRead results.", "-     Read results.",
+                        "Try kili.exe id npub 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798."):
+            for content in (prose + "\n" + example + "\n", prose):
+                self.guide.write_text(content)
+                with self.subTest(example=example, adding=content != prose):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_command_examples_inside_prose(self):
+        for text in ("  \tRead results.", "   \tRead results.", "1.     Read results.",
+                     "Read [KILI.EXE](README.md) id npub input.", "Check helper.cmd arguments.",
+                     "Check example.sh input.", "Follow tool.py instructions.", "Read helper-.exe input.",
+                     "Check Pipsqueak and Komori status.", "Read [Komori](README.md) status.",
+                     "Try unknown args.", "Check Kili id npub input.", "Read PIPSQUEAK help.",
+                     "Read komori status.", "Check helper.exe.", "Check [tool.exe](README.md)."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "- Read results.\n  Keep the evidence."))
+        self.assertTrue(plain("Read this.", "Read README.md and .github/workflows/ci.yml."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and Komori need no repeat permission."))
+
     def test_bare_commands_have_no_argument_limit(self):
         for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
                      "- tool one two three four", "  * tool\tone two three  ",

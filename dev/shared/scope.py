@@ -15,7 +15,7 @@ PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:
 SENTENCE_STARTS = {
     "A", "An", "Applecider", "Authorization", "Authorized", "Check", "First", "Follow",
     "Include", "Keep", "One", "Preserve", "Read", "Record", "Resolve", "Review", "Skip",
-    "Tags", "The", "Third-party", "This", "Try", "Two", "When",
+    "Tags", "The", "Third-party", "This", "Two", "When",
 }
 # These first words also name commands. Only accept the reviewed phrases.
 SENTENCE_PHRASES = (
@@ -92,6 +92,17 @@ def sentence(text, line):
             or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
 
 
+def executable(text):
+    # Only reviewed document suffixes are unambiguous in visible prose.
+    # Link destinations are validated separately, including on full runs.
+    if re.search(r"\.(?!(?:md|yml)\b|github/)\w", text):
+        return True
+    # The project list can wrap after "and". Elsewhere the same names
+    # followed by arguments can be commands, regardless of case.
+    outside_list = re.sub(r"\bPipsqueak and(?: Komori(?=[.,]| (?:need|share|without)\b)|$)", "", text)
+    return bool(re.search(r"(?i)\b(?:kili|pipsqueak|komori)\s+\S", outside_list))
+
+
 def plain(old, new):
     # Do not try to parse or execute snippets, including unchanged fences
     # around edited lines. Any change to inline commands goes through full CI.
@@ -99,7 +110,10 @@ def plain(old, new):
         return False
     # Markdown splitlines() also recognizes separators that the LF diff
     # cannot see. Only LF and CRLF are safe for line-by-line classification.
-    if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\r(?!\n)|[\x00\v\f\x1c-\x1e\x85\u2028\u2029]", text)
+    # A tab can reach column four after spaces. List markers can also
+    # introduce indented code. Check before stripping either kind of indent.
+    if any(re.search(r"(?m)^(?: {4}| *(?:[-*+]|\d+[.)]) {5}| *```| *~~~)"
+                     r"|\r(?!\n)|[\x00\t\v\f\x1c-\x1e\x85\u2028\u2029]", text)
            for text in (old, new)):
         return False
     for lines in edits(old, new):
@@ -118,7 +132,7 @@ def plain(old, new):
             text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
             if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
                     or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
-                    or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
+                    or executable(text)
                     or (not sentence(text, line) and not continuation(lines, index))
                     or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
                 return False
