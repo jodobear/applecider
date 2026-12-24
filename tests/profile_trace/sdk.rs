@@ -468,6 +468,8 @@ async fn driver_returns_control_during_a_verified_burst() {
 mod admission;
 #[path = "sdk/history.rs"]
 mod history;
+#[path = "sdk/session.rs"]
+mod session;
 
 #[tokio::test]
 #[ignore = "manual release measurement with APPLECIDER_NOTES signed fixture"]

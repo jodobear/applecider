@@ -77,7 +77,7 @@ async fn no_connection(listener: &TcpListener, reason: &str) {
 }
 
 type Socket = WebSocketStream<TcpStream>;
-async fn request(socket: &mut Socket, live: Option<&str>) -> (String, Filter) {
+async fn request(socket: &mut Socket, live: Option<&str>) -> (String, Value) {
   loop {
     let input = socket.next().await.unwrap().unwrap();
     if input.is_ping() {
@@ -91,10 +91,7 @@ async fn request(socket: &mut Socket, live: Option<&str>) -> (String, Filter) {
     }
     assert_eq!(wire[0], "REQ");
     assert_eq!(wire.as_array().unwrap().len(), 3);
-    return (
-      id.to_owned(),
-      serde_json::from_value(wire[2].clone()).unwrap(),
-    );
+    return (id.to_owned(), wire[2].clone());
   }
 }
 
@@ -102,10 +99,39 @@ async fn history_request(socket: &mut Socket, live: &str, until: u64) -> (String
   let (sub, filter) = request(socket, Some(live)).await;
   assert_ne!(sub, live);
   assert_eq!(
-    json!(filter),
+    filter,
     json!({"kinds":[1],"since":98,"until":until,"limit":7})
   );
-  (sub, filter)
+  (sub, serde_json::from_value(filter).unwrap())
+}
+
+// A single-author metadata refresh may ask for only the latest event.
+fn profile_request(filter: &Value, author: &str) -> bool {
+  *filter == json!({"kinds":[0],"authors":[author]})
+    || *filter == json!({"kinds":[0],"authors":[author],"limit":1})
+}
+
+#[test]
+fn profile_refresh_accepts_only_the_optional_latest_event_hint() {
+  let author = event(NOTE_60).pubkey;
+  let exact = json!({"kinds":[0],"authors":[author]});
+  assert!(profile_request(&exact, &author));
+  let mut limited = exact.clone();
+  limited["limit"] = json!(1);
+  assert!(profile_request(&limited, &author));
+  for (field, value) in [
+    ("limit", json!(0)),
+    ("limit", json!(2)),
+    ("limit", Value::Null),
+    ("kinds", json!([1])),
+    ("authors", json!([event(CAROL_NOTE_2100).pubkey])),
+    ("since", json!(0)),
+    ("until", Value::Null),
+  ] {
+    let mut request = exact.clone();
+    request[field] = value;
+    assert!(!profile_request(&request, &author), "{request}");
+  }
 }
 
 async fn send(socket: &mut Socket, message: Value) {
@@ -130,15 +156,12 @@ async fn exercise(history: HistoryReply) {
     .await
     .unwrap();
   let (live, filter) = request(&mut socket, None).await;
-  assert_eq!(json!(filter), json!({"kinds":[1]}));
+  assert_eq!(filter, json!({"kinds":[1]}));
   send(&mut socket, json!(["EOSE", live])).await;
   let (profile, filter) = request(&mut socket, Some(&live)).await;
   let refresh_started = tokio::time::Instant::now();
   assert_ne!(profile, live);
-  assert_eq!(
-    json!(filter),
-    json!({"kinds":[0],"authors":[event(NOTE_60).pubkey]})
-  );
+  assert!(profile_request(&filter, &event(NOTE_60).pubkey), "{filter}");
   let mut fake = event(CAROL_NOTE_2100);
   fake.content.clear();
   send(&mut socket, json!(["EVENT", live, fake])).await;

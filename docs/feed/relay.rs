@@ -9,6 +9,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
   let notes: Vec<Value> = serde_json::from_str(include_str!("history.json"))?;
+  let author: Value = serde_json::from_str(include_str!("events.json"))?;
   let mode = std::env::args().nth(1);
   if mode.as_deref() == Some("cache") {
     println!("{}", notes[2]);
@@ -18,19 +19,31 @@ async fn main() -> Result<()> {
   println!("ws://{}/", listener.local_addr()?);
   tokio::time::timeout(
     Duration::from_secs(60),
-    serve(listener, &notes, mode.as_deref()),
+    serve(listener, &notes, &author, mode.as_deref()),
   )
   .await?
 }
 
-async fn serve(listener: TcpListener, notes: &[Value], mode: Option<&str>) -> Result<()> {
+async fn serve(
+  listener: TcpListener,
+  notes: &[Value],
+  author: &Value,
+  mode: Option<&str>,
+) -> Result<()> {
   let mut socket = accept_async(listener.accept().await?.0).await?;
   let request = socket.next().await.ok_or("missing REQ")??;
   let req: Value = serde_json::from_str(request.to_text()?)?;
   if req != json!(["REQ", req[1], {"kinds":[1],"limit":3}]) || !req[1].is_string() {
     return Err("expected a three-note REQ".into());
   }
-  if mode == Some("silent") {
+  if mode == Some("partial") {
+    socket
+      .send(Message::text(
+        json!(["EVENT", req[1], notes[1]]).to_string(),
+      ))
+      .await?;
+  }
+  if matches!(mode, Some("silent" | "partial")) {
     let frame = socket.next().await.ok_or("missing notes CLOSE")??;
     let close: Value = serde_json::from_str(frame.to_text()?)?;
     if close != json!(["CLOSE", req[1]]) {
@@ -43,7 +56,10 @@ async fn serve(listener: TcpListener, notes: &[Value], mode: Option<&str>) -> Re
     }
     return Ok(());
   }
-  if matches!(mode, Some("live" | "initial")) {
+  if matches!(
+    mode,
+    Some("live" | "initial" | "profile" | "closed" | "broken")
+  ) {
     if mode == Some("initial") {
       socket
         .send(Message::text(
@@ -56,7 +72,12 @@ async fn serve(listener: TcpListener, notes: &[Value], mode: Option<&str>) -> Re
       .await?;
     let request = socket.next().await.ok_or("missing profile REQ")??;
     let profile: Value = serde_json::from_str(request.to_text()?)?;
-    let expected = json!({"kinds":[0],"authors":[notes[2]["pubkey"]],"limit":1});
+    let cached = if matches!(mode, Some("profile" | "broken")) {
+      &author["NOTE_60"]
+    } else {
+      &notes[2]
+    };
+    let expected = json!({"kinds":[0],"authors":[cached["pubkey"]],"limit":1});
     if profile != json!(["REQ", profile[1], expected])
       || !profile[1].is_string()
       || profile[1] == req[1]
@@ -68,8 +89,40 @@ async fn serve(listener: TcpListener, notes: &[Value], mode: Option<&str>) -> Re
         json!(["EVENT", req[1], notes[0]]).to_string(),
       ))
       .await?;
-    // Leave the refresh pending until the caller's own deadline.
-    socket.next().await.transpose()?;
+    if mode == Some("profile") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", profile[1], author["LOW_42"]]).to_string(),
+        ))
+        .await?;
+      socket
+        .send(Message::text(json!(["EOSE", profile[1]]).to_string()))
+        .await?;
+    } else if mode == Some("broken") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
+        ))
+        .await?;
+    } else if mode == Some("closed") {
+      socket
+        .send(Message::text(
+          json!(["CLOSED", req[1], "blocked: fixture"]).to_string(),
+        ))
+        .await?;
+    }
+    // A profile CLOSE must not disconnect the live subscription.
+    while let Some(frame) = socket.next().await {
+      let frame = frame?;
+      if frame.is_close() {
+        socket.flush().await?;
+        break;
+      }
+      let close: Value = serde_json::from_str(frame.to_text()?)?;
+      if close != json!(["CLOSE", profile[1]]) && close != json!(["CLOSE", req[1]]) {
+        return Err("unexpected request after profile refresh".into());
+      }
+    }
     return Ok(());
   }
   if mode == Some("forged") {

@@ -2,7 +2,9 @@
 
 ## Available now
 
-Run the client and pool drivers while using the network. Keep a client handle alive until the last live request ends. On every exit, signal shutdown and await both drivers. The [live reader](feed/live.rs) shows the full lifecycle.
+[`ReadSession::open`](../src/sdk/session.rs) starts the store and pool drivers on Tokio. On setup failure, `OpenError.reason` describes the error and `*error.store` returns the original cache. On success, use `session.client()` for reads and `session.pool()` for more relays.
+
+Await `session.shutdown()` even on failure. Check `end.shutdown` separately from the read result. A pool failure can leave `end.store` available. Dropping the session aborts both tasks without confirming cleanup or returning the store. For manual control, keep using `Client::open` and `RelayPool::new`.
 
 | Need | API | Behavior |
 |---|---|---|
@@ -10,7 +12,8 @@ Run the client and pool drivers while using the network. Keep a client handle al
 | Current view | `observe` | Starts with a snapshot. Slow readers can skip revisions |
 | Author metadata | `watch_profile`, `watch_profile_content` | Use the raw watch to distinguish missing and unreadable profiles |
 | Ordered inserts | `watch_inserts` | Reports new IDs and lag. Sightings alone produce no row |
-| Live request | `follow` | Continues after EOSE. Clone the lease to share it. Separate calls create separate subscriptions |
+| Live request | `follow`, `live.initial()` | Wait for EOSE or failure with a caller deadline. EOSE leaves the subscription open. Clone the lease to share it |
+| Profile refresh | `refresh_profile` | Requests kind 0 for one author. Shares the public key with the relay. Local watches update independently |
 | Finite request | `refresh` | One relay per call. Poll calls together and inspect each report |
 | Older pages | `history` | One cursor per relay, at most one request per `next_page` |
 
@@ -55,7 +58,6 @@ Check permissions before admission, cache updates and delivery. On revocation, s
 
 | Current caller responsibility | [Proposed change](ROADMAP.md#near-term) |
 |---|---|
-| Start, stop and join both drivers | Let the SDK manage their lifetime and report shutdown failures |
 | Combine single-relay refreshes | Enforce per-relay and total work limits across one read. Page size alone cannot bound verification work |
 | Track page recovery and missing history separately | Return the rebuilt page with unresolved intervals by source. A new snapshot cannot fill a gap in the insert log |
 | Coordinate profile refreshes across views | Share compatible requests until the last reader leaves. Keep local watches free of network I/O |

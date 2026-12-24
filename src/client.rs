@@ -133,6 +133,18 @@ impl<E> RelayFetch<E> {
     matches!(self.end, Some(FetchEnd::Eose))
   }
 
+  /// EOSE with no undecodable, unmatched, invalid or refused candidates.
+  /// Counts include earlier attempts on reconnect. A clean report cannot
+  /// rule out relay omissions, unrelated malformed frames or later eviction.
+  pub fn is_clean(&self) -> bool {
+    self.is_complete()
+      && self.invalid == 0
+      && self.unmatched == 0
+      && self.undecodable == 0
+      && self.dropped == 0
+      && self.future_dated == 0
+  }
+
   pub(crate) fn ingest(
     &mut self,
     store: &mut EventStore,
@@ -448,6 +460,27 @@ mod tests {
   use crate::store::EventStore;
   use crate::streams::Capacity;
   use std::time::Duration;
+
+  #[test]
+  fn clean_report_requires_eose_and_checks_each_refusal() {
+    let mut report = RelayFetch::<()>::new("wss://relay.example".parse().unwrap());
+    assert!(!report.is_clean());
+    report.end = Some(super::FetchEnd::Eose);
+    assert!(report.is_clean());
+    let refusals: [fn(&mut RelayFetch<()>); 5] = [
+      |r| r.invalid = 1,
+      |r| r.unmatched = 1,
+      |r| r.undecodable = 1,
+      |r| r.dropped = 1,
+      |r| r.future_dated = 1,
+    ];
+    for refuse in refusals {
+      let mut partial = report.clone();
+      refuse(&mut partial);
+      assert!(partial.is_complete());
+      assert!(!partial.is_clean());
+    }
+  }
 
   #[test]
   fn transport_timeout_and_reconnect_history_are_not_current_deadlines() {

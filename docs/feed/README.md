@@ -13,7 +13,7 @@ cp docs/feed/Cargo.toml.example "$project/Cargo.toml"
 cp rust-toolchain.toml docs/feed/check.py "$project/"
 cp docs/feed/first.rs "$project/src/main.rs"
 cp docs/feed/live.rs "$project/src/bin/"
-cp docs/feed/relay.rs tests/profile_trace/sdk/history.json "$project/examples/"
+cp docs/feed/relay.rs tests/profile_trace/sdk/history.json dev/behavior/reference/events.json "$project/examples/"
 cd "$project"
 cargo build --bins --example relay
 ```
@@ -47,11 +47,11 @@ Restart the fixture with `./target/debug/examples/relay forged`. Run the caller 
 
 ## What the caller knows
 
-The loopback factory restricts destinations. The request has a one-second timeout. The limit asks for three notes. The local page bounds output even if the peer sends more. Both drivers stop and join before the caller reads the returned store. A timeout can leave verified rows there.
+The loopback factory restricts destinations. The request has a one-second timeout. The limit asks for three notes. The local page bounds output even if the peer sends more. `ReadSession::shutdown` joins both drivers before returning the store. Try `./target/debug/examples/relay partial` to keep one verified note after timeout.
 
 If a driver fails during shutdown, the caller names it on stderr and exits nonzero. If the read was also incomplete, the caller reports both problems. If the store driver returns the store, the caller still tries to print its verified rows.
 
-`is_complete()` reports end of stored events (EOSE). Check rejected, unmatched, undecodable and dropped events separately. Those counts cover this request. Malformed frames that cannot be attributed to it need separate relay diagnostics. EOSE proves neither complete history nor retention of every event.
+`is_complete()` reports end of stored events (EOSE). `is_clean()` also checks for rejected, unmatched, undecodable and dropped events. Malformed frames that cannot be attributed to this request need separate relay diagnostics. EOSE proves neither complete history nor retention of every event.
 
 The fixture clock of 1000 seconds only suits this note example. Supply current Unix seconds when admitting profiles. For ongoing reads see [concurrent reads](../CONCURRENT-READS.md). The [recovery example](../../examples/recovery.rs) shows what survives a lagging reader.
 
@@ -84,6 +84,13 @@ To try a silent relay, run `./target/debug/examples/relay silent` and repeat the
 
 If verification fails, restore the original signed note. Editing even one content byte can change its ID. The caller refuses invalid cache input before connecting and keeps the rejected note out of diagnostics.
 
-After EOSE the caller reads the newest retained note before starting the refresh. It prints the first change to that row observed during refresh. The `initial` fixture sends a newer note before EOSE and another during refresh. Only the second one should appear as `live`. Run `python3 check.py` to exercise both initial batches.
+After EOSE the caller records the newest note before starting the refresh. Only a subsequent change to that row appears as `live`. Run `python3 check.py` for the other fixtures.
+
+| Fixture | Expected result |
+|---|---|
+| `initial` | The first batch changes the cached row. Only the next arrival prints as `live` |
+| `closed` | The live subscription closes while the profile request stalls. Both failures appear on stderr |
+| `broken` | With `NOTE_60` as input, the profile signature verifies but the metadata is unreadable. The reader also reports the timeout and history gap |
+| `profile` | With `NOTE_60` from `examples/events.json` as input, the feed advances and prints `profile "alice-x"` from the refreshed store |
 
 Snapshots can skip intermediate changes. Even a successful profile response says nothing about missing note history. Use [ordered inserts](../CONCURRENT-READS.md#available-now) when each surviving change matters.

@@ -91,13 +91,7 @@ where
       .request_page(self.relay, filter.clone(), timeout)
       .await?;
     let report = status.report;
-    let progress = if !report.is_complete()
-      || report.invalid != 0
-      || report.dropped != 0
-      || report.future_dated != 0
-      || report.unmatched != 0
-      || report.undecodable != 0
-    {
+    let progress = if !report.is_clean() {
       PageProgress::Interrupted
     } else {
       let (next, progress) = advance(

@@ -172,6 +172,13 @@ fn relays_with(urls: &[&str], config: PoolConfig) -> ScriptedRelays {
 }
 
 fn buffered_relays(urls: &[&str], config: PoolConfig, capacity: usize) -> ScriptedRelays {
+  let (factory, remotes) = scripted_sockets(urls, capacity);
+  let (pool, _driver) = RelayPool::new(factory, config).unwrap();
+  let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
+  (pooled, remotes, _driver)
+}
+
+fn scripted_sockets(urls: &[&str], capacity: usize) -> (ManualFactory, Vec<Remote>) {
   let mut sockets = HashMap::new();
   let mut remotes = Vec::new();
   for url in urls {
@@ -195,9 +202,7 @@ fn buffered_relays(urls: &[&str], config: PoolConfig, capacity: usize) -> Script
       fail_next,
     });
   }
-  let (pool, _driver) = RelayPool::new(ManualFactory(sockets), config).unwrap();
-  let pooled = urls.iter().map(|url| pool.relay(url).unwrap()).collect();
-  (pooled, remotes, _driver)
+  (ManualFactory(sockets), remotes)
 }
 
 // Exceeds every intended request/backoff delay in these traces. A missing
