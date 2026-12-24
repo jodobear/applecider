@@ -6,6 +6,7 @@ import runpy
 import unittest
 
 from shared.passed_pr import decide
+from shared.test_scope import Guidance
 from shared.test_passed_pr import BASE, JOBS, MERGE, PassedPr, receipt
 
 DEV = Path(__file__).resolve().parent
@@ -19,7 +20,7 @@ class Applecider(unittest.TestCase):
                   "checks / Dependency audit", "checks / Android ARM64 link"]
         workflow = (DEV.parent / ".github/workflows/checks.yml").read_text()
         names = re.findall(r"^    name: (.+)$", workflow, re.MULTILINE)
-        self.assertCountEqual(checks, ["checks / " + name for name in names])
+        self.assertCountEqual([*checks, "checks / Guidance"], ["checks / " + name for name in names])
         data = receipt("checks.yml", checks)
 
         def passed():

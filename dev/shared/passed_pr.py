@@ -5,8 +5,31 @@ import os
 from pathlib import PurePosixPath
 import re
 import subprocess
+import sys
+
+from shared.scope import check_guidance, check_references, git, guidance
 
 LOOKUP = "Look for a passing PR run"
+PLAN = "Select checks"
+GUIDANCE = "checks / Guidance"
+VERDICT = "CI result"
+
+
+def inventory(checks, prose, *, push=False, reused=False):
+    """The PR result and the master lookup require the same job inventory."""
+    if (not checks or len(set(checks)) != len(checks)
+            or any(not name.startswith("checks / ") or name == GUIDANCE for name in checks)):
+        raise ValueError("invalid check policy")
+    expected = {PLAN: "skipped" if push else "success",
+                LOOKUP: "success" if push else "skipped", VERDICT: "success"}
+    if reused:
+        if not push:
+            raise ValueError("only a master push can reuse checks")
+        expected["checks"] = "skipped"
+    else:
+        expected[GUIDANCE] = "success" if prose else "skipped"
+        expected.update(dict.fromkeys(checks, "skipped" if prose else "success"))
+    return expected
 
 
 def api(path):
@@ -37,13 +60,21 @@ def reusable_changes(files):
     return True
 
 
-def exact_jobs(page, run, expected):
+def exact_jobs(page, run, expected, *, reporting=False):
     jobs = page["jobs"]
+
+    def matches(job):
+        name = job["name"]
+        if (job["run_id"] != run["id"] or job["run_attempt"] != run["run_attempt"]
+                or job["head_sha"] != run["head_sha"] or name not in expected):
+            return False
+        if reporting and name == VERDICT:
+            return job["status"] == "in_progress" and job["conclusion"] is None
+        return job["status"] == "completed" and job["conclusion"] == expected[name]
+
     return (len(jobs) == page["total_count"] == len(expected)
-            and all(job["run_id"] == run["id"] and job["run_attempt"] == run["run_attempt"]
-                    and job["head_sha"] == run["head_sha"] and job["status"] == "completed"
-                    for job in jobs)
-            and {job["name"]: job["conclusion"] for job in jobs} == expected)
+            and {job["name"] for job in jobs} == set(expected)
+            and all(matches(job) for job in jobs))
 
 
 def same_merge(commit, sha, before, head, tree):
@@ -76,12 +107,18 @@ def tested_revision(run, repo, workflow, number, before, head):
     return None
 
 
-def decide(get, repo, sha, before, workflow, checks):
+def decide(get, repo, sha, before, workflow, checks, *, guides=()):
     """Use a single merged PR and the newest run. Lookup errors propagate to CI."""
     root = f"repos/{repo}"
     comparison = get(f"{root}/compare/{before}...{sha}")
     if comparison["merge_base_commit"]["sha"] != before or not reusable_changes(comparison["files"]):
         return False, "change requires fresh checks"
+
+    if guides:
+        files = comparison["files"]
+        if (sorted(guides) != sorted(change["filename"] for change in files)
+                or any(change["status"] != "modified" or "previous_filename" in change for change in files)):
+            return False, "comparison differs from guidance plan"
 
     pulls = get(f"{root}/commits/{sha}/pulls")
     if len(pulls) != 1:
@@ -109,9 +146,7 @@ def decide(get, repo, sha, before, workflow, checks):
     if not tested or not same_merge(get(f"{commits}/{tested}"), tested, before, head, tree):
         return False, "latest run does not prove this PR and tree"
 
-    expected = {LOOKUP: "skipped", **dict.fromkeys(checks, "success")}
-    if not checks or len(expected) != len(checks) + 1:
-        return False, "invalid job policy"
+    expected = inventory(checks, bool(guides))
     attempt = f"{root}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
     if not exact_jobs(get(f"{attempt}/jobs?per_page=100"), run, expected):
         return False, "incomplete or unexpected jobs"
@@ -122,9 +157,44 @@ def decide(get, repo, sha, before, workflow, checks):
     return True, f"PR #{number} passed at {tested}"
 
 
-def main(workflow, checks):
-    passed, reason = decide(api, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"],
-                            os.environ["BEFORE"], workflow, checks)
-    print(f"{'Skip' if passed else 'Run'} checks: {reason}")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"passed={str(passed).lower()}", file=output)
+def verdict(get, repo, run, expected):
+    """Check the current attempt while the final job itself is still running."""
+    attempt = f"{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+    page = get(f"repos/{attempt}/jobs?per_page=100")
+    return exact_jobs(page, run, expected, reporting=True)
+
+
+def main(workflow, checks, allowed, external):
+    env = os.environ
+    repo, sha, base = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"], env["BEFORE"]
+    push = env["GITHUB_EVENT_NAME"] == "push"
+    action = sys.argv[1:] or ["reuse"]
+    if action == ["verdict"]:
+        reused = push and env["REUSED"] == "true"
+        prose = not push and env["SCOPE"] == "guidance"
+        if env["CHECK_RESULT"] != ("skipped" if reused else "success"):
+            raise SystemExit("unexpected reusable workflow result")
+        if not prose and not reused:
+            check_references(base, sha, allowed, external)
+        run = {"id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
+               "head_sha": sha if push else env["PR_HEAD"]}
+        if not verdict(api, repo, run, inventory(checks, prose, push=push, reused=reused)):
+            raise SystemExit("unexpected or incomplete CI jobs")
+        return
+
+    head = git("rev-parse", sha + "^2").strip() if push else env["PR_HEAD"]
+    changed = guidance(base, sha, head, allowed)
+    if action == ["guidance"] and not push:
+        check_guidance(sha, changed, allowed, external)
+        return
+    if action == ["plan"] and not push:
+        result = "scope=guidance" if changed else "scope=full"
+    elif action == ["reuse"] and push:
+        passed, reason = decide(api, repo, sha, base, workflow, checks, guides=changed)
+        print(f"{'Skip' if passed else 'Run'} checks: {reason}")
+        result = f"passed={str(passed).lower()}"
+    else:
+        raise SystemExit("invalid CI action")
+    print(result)
+    with open(env["GITHUB_OUTPUT"], "a") as output:
+        print(result, file=output)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require every Applecider check before reusing a PR run on master."""
+"""Select, check and verify Applecider CI jobs."""
 
 from shared.passed_pr import main
 
@@ -12,5 +12,8 @@ CHECKS = (
     "checks / WASM probe",
 )
 
+GUIDES = ("AGENTS.md", "CONTRIBUTING.md")
+LINKS = {f"https://github.com/jodobear/{repo}" for repo in ("applecider", "kili", "pipsqueak", "komori")}
+
 if __name__ == "__main__":
-    main(WORKFLOW, CHECKS)
+    main(WORKFLOW, CHECKS, GUIDES, LINKS)

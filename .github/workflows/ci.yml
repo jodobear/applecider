@@ -10,6 +10,27 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 jobs:
+  plan:
+    name: Select checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select with the base revision
+        id: select
+        continue-on-error: true
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git checkout --detach "$BEFORE"
+          if test -f dev/shared/scope.py; then dev/passed-pr plan; fi
   reuse:
     name: Look for a passing PR run
     if: github.event_name == 'push'
@@ -24,16 +45,53 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Compare with the merged PR
         id: find
-        # A failed lookup leaves no result, so the checks run.
+        # Missing base rules or a failed lookup leave no result, so checks run.
         continue-on-error: true
         env:
           BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
-        run: dev/passed-pr
+        run: |
+          git checkout --detach "$BEFORE"
+          if test -f dev/shared/scope.py; then dev/passed-pr; fi
   checks:
-    needs: reuse
+    needs: [plan, reuse]
     if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
     uses: ./.github/workflows/checks.yml
+    with:
+      guidance: ${{ github.event_name == 'pull_request' && needs.plan.outputs.scope == 'guidance' }}
+  result:
+    name: CI result
+    needs: [plan, reuse, checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the complete attempt
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SCOPE: ${{ needs.plan.outputs.scope }}
+          REUSED: ${{ needs.reuse.outputs.passed }}
+          CHECK_RESULT: ${{ needs.checks.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Use the base verdict once installed. Bootstrap requires full checks.
+          if git cat-file -e "$BEFORE:dev/shared/scope.py"; then
+            git checkout --detach "$BEFORE"
+          else
+            test "$SCOPE" != guidance
+            test "$REUSED" != true
+            test "$CHECK_RESULT" = success
+          fi
+          dev/passed-pr verdict

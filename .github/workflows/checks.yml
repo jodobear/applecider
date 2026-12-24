@@ -2,14 +2,37 @@ name: Checks
 
 on:
   workflow_call:
+    inputs:
+      guidance:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  guidance:
+    name: Guidance
+    if: github.event_name == 'pull_request' && inputs.guidance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check guidance with the base revision
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git checkout --detach "$BEFORE"
+          dev/passed-pr guidance
+
   native:
     name: Native checks
+    if: github.event_name != 'pull_request' || !inputs.guidance
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -56,6 +79,7 @@ jobs:
 
   audit:
     name: Dependency audit
+    if: github.event_name != 'pull_request' || !inputs.guidance
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -78,6 +102,7 @@ jobs:
 
   local-relays:
     name: Local relays
+    if: github.event_name != 'pull_request' || !inputs.guidance
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -100,6 +125,7 @@ jobs:
 
   android:
     name: Android ARM64 link
+    if: github.event_name != 'pull_request' || !inputs.guidance
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -123,6 +149,7 @@ jobs:
 
   wasm:
     name: WASM probe
+    if: github.event_name != 'pull_request' || !inputs.guidance
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
