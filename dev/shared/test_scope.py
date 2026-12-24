@@ -242,6 +242,31 @@ class Guidance(unittest.TestCase):
         self.assertTrue(plain("Read this.", "Read README.md and .github/workflows/ci.yml."))
         self.assertTrue(plain("Read this.", "Kili, Pipsqueak and Komori need no repeat permission."))
 
+    def test_project_lists_and_emphasis_preserve_command_arguments(self):
+        for name in ("kili", "[kili](README.md)", "KOMORI", "[Pipsqueak](README.md)",
+                     "cargo", "[git](README.md)"):
+            for separator in (" ", "\n"):
+                text = f"Read {name}{separator}Pipsqueak and\nKomori."
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        for label in ("_kili_", "__Kili__", "_komori_", "**pipsqueak**"):
+            text = f"Read [{label}](README.md) id npub input."
+            with self.subTest(label=label):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and\nKomori."))
+
+    def test_unchanged_list_fence_requires_full_checks(self):
+        for marker in ("- ", "1. ", "+ - "):
+            for fence in ("```", "~~~~"):
+                opening = marker + fence + "text\n"
+                old = opening + "\nKeep the evidence.\n"
+                new = opening + " " * len(marker) + "Read results.\n\nKeep the evidence.\n"
+                with self.subTest(marker=marker, fence=fence):
+                    self.assertFalse(plain(old, new))
+                    self.assertFalse(plain(new, old))
+
     def test_bare_commands_have_no_argument_limit(self):
         for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
                      "- tool one two three four", "  * tool\tone two three  ",

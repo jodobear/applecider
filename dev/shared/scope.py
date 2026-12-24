@@ -97,10 +97,11 @@ def executable(text):
     # Link destinations are validated separately, including on full runs.
     if re.search(r"\.(?!(?:md|yml)\b|github/)\w", text):
         return True
-    # The project list can wrap after "and". Elsewhere the same names
-    # followed by arguments can be commands, regardless of case.
-    outside_list = re.sub(r"\bPipsqueak and(?: Komori(?=[.,]| (?:need|share|without)\b)|$)", "", text)
-    return bool(re.search(r"(?i)\b(?:kili|pipsqueak|komori)\s+\S", outside_list))
+    # Keep the reviewed list as a possible argument to a preceding command.
+    # Both the list and command arguments can wrap to the next line.
+    text = re.sub(r"\bPipsqueak and(?: Komori(?=[.,]| (?:need|share|without)\b)|$)", "projects", text)
+    return bool(re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|"
+                          r"sudo|echo|printf|kili|pipsqueak|komori)(?:\s+\S|$)", text))
 
 
 def plain(old, new):
@@ -112,7 +113,8 @@ def plain(old, new):
     # cannot see. Only LF and CRLF are safe for line-by-line classification.
     # A tab can reach column four after spaces. List markers can also
     # introduce indented code. Check before stripping either kind of indent.
-    if any(re.search(r"(?m)^(?: {4}| *(?:[-*+]|\d+[.)]) {5}| *```| *~~~)"
+    # Fences can follow list or quote markers outside the changed lines.
+    if any(re.search(r"(?m)^(?: {4}| *(?:[-*+]|\d+[.)]) {5})|```|~~~"
                      r"|\r(?!\n)|[\x00\t\v\f\x1c-\x1e\x85\u2028\u2029]", text)
            for text in (old, new)):
         return False
@@ -130,8 +132,7 @@ def plain(old, new):
                     and (index + 1 == len(lines) or not lines[index + 1].strip())):
                 return False
             text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
-            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
-                    or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
+            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*_?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
                     or executable(text)
                     or (not sentence(text, line) and not continuation(lines, index))
                     or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
