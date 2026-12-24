@@ -238,12 +238,45 @@ class Guidance(unittest.TestCase):
                         "Check the source tree. Paste ls src tests docs into your terminal.",
                         "Check the source tree. Paste [ls](README.md) src tests docs into your terminal.",
                         "Check the source tree. Paste ls src tests docs\nin the terminal.",
-                        "Check the source tree and paste ls src tests docs."):
+                        "Check the source tree and paste ls src tests docs.",
+                        "Check the source tree. First, tree acceptance relay\nRecord the results.",
+                        "Check the source tree. First, [tree](README.md) acceptance relay\nRecord the results."):
             for content in (prose + "\n" + example + "\n", prose):
                 self.guide.write_text(content)
                 with self.subTest(example=example, adding=content != prose):
                     self.assertFalse(self.select())
                 self.base = self.head
+
+    def test_introductions_cannot_turn_arguments_into_prose(self):
+        for intro in ("First,", "First", "Review,", "When authorized,", "Check the tree,",
+                      "Check the tree, then", "Check the tree then", "Check the results first,",
+                      "Check the results. First,", "Check the results. [First](README.md),"):
+            for command in ("tree acceptance relay", "[tree](README.md) acceptance relay", "file acceptance relay"):
+                for ending in (".", "\nRecord the results."):
+                    text = f"{intro} {command}{ending}"
+                    with self.subTest(text=text):
+                        self.assertFalse(plain("Check results.", text))
+                        self.assertFalse(plain(text, "Check results."))
+        for text in ("Check results, verify ON.", "Review the changes, verify ON\nRecord results.",
+                     "Check the tree. Check tree acceptance relay\nRecord the results.",
+                     "Check tree acceptance relay\nKeep evidence.",
+                     "Check results, keep tree acceptance relay\nKeep the results.",
+                     "Check results, comments, tree acceptance relay.",
+                     "Check results, tree acceptance relay, comments.",
+                     "Check results,\nRead the results.", "Check results and\nRecord the results.",
+                     "Check results\n[Two](README.md).", "Check the results\nKomori.",
+                     "Check the results second tree acceptance relay.",
+                     "Check results, [tree](README.md) acceptance relay.",
+                     "Check results, then verify the merged tree acceptance relay."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Check results.", text))
+                self.assertFalse(plain(text, "Check results."))
+        for text in ("Check results first. Record the results.",
+                     "Check results, then verify the merged tree.",
+                     "When authorized, require independent review.",
+                     "Record revisions, blockers, fixing PRs and verification."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Check results.", text))
 
     def test_only_reviewed_words_and_sentence_openings(self):
         for text in ("Check results. Paste file evidence.", "Check results and paste file evidence.",
