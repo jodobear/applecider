@@ -217,6 +217,28 @@ class Guidance(unittest.TestCase):
         self.guide.write_text(prose)
         self.assertFalse(self.select())
 
+    def test_quoted_executable_in_committed_guide(self):
+        prose = self.guide.read_text()
+        self.base = self.commit()
+        key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        for name in ("kili", '"kili"', "'kili'"):
+            example = f"Check output with {name} id npub {key}\nKeep the result.\n"
+            for content in (prose + "\n" + example, prose):
+                self.guide.write_text(content)
+                with self.subTest(name=name, adding=content != prose):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_quotes_are_not_command_boundaries(self):
+        for name in ('ki"li"', "k'i'li", "ki''li", 'ki""li', '"new-tool"', "'s'",
+                     "'echo'", '"Pipsqueak"', "'komori'", "kili'", 'kili"', "ki'sli",
+                     "'s", "ki's li's", "['kili'](README.md)", '["kili"](README.md)'):
+            text = f"Check output with {name} input."
+            with self.subTest(name=name):
+                self.assertFalse(plain("Read results.", text))
+                self.assertFalse(plain(text, "Read results."))
+        self.assertTrue(plain("Read the project's rules.", "Read the repository's rules."))
+
     def test_indented_code_and_executables_in_committed_guides(self):
         prose = self.guide.read_text()
         self.base = self.commit()
