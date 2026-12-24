@@ -59,12 +59,10 @@ def build_artifacts(package, version, output, scratch):
             passed = sum(map(int, re.findall(r"^test result: ok\. (\d+) passed\b", output_text, re.MULTILINE)))
             if not passed:
                 raise ValueError(f"No tests passed: cargo test {selection} {features}")
-        doc_env = dict(os.environ, RUSTDOCFLAGS=os.environ.get("RUSTDOCFLAGS", "") + " -D warnings")
-        if "CARGO_ENCODED_RUSTDOCFLAGS" in doc_env:
-            encoded = doc_env["CARGO_ENCODED_RUSTDOCFLAGS"]
-            doc_env["CARGO_ENCODED_RUSTDOCFLAGS"] = (encoded + "\x1f" if encoded else "") + "-D\x1fwarnings"
-        run("cargo", "doc", "--no-deps", *common,
-            env=doc_env)
+        # An inherited --cap-lints can override even a later -D warnings.
+        doc_env = dict(os.environ, RUSTDOCFLAGS="-D warnings")
+        doc_env.pop("CARGO_ENCODED_RUSTDOCFLAGS", None)
+        run("cargo", "doc", "--no-deps", *common, env=doc_env)
     consumer = scratch / "consumer"
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text('[package]\nname="release-consumer"\nversion="0.0.0"\nedition="2024"\n[dependencies]\napplecider={path=' + json.dumps(str(crate)) + '}\n')

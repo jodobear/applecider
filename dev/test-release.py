@@ -144,9 +144,8 @@ class PreparationTests(unittest.TestCase):
             manifest = Path(args[args.index('--manifest-path') + 1])
             self.assertTrue(manifest.is_file())
             if args[1] == 'doc':
-                self.assertTrue(kwargs['env']['RUSTDOCFLAGS'].endswith(' -D warnings'))
-                if 'CARGO_ENCODED_RUSTDOCFLAGS' in kwargs['env']:
-                    self.assertEqual(kwargs['env']['CARGO_ENCODED_RUSTDOCFLAGS'].split('\x1f')[-2:], ['-D', 'warnings'])
+                self.assertEqual(kwargs['env']['RUSTDOCFLAGS'], '-D warnings')
+                self.assertNotIn('CARGO_ENCODED_RUSTDOCFLAGS', kwargs['env'])
             if args[1] == 'run':
                 consumer = tomllib.loads(manifest.read_text())
                 dependency = consumer['dependencies']['applecider']
@@ -432,13 +431,17 @@ pub mod pointer {
                 source_file.write_text(original + '\n/// [MissingReleaseItem]\npub struct Warning;\n')
                 run('git', 'add', 'src/lib.rs')
                 run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Add warning control')
-                warning = subprocess.run([sys.executable, '-B', str(helper), '0.1.0',
-                                          str(root / 'warning-artifacts')], cwd=project,
-                                         env=dict(env, CARGO_ENCODED_RUSTDOCFLAGS='-A\x1fwarnings'),
-                                         capture_output=True, text=True)
-                self.assertNotEqual(warning.returncode, 0, warning.stdout + warning.stderr)
-                self.assertIn('MissingReleaseItem', warning.stdout + warning.stderr)
-                self.assertFalse((root / 'warning-artifacts/SHA256SUMS').exists())
+                for flag in ('RUSTDOCFLAGS', 'CARGO_ENCODED_RUSTDOCFLAGS'):
+                    with self.subTest(flag=flag):
+                        output = root / f'warning-{flag}'
+                        capped = env.copy()
+                        capped.pop('CARGO_ENCODED_RUSTDOCFLAGS', None)
+                        capped[flag] = '--cap-lints=warn'
+                        warning = subprocess.run([sys.executable, '-B', str(helper), '0.1.0', str(output)],
+                                                 cwd=project, env=capped, capture_output=True, text=True)
+                        self.assertNotEqual(warning.returncode, 0, warning.stdout + warning.stderr)
+                        self.assertIn('MissingReleaseItem', warning.stdout + warning.stderr)
+                        self.assertFalse((output / 'SHA256SUMS').exists())
                 source_file.write_text(original)
                 run('git', 'add', 'src/lib.rs')
                 run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Restore warning-free fixture')
