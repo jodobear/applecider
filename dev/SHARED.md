@@ -6,8 +6,9 @@ reviewed link destinations. The tooling pin is independent of Cargo and the SDK.
 
 ## Update or roll back
 
-Use a reviewed Applecider checkout containing the full commit named by
-`REVISION`. Set `CONSUMER` to the consumer root with an existing `dev` directory.
+Use a reviewed Applecider checkout containing the requested commit and the
+consumer's current pin, if any. Set `REVISION` to the full target commit ID.
+Set `CONSUMER` to the consumer root with an existing `dev` directory.
 For a rollback use the previous reviewed tooling commit. Run in Applecider.
 
 ```sh
@@ -15,11 +16,13 @@ dev/export-shared "$REVISION" "$CONSUMER"
 dev/export-shared --check "$REVISION" "$CONSUMER"
 ```
 
-The exporter reads committed blobs, ignores working changes to those blobs
-and writes only the generated `dev/shared` directory. Keep that directory
-exclusive to the export. An existing copy must pass its own checks before
-replacement. If an edit or interrupted update prevents verification, preserve
-the changed files and restore the last reviewed copy before retrying.
+The exporter requires `dev/shared/pin.py` to match the requested commit
+before loading it. Other modules come from committed blobs. Keep the
+consumer's `dev/shared` directory exclusive to the export. Before replacement,
+the exporter compares the existing files with their recorded source commit.
+It refuses edits even when the local checksums have been rewritten.
+If an edit or interrupted update prevents verification, preserve the changed
+files and restore the last reviewed copy before retrying.
 
 Compare the pin with the approved source commit using `--check` during review.
 It compares every file without executing consumer code. Review the consumer

@@ -101,7 +101,12 @@ class ExportShared(unittest.TestCase):
                 path.write_bytes(original)
 
     def test_source_check_catches_rewritten_checksums(self):
-        self.export(self.first)
+        source = self.source / "dev/shared/scope.py"
+        source.write_text("# second\n")
+        second = commit(self.source)
+        source.write_text("# third\n")
+        third = commit(self.source)
+        self.export(second)
         scope = self.target / "scope.py"
         sums = self.target / "SHA256SUMS"
         old = hashlib.sha256(scope.read_bytes()).hexdigest()
@@ -109,8 +114,21 @@ class ExportShared(unittest.TestCase):
         new = hashlib.sha256(scope.read_bytes()).hexdigest()
         sums.write_text(sums.read_text().replace(old, new))
         self.verify(True)
-        self.export(self.first, "--check", success=False)
-        self.assertEqual(scope.read_text(), "# locally modified\n")
+        self.export(second, "--check", success=False)
+        for revision in (second, third, self.first):
+            with self.subTest(revision=revision):
+                self.export(revision, success=False)
+                self.assertEqual(scope.read_text(), "# locally modified\n")
+                self.assertEqual((self.target / "REVISION").read_text(), second + "\n")
+                self.verify(True)
+
+    def test_modified_source_verifier_is_refused_before_use(self):
+        pin = self.source / "dev/shared/pin.py"
+        pin.write_text(pin.read_text().replace("sorted(files)", "sorted(files, reverse=True)")
+                       + '\nPath("unexpected").touch()\n')
+        self.export(self.first, success=False)
+        self.assertFalse(self.target.exists())
+        self.assertFalse((self.consumer / "unexpected").exists())
 
     def test_refuse_unpinned_or_unsafe_inputs(self):
         for revision in ("HEAD", self.first[:10], git(self.source, "rev-parse", "HEAD^{tree}").decode()):
