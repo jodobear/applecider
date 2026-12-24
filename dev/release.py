@@ -56,6 +56,42 @@ def build_artifacts(package, version, output, scratch):
     (consumer / "Cargo.toml").write_text('[package]\nname="release-consumer"\nversion="0.0.0"\nedition="2024"\n[dependencies]\napplecider={path=' + json.dumps(str(crate)) + '}\n')
     (consumer / "src/main.rs").write_text('use applecider::store::EventStore;\nfn main() { let _ = EventStore::default(); let _ = std::mem::size_of::<applecider::sdk::WebSocketClient>(); }\n')
     run("cargo", "check", "--manifest-path", str(consumer / "Cargo.toml"), "--target-dir", str(scratch / "consumer-target"))
+    check_nip19_consumer(crate, scratch)
+
+
+def check_nip19_consumer(crate, scratch):
+    """Run public pointer operations from a fresh extracted-package consumer."""
+    consumer = scratch / "nip19-consumer"
+    (consumer / "src").mkdir(parents=True)
+    (consumer / "Cargo.toml").write_text(
+        '[package]\nname="release-nip19-consumer"\nversion="0.0.0"\nedition="2024"\n'
+        '[dependencies]\napplecider={path=' + json.dumps(str(crate)) + ',features=["nip19"]}\n')
+    fixture = json.loads((crate / "dev/behavior/reference/events.json").read_text())["OLD_41"]
+    fields = ",".join(name + ":" + (json.dumps(fixture[name]) + ".into()" if isinstance(fixture[name], str)
+                                   else "vec![]" if name == "tags" else str(fixture[name]))
+                      for name in ["id", "pubkey", "created_at", "kind", "tags", "content", "sig"])
+    if fixture["tags"]:
+        raise ValueError("Expected untagged packaged pointer fixture")
+    source = r'''use applecider::{Event, VerifiedEvent, pointer::{decode, Target}};
+fn main() {
+    let text = "nevent1qqs0pnxur8lzawhpw09yr6myhqdwhxdhkc286w35fmk6pmn25nalkns32202q";
+    let pointer = decode(text).expect("public nevent");
+    assert!(matches!(pointer.target, Target::Event { .. }));
+    let filter = pointer.target.filter();
+    assert_eq!(filter.ids.as_deref(), Some(["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".to_owned()].as_slice()));
+    assert!(pointer.relay_hints.is_empty());
+    let event = Event { FIXTURE };
+    let candidate = VerifiedEvent::try_from(event).expect("verified packaged fixture");
+    assert!(pointer.target.matches(&candidate));
+    assert!(decode("not-a-pointer").is_err());
+    assert!(decode("note1lrxdcx0796aww8x2g84khwq6awvh0dky05arxzacmr4xlf0m4d8qd6x3t7").is_err());
+    assert!(decode(&text[..text.len()-1]).is_err());
+    println!("packaged nip19 consumer passed");
+}
+'''
+    (consumer / "src/main.rs").write_text(source.replace("FIXTURE", fields))
+    run("cargo", "run", "--offline", "--manifest-path", str(consumer / "Cargo.toml"),
+        "--target-dir", str(scratch / "nip19-consumer-target"))
 
 
 def prepare(version, output):

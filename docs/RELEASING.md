@@ -42,6 +42,11 @@ python3 dev/release.py VERSION --check
 python3 dev/release.py VERSION /absolute/new/output
 ```
 
+The library candidate tests the extracted crate and compiles a fresh default
+consumer. A second fresh consumer enables `nip19` and runs public pointer
+decoding, exact-filter, verified-match and refusal checks against the extracted
+crate. Both consumers use the packaged source.
+
 Clients require Linux x86-64 GNU host. Candidate never tags or publishes.
 
 ## Publish later
