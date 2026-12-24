@@ -1,12 +1,9 @@
 use applecider::{
-  Event, Filter, VerifiedEvent,
-  relay::{ReadRelayFactory, RelayPool},
-  sdk::WebSocketClient,
-  store::EventStore,
+  Event, Filter, VerifiedEvent, relay::ReadRelayFactory, sdk::ReadSession, store::EventStore,
   streams::Capacity,
 };
 use futures_util::StreamExt;
-use std::io::{BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -18,21 +15,12 @@ fn now() -> u64 {
     .as_secs()
 }
 
-fn show(line: &str) -> Result<()> {
-  let mut out = std::io::stdout().lock();
-  writeln!(out, "{line}")?;
-  Ok(out.flush()?)
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
   let url = std::env::args().nth(1).ok_or("supply the fixture URL")?;
   let mut input = Vec::new();
-  std::io::stdin()
-    .lock()
-    .take(65537)
-    .read_until(b'\n', &mut input)?;
-  if input.len() > 65536 {
+  let mut stdin = io::stdin().lock().take(65537);
+  if stdin.read_until(b'\n', &mut input)? > 65536 {
     return Err("cache line exceeds 64 KiB, supply one smaller signed note".into());
   }
   let event: Event = serde_json::from_slice(&input)
@@ -46,87 +34,77 @@ async fn main() -> Result<()> {
     ..Default::default()
   };
   let mut store = EventStore::new();
-  if !store.insert(note, None, now()).stored {
+  if !notes.matches(note.as_event()) {
+    return Err("expected cached note".into());
+  }
+  if !store.insert(note.clone(), None, now()).stored {
     return Err("cached note refused".into());
   }
-  let page = store.timeline(&notes, size);
-  let cached = page
-    .events
-    .first()
-    .ok_or("expected cached note")?
-    .as_event();
-  show(&format!("cached {}", cached.id))?;
-  let (pool, network) = RelayPool::new(ReadRelayFactory::loopback(), Default::default())?;
-  let relay = pool.relay(&url)?;
-  let (client, driver) = WebSocketClient::open(store, size, now);
-  let owner = tokio::spawn(driver);
-  let transport = tokio::spawn(network);
+  let author = &note.as_event().pubkey;
+  let mut out = io::stdout().lock();
+  writeln!(out, "cached {}", note.as_event().id)?;
+  out.flush()?;
+  let factory = ReadRelayFactory::loopback();
+  let (session, relay) = ReadSession::open(factory, &url, store, size, now)?;
+  let client = session.client();
   let read = async {
     let mut live = client.follow(&relay, notes.clone()).await?;
-    while live.report().end.is_none() {
-      live.changed().await?;
-    }
-    if !live.report().is_complete() {
+    if !live.initial().await?.is_complete() {
       return Err("live read stopped before EOSE, keep the cached note".into());
     }
-    // Read the initial batch before starting the refresh. Its newest note
-    // may already differ from the cached one.
-    let mut latest = client.observe(notes, size);
+    let mut latest = client.observe(notes.clone(), size);
     let initial = latest.next().await.ok_or("observation ended")??;
-    let previous = initial
-      .events
-      .first()
-      .ok_or("missing initial note")?
-      .as_event();
-    let profile = Filter {
-      kinds: Some(vec![0]),
-      authors: Some(vec![cached.pubkey.clone()]),
-      limit: Some(1),
-      ..Default::default()
+    let previous = initial.events.first().ok_or("missing initial note")?;
+    let mut show_change = |page: &applecider::store::Timeline| -> io::Result<bool> {
+      let Some(head) = page.events.first() else {
+        return Ok(false);
+      };
+      if head.as_event().id == previous.as_event().id {
+        return Ok(false);
+      }
+      writeln!(out, "live {}", head.as_event().id)?;
+      out.flush()?;
+      Ok(true)
     };
-    let refresh = client.refresh(&relay, profile, Duration::from_secs(1));
+    let refresh = client.refresh_profile(&relay, author, Duration::from_secs(1));
     tokio::pin!(refresh);
-    let mut shown = false;
     let report = loop {
       tokio::select! {
-        page = latest.next(), if !shown => {
-          let page = page.ok_or("observation ended")??;
-          if let Some(first) = page.events.first()
-            && first.as_event().id != previous.id
-          {
-            show(&format!("live {}", first.as_event().id))?;
-            shown = true;
-          }
+        result = &mut refresh => {
+          // A fast refresh can win before the next snapshot reaches this task.
+          show_change(&client.timeline(&notes, size).await?)?;
+          break result;
         }
-        result = &mut refresh => break result?,
+        page = latest.next() => {
+          if show_change(&page.ok_or("observation ended")??)? { break refresh.await; }
+        }
       }
     };
-    show("history unresolved")?;
-    if report.is_timeout() {
-      return Err("profile refresh timed out, keep the current feed".into());
-    }
-    for r in [live.report(), report] {
-      if !r.is_complete()
-        || r.invalid + r.undecodable + r.unmatched + r.dropped + r.future_dated > 0
-      {
-        return Err("incomplete response, keep the current feed".into());
-      }
-    }
-    Ok::<(), Box<dyn std::error::Error>>(())
+    Ok::<_, Box<dyn std::error::Error>>((live, report))
   };
   let result = tokio::time::timeout(Duration::from_secs(3), read).await;
-  client.shutdown();
-  pool.shutdown();
-  let (stopped, drained) = tokio::join!(owner, transport);
-  if stopped.is_err() {
-    eprintln!("store driver failed during shutdown");
-  }
-  if !matches!(drained, Ok(Ok(_))) {
-    eprintln!("relay driver failed during shutdown");
-  }
-  result
+  let end = session.shutdown().await;
+  let stopped = end.shutdown.inspect_err(|e| eprintln!("{e}"));
+  let (live, report) = result
     .map_err(|_| "feed deadline expired, history unresolved, keep the last verified view")??;
-  stopped?;
-  drained??;
-  Ok(())
+  let clean = live.report().is_clean();
+  if !clean {
+    eprintln!("live read incomplete, keep the current feed");
+  }
+  let report = report?;
+  if let Some(store) = end.store
+    && let Some(slot) = store.profile(author)
+    && let Some(content) = slot.content().transpose()?
+    && let Some(name) = content.name()
+  {
+    writeln!(out, "profile {name:?}")?;
+  }
+  writeln!(out, "history unresolved")?;
+  if report.is_timeout() {
+    return Err("profile refresh timed out, keep the current feed".into());
+  }
+  if !clean || !report.is_clean() {
+    return Err("incomplete response, keep the current feed".into());
+  }
+  stopped.map_err(Into::into)
 }

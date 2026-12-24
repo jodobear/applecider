@@ -115,6 +115,7 @@ async fn cancelling_refresh_leaves_live_sibling_running_after_eose() {
     end.shutdown.unwrap();
     assert_eq!(seen_on(&end.store.unwrap(), HIGH_42), [R1]);
     assert_eq!(live.changed().await, Err(ReadError::Ended));
+    assert!(live.initial().await.unwrap().is_clean());
   })
   .await;
 }
@@ -215,7 +216,7 @@ async fn dropping_pending_shutdown_aborts_the_stalled_pool_driver() {
     let (factory, mut peer, mut finish) = fixture();
     let size = Capacity::new(1).unwrap();
     let (session, relay) = ReadSession::open(factory, R1, EventStore::new(), size, || NOW).unwrap();
-    let _live = session
+    let mut live = session
       .client()
       .follow(&relay, alice_profiles())
       .await
@@ -227,6 +228,7 @@ async fn dropping_pending_shutdown_aborts_the_stalled_pool_driver() {
     assert!(!finish.is_closed());
     drop(shutdown);
     finish.closed().await;
+    assert!(matches!(live.initial().await, Err(ReadError::Ended)));
   })
   .await;
 }

@@ -2,6 +2,8 @@
 //!
 //! All readers share retained events. Use one client per data-sharing policy.
 //! Choose a relay factory and use [`ReadSession`] to run both drivers on Tokio.
+//! For local fixtures, [`ReadRelayFactory::loopback`](crate::relay::ReadRelayFactory::loopback)
+//! restricts connections to numeric loopback addresses and disables publication.
 //! For manual control use [`Client::open`] and [`RelayPool::new`](crate::relay::RelayPool::new).
 //! On success or error, shut down and await both drivers.
 //! No automatic routing or retries.
@@ -139,7 +141,8 @@ impl<E: Clone> Live<E> {
 
   /// Wait for EOSE or a terminal failure, keeping the live subscription.
   /// A relay can stay silent indefinitely. Set a deadline in the caller.
-  /// Reports coalesce, so a later failure can supersede EOSE.
+  /// Reports coalesce, so a later failure can supersede EOSE. The last
+  /// report remains available after shutdown. EOSE does not prove liveness.
   pub async fn initial(&mut self) -> Result<RelayFetch<E>, ReadError> {
     self
       .0

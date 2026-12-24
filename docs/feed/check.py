@@ -54,8 +54,10 @@ def live_run(url, data, mode):
                 raise RuntimeError("wrong live note during refresh")
             out, err = child.communicate(timeout=4)
             if mode == "profile":
-                if child.returncode or err or out != b'profile "alice-x"\nhistory unresolved\n':
+                if out != b'profile "alice-x"\nhistory unresolved\n':
                     raise RuntimeError("profile did not update on the live feed")
+                if child.returncode or err:
+                    raise RuntimeError("live feed failed during a successful refresh")
                 return
             if mode == "closed" and b"live read incomplete" not in err:
                 raise RuntimeError("profile timeout hid the live failure")

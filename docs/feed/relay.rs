@@ -102,8 +102,18 @@ async fn serve(
         ))
         .await?;
     }
-    // Otherwise leave the refresh pending until the caller's own deadline.
-    socket.next().await.transpose()?;
+    // A profile CLOSE must not disconnect the live subscription.
+    while let Some(frame) = socket.next().await {
+      let frame = frame?;
+      if frame.is_close() {
+        socket.flush().await?;
+        break;
+      }
+      let close: Value = serde_json::from_str(frame.to_text()?)?;
+      if close != json!(["CLOSE", profile[1]]) && close != json!(["CLOSE", req[1]]) {
+        return Err("unexpected request after profile refresh".into());
+      }
+    }
     return Ok(());
   }
   if mode == Some("forged") {
