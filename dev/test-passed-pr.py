@@ -8,6 +8,7 @@ import unittest
 from shared.passed_pr import decide
 from shared.test_scope import Guidance
 from shared.test_passed_pr import BASE, JOBS, MERGE, PassedPr, receipt
+from test_export_shared import ExportShared
 
 DEV = Path(__file__).resolve().parent
 POLICY = runpy.run_path(str(DEV / "passed-pr"))
