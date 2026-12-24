@@ -24,6 +24,10 @@ Use [CONTRIBUTING.md](CONTRIBUTING.md) for issue/PR scope, checks, review. Use [
 
 Return result, evidence, material uncertainty. For local-only tasks, report actionable follow-ups without remote changes. Create/update issues or PRs, push, merge, publish only when authorized.
 
+Apply [cross-project coordination](CONTRIBUTING.md#cross-project-coordination)
+for task-related reports, comments, links and PRs across Applecider, Kili,
+Pipsqueak and Komori. Task authorization includes that coordination within scope.
+
 ## Parallel development
 
 - Use [owned temporary work](docs/AGENT_WORK.md) for new disposable builds and worktrees. Each task cleans only runs and disposable paths it created. Coordinate overlapping paths without transferring cleanup authority. Finish owned runs before handoff; report retained work and cleanup failures. Required evidence belongs outside disposable scratch.
