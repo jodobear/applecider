@@ -80,21 +80,23 @@ async fn main() -> Result<()> {
         }
       }
     };
-    Ok::<_, Box<dyn std::error::Error>>((live, report))
+    Ok::<_, Box<dyn std::error::Error>>((live.report().is_clean(), report))
   };
   let result = tokio::time::timeout(Duration::from_secs(3), read).await;
   let end = session.shutdown().await;
   let stopped = end.shutdown.inspect_err(|e| eprintln!("{e}"));
-  let (live, report) = result
+  let (clean, report) = result
     .map_err(|_| "feed deadline expired, history unresolved, keep the last verified view")??;
-  let clean = live.report().is_clean();
   if !clean {
     eprintln!("live read incomplete, keep the current feed");
   }
   let report = report?;
-  if let Some(store) = end.store
-    && let Some(slot) = store.profile(author)
-    && let Some(content) = slot.content().transpose()?
+  let profile = end
+    .store
+    .and_then(|store| store.profile(author)?.content())
+    .transpose()
+    .inspect_err(|_| eprintln!("unreadable profile"));
+  if let Ok(Some(content)) = &profile
     && let Some(name) = content.name()
   {
     writeln!(out, "profile {name:?}")?;
@@ -103,7 +105,7 @@ async fn main() -> Result<()> {
   if report.is_timeout() {
     return Err("profile refresh timed out, keep the current feed".into());
   }
-  if !clean || !report.is_clean() {
+  if !clean || !report.is_clean() || profile.is_err() {
     return Err("incomplete response, keep the current feed".into());
   }
   stopped.map_err(Into::into)

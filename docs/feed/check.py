@@ -61,6 +61,8 @@ def live_run(url, data, mode):
                 return
             if mode == "closed" and b"live read incomplete" not in err:
                 raise RuntimeError("profile timeout hid the live failure")
+            if mode == "broken" and b"unreadable profile" not in err:
+                raise RuntimeError("unreadable metadata went unreported")
             if (child.returncode != 1 or out != b"history unresolved\n"
                     or b"profile refresh timed out" not in err):
                 raise RuntimeError("missing profile timeout or history gap")
@@ -78,7 +80,7 @@ def check(mode, data=None):
             url = line(peer.stdout, time.monotonic() + 4)
             if not url.startswith("ws://127.0.0.1:"):
                 raise RuntimeError("fixture did not supply its loopback URL")
-            if mode in ("live", "initial", "silent", "profile", "closed"):
+            if mode in ("live", "initial", "silent", "profile", "closed", "broken"):
                 live_run(url, data, mode)
             else:
                 run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
@@ -128,5 +130,6 @@ if __name__ == "__main__":
     check("initial", cache)
     check("silent", cache)
     check("closed", cache)
-    check("profile", (json.dumps(AUTHOR["NOTE_60"]) + "\n").encode())
+    for mode in ("profile", "broken"):
+        check(mode, (json.dumps(AUTHOR["NOTE_60"]) + "\n").encode())
     print("Finite, live, profile, interruption and cache refusal checks passed")
