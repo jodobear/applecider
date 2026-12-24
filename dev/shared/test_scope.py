@@ -240,6 +240,22 @@ class Guidance(unittest.TestCase):
         self.assertTrue(plain("Read this.", text))
         self.assertTrue(plain(text, "Read this."))
 
+    def test_punctuation_and_markdown_do_not_hide_commands(self):
+        for text in ("ls . AGENTS.md CONTRIBUTING.md", "ls AGENTS.md CONTRIBUTING.md LICENSE;",
+                     "ls .", "ls src;", "ls README.md && pwd", "ls src .; pwd",
+                     "First line,\nrg and LICENSE src\nthen more prose.",
+                     "First line,\nrg and PR src\nthen more prose.",
+                     "[ls](CONTRIBUTING.md) AGENTS.md CONTRIBUTING.md LICENSE",
+                     "**ls AGENTS.md CONTRIBUTING.md LICENSE**", "*ls* AGENTS.md",
+                     "__ls__ AGENTS.md", "_ls AGENTS.md_", "- **ls** AGENTS.md",
+                     "## ls AGENTS.md", "1. [ls](CONTRIBUTING.md) AGENTS.md", "./tool one two",
+                     "[**ls**](CONTRIBUTING.md) AGENTS.md", "ls [src](CONTRIBUTING.md)"):
+            for old, new in (("Read this.", text), (text, "Read this.")):
+                with self.subTest(old=old, new=new):
+                    self.assertFalse(plain(old, new))
+
+        self.assertTrue(plain("Read this.", "Record results; skip routine mirrors."))
+
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
                      "Run `unknown command`.", "cargo test", "$ do-something", "do-new --help",
