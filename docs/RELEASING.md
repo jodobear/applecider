@@ -4,6 +4,33 @@ Library + SDK share version; clients version independently. Keep exact SDK pin a
 
 ## Candidate
 
+### Readiness review
+
+Before selecting a candidate commit, record the following in the release PR.
+
+- Name the shipped scope and exact commits. Work available only on local
+  branches is excluded until separately reviewed and merged. Update release
+  notes to describe the selected tree, migrations and known limitations.
+- Check package name, repository URL, README commands and artifact names against
+  the current repository. The former Timeline client is now
+  [Pipsqueak](https://github.com/jodobear/pipsqueak). Clients choose their own
+  versions and retain exact SDK pins.
+- Record successful CI and affected downstream checks for the candidate tree.
+  Preserve intermittent failures and their limits when a retry passes. Decide
+  whether each unresolved failure blocks the advertised release behavior.
+- Build the candidate from a clean checkout. Check archive contents, source
+  identity and checksums. Exercise the packaged crate through a fresh consumer
+  and run client smoke checks using the extracted executable.
+- Verify publishing ownership, environment protection and required configuration
+  before publication. Record unavailable checks as pending. A successful
+  candidate build does not establish that publishing is configured.
+
+The release PR should link the successful candidate run and record its commit,
+version, artifact checks and remaining limitations. Refresh the candidate after
+any change to that commit. Tagging and publication follow the approval below.
+
+### Build candidate
+
 1. Release PR updates manifest/lockfile; adds `## [VERSION]` to CHANGELOG.md. Note migrations, Rust/target requirements, limits. Versions: `X.Y.Z`, optional `-alpha.N`, `-beta.N`, `-rc.N`.
 2. Pass [checks/review](../CONTRIBUTING.md#checks) and affected [downstream replays](TESTING.md#downstream-replay).
 3. Run **Release candidate** on reviewed commit, VERSION without `v`. Metadata validation precedes CI/build. Inspect artifacts, `release.json`, `SHA256SUMS`. Retention: 30 days.
