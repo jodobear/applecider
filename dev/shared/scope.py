@@ -139,6 +139,11 @@ def plain(old, new):
                 if heading[1] not in HEADINGS:
                     return False
                 continue
+            # Shell quotes can surround or split an executable name. Allow
+            # only one possessive apostrophe per line, before stripping links.
+            if ('"' in line or line.count("'") > 1
+                    or ("'" in line and not re.search(r"[A-Za-z]'s ", line))):
+                return False
             # Leave titled links intact so their brackets require full checks.
             text = SIMPLE_LINK.sub(r"\1", line).strip()
             # A familiar verb alone does not establish a sentence. Require
