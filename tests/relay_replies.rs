@@ -33,6 +33,8 @@ const LIMIT: Duration = Duration::from_secs(2);
 
 #[path = "relay_replies/backfill.rs"]
 mod backfill;
+#[path = "relay_replies/bounded.rs"]
+mod bounded;
 #[path = "relay_replies/decoder.rs"]
 mod decoder;
 
@@ -84,6 +86,10 @@ struct Script {
 
 #[derive(Clone, Copy, Debug)]
 enum Reply {
+  Candidates {
+    objects: fn() -> Vec<String>,
+    eose: bool,
+  },
   EventBytes,
   Eose,
   EventToSiblingOnClose,
@@ -169,6 +175,17 @@ impl Sink<SocketFrame> for Peer {
     }
     let reply = match message[0].as_str().unwrap() {
       "REQ" => match self.kind {
+        Reply::Candidates { objects, eose } => {
+          let id = &message[1];
+          for object in objects() {
+            let raw = format!(r#"["EVENT",{id},  {object} ]"#);
+            self.replies.push_back(SocketFrame::Text(raw));
+          }
+          if !eose {
+            return Ok(());
+          }
+          json!(["EOSE", id])
+        }
         Reply::EventBytes => {
           let id = &message[1];
           let old: Value = serde_json::from_str(fixtures::OLD_41).unwrap();

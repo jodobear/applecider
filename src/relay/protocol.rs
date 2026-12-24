@@ -10,7 +10,7 @@ use crate::transport::connection::{
 };
 use async_stream::stream;
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, Either};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 #[cfg(test)]
 use serde_json::{Value, json};
@@ -263,15 +263,33 @@ impl RequestEvent {
   }
 }
 
-trait ReqOutput: Send + 'static {
+pub(super) type MeasuredReply = (RequestEvent, Option<usize>);
+
+pub(super) trait ReqOutput: Send + 'static {
+  const MEASURE: bool = false;
   const MODE: ReqMode;
-  fn from_reply(reply: RequestEvent) -> Self;
+  fn from_reply(reply: RequestEvent, bytes: Option<usize>) -> Self;
+}
+
+impl ReqOutput for MeasuredReply {
+  const MODE: ReqMode = ReqMode::Request;
+  const MEASURE: bool = true;
+
+  fn from_reply(reply: RequestEvent, bytes: Option<usize>) -> Self {
+    // Correlation already checked the envelope and object shape. Even a
+    // broken event retains its original JSON in the decode error.
+    let bytes = match &reply {
+      RequestEvent::UndecodableEvent(error) => super::wire::event_bytes(&error.raw),
+      _ => bytes,
+    };
+    (reply, bytes)
+  }
 }
 
 impl ReqOutput for RequestEvent {
   const MODE: ReqMode = ReqMode::Request;
 
-  fn from_reply(reply: RequestEvent) -> Self {
+  fn from_reply(reply: RequestEvent, _: Option<usize>) -> Self {
     reply
   }
 }
@@ -279,7 +297,7 @@ impl ReqOutput for RequestEvent {
 impl ReqOutput for SubscriptionEvent {
   const MODE: ReqMode = ReqMode::Subscribe;
 
-  fn from_reply(reply: RequestEvent) -> Self {
+  fn from_reply(reply: RequestEvent, _: Option<usize>) -> Self {
     reply.into_subscription()
   }
 }
@@ -621,6 +639,17 @@ pub trait TypedRelaySocket: Clone + Send + Sync + 'static {
   /// Register its receiver before returning. Subsequent writes may produce
   /// replies before the view is first polled.
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>>;
+
+  /// Registers one reply view as in [`Self::relay_events`]. Supply the
+  /// original UTF-8 object length for EVENT messages when available, using
+  /// [`decode_relay_message_with_event_bytes`] counting rules. Return `None`
+  /// for other items or unknown lengths. Never estimate by re-encoding.
+  fn relay_events_with_event_bytes(
+    &self,
+  ) -> BoxStream<(RelayEvent<Self::ParentEvent>, Option<usize>)> {
+    Box::pin(self.relay_events().map(|event| (event, None)))
+  }
+
   /// Starts a subscription or finite request under an explicit operation ID.
   /// Carry the unarmed cleanup through admission. Arm before the request can
   /// reach the backend; retain it through acknowledgement and return it on
@@ -706,6 +735,12 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
     Box::pin(replies.map(|(reply, _)| reply))
   }
 
+  fn relay_events_with_event_bytes(
+    &self,
+  ) -> BoxStream<(RelayEvent<Self::ParentEvent>, Option<usize>)> {
+    Nip01Codec::relay_events_with_event_bytes(self)
+  }
+
   fn send_req(
     &self,
     id: String,
@@ -760,6 +795,14 @@ impl<S: RawRelaySocket> TypedRelaySocket for Nip01Codec<S> {
   }
 }
 
+fn multiplex_reply<P>(event: RelayEvent<P>) -> RelayEvent<MultiplexParent<P>> {
+  match event {
+    RelayEvent::Message(message) => RelayEvent::Message(message),
+    RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
+    RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
+  }
+}
+
 impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   type ParentEvent = MultiplexParent<S::ParentEvent>;
 
@@ -768,11 +811,18 @@ impl<S: TypedRelaySocket> TypedRelaySocket for Multiplex<S> {
   }
 
   fn relay_events(&self) -> BoxStream<RelayEvent<Self::ParentEvent>> {
-    Box::pin(self.inner().relay_events().map(|event| match event {
-      RelayEvent::Message(message) => RelayEvent::Message(message),
-      RelayEvent::Parent(parent) => RelayEvent::Parent(MultiplexParent::Inner(parent)),
-      RelayEvent::DecodeError(error) => RelayEvent::DecodeError(error),
-    }))
+    Box::pin(self.inner().relay_events().map(multiplex_reply))
+  }
+
+  fn relay_events_with_event_bytes(
+    &self,
+  ) -> BoxStream<(RelayEvent<Self::ParentEvent>, Option<usize>)> {
+    Box::pin(
+      self
+        .inner()
+        .relay_events_with_event_bytes()
+        .map(|(event, bytes)| (multiplex_reply(event), bytes)),
+    )
   }
 
   fn send_req(
@@ -989,6 +1039,14 @@ impl<S: TypedRelaySocket> Relay<S> {
     filters: Vec<Filter>,
     timeout: Duration,
   ) -> OperationSpec<RequestEvent, RelayOperationError<S::ParentEvent>, ()> {
+    self.finite_request(filters, timeout)
+  }
+
+  pub(super) fn finite_request<T: ReqOutput>(
+    &self,
+    filters: Vec<Filter>,
+    timeout: Duration,
+  ) -> OperationSpec<T, RelayOperationError<S::ParentEvent>, ()> {
     assert!(!timeout.is_zero(), "request timeout must be non-zero");
     self
       .request_attempt(filters)
@@ -1025,7 +1083,11 @@ impl<S: TypedRelaySocket> Relay<S> {
       );
       let socket = socket.operation_socket();
       // A backend can reply synchronously inside send_req.
-      let mut events = socket.relay_events();
+      let mut events = if T::MEASURE {
+        Either::Left(socket.relay_events_with_event_bytes())
+      } else {
+        Either::Right(socket.relay_events().map(|event| (event, None)))
+      };
       let cleanup = request_cleanup(socket.clone(), operation_id.clone());
       let filters = filters.clone();
       let steps = stream! {
@@ -1043,7 +1105,7 @@ impl<S: TypedRelaySocket> Relay<S> {
         };
 
         let last = loop {
-          let Some(incoming) = events.next().await else {
+          let Some((incoming, bytes)) = events.next().await else {
             if T::MODE == ReqMode::Request {
               cleanup.attempt();
             }
@@ -1082,10 +1144,10 @@ impl<S: TypedRelaySocket> Relay<S> {
             }
             RelayEvent::DecodeError(_) | RelayEvent::Message(_) => continue,
           };
-          yield Step::More(Ok(T::from_reply(reply)));
+          yield Step::More(Ok(T::from_reply(reply, bytes)));
         };
         // Last drops the armed guard on lag or live exhaustion before delivery.
-        yield Step::Last(last.map(T::from_reply));
+        yield Step::Last(last.map(|reply| T::from_reply(reply, None)));
       };
       Ok(((), Box::pin(steps)))
     })
@@ -2168,6 +2230,44 @@ mod tests {
     assert!(close_ids.contains(&ids[0]));
     assert!(close_ids.contains(&ids[1]));
     assert_eq!(socket.shutdown_calls.load(Ordering::Relaxed), 0);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn measured_request_uses_one_view_and_preserves_unknown_size() {
+    let (socket, events) = finite_socket();
+    let mut request = Relay::new(Multiplex::new(socket.clone()))
+      .finite_request::<MeasuredReply>(vec![Filter::default()], Duration::from_secs(1))
+      .activate();
+    activate_until_pending(&mut request).await;
+    assert_eq!(socket.view_calls.load(Ordering::Relaxed), 1);
+    let id = socket.sends.lock().unwrap()[0].clone();
+    let broken = r#"{"content":"\ud800","extra":"é"}"#;
+    for target in ["other", &id] {
+      let raw = format!(r#"["EVENT","{target}", {broken} ]"#);
+      let error = decode_relay_message(&raw).unwrap_err();
+      events.try_send(RelayEvent::DecodeError(error)).unwrap();
+    }
+    events
+      .try_send(RelayEvent::Message(RelayMessage::Event {
+        id: id.clone(),
+        event: event("unknown"),
+      }))
+      .unwrap();
+    events
+      .try_send(RelayEvent::Message(RelayMessage::Eose { id: id.clone() }))
+      .unwrap();
+    assert!(matches!(request.next().await,
+      Some(Ok((RequestEvent::UndecodableEvent(_), Some(n)))) if n == broken.len()));
+    assert!(matches!(
+      request.next().await,
+      Some(Ok((RequestEvent::Event(_), None)))
+    ));
+    assert!(matches!(
+      request.next().await,
+      Some(Ok((RequestEvent::Eose, None)))
+    ));
+    assert!(events.is_closed());
+    assert_eq!(*socket.close_ids.lock().unwrap(), [id]);
   }
 
   #[tokio::test]

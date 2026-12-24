@@ -489,3 +489,43 @@ fn bench_relay_frames() {
   );
   assert_eq!(store.revision(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn bounded_fetch_refuses_unknown_event_size_before_ingestion() {
+  use applecider::client::{FetchLimits, FetchStop, fetch_bounded_into};
+  let url = "wss://r1.example/";
+  let script = Script {
+    undecodable: 1,
+    events: vec![event(OLD_41)],
+    silent: false,
+  };
+  let scripts = HashMap::from([(url.to_owned(), script)]);
+  let (pool, _driver) = RelayPool::new(ScriptedFactory(scripts), PoolConfig::default()).unwrap();
+  let relay = pool.relay(url).unwrap();
+  let limits = FetchLimits {
+    candidates_per_relay: 2,
+    total_candidates: 2,
+    total_event_bytes: 1000,
+  };
+  let mut store = EventStore::new();
+  let result = fetch_bounded_into(
+    &mut store,
+    &[relay.clone(), relay],
+    &[Filter::default()],
+    limits,
+    Duration::from_secs(1),
+    NOW,
+    pending(),
+  )
+  .await;
+  assert_eq!(result.reports[1].stop, Some(FetchStop::DuplicateRelay));
+  let first = &result.reports[0];
+  assert_eq!(first.stop, Some(FetchStop::MissingEventBytes));
+  assert_eq!(first.report.undecodable, 1);
+  assert!(first.report.end.is_none());
+  assert_eq!(
+    (result.candidates, result.event_bytes),
+    (1, lone_surrogate_note().len())
+  );
+  assert_eq!(store.revision(), 0);
+}
