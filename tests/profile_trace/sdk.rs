@@ -1,3 +1,6 @@
+#[path = "sdk/import.rs"]
+mod import;
+
 use super::*;
 use applecider::sdk::{Client, ReadError};
 use applecider::streams::Capacity;
