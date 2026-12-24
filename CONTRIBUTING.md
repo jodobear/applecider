@@ -27,9 +27,10 @@ repositories. Continue that coordination without requesting permission again.
 Keep the work within the authorized outcome and use each repository's existing
 owner for delivery and overlapping changes.
 
-- Search existing issues and PRs first. Keep one owning issue in the repository
-  that owns the fix. Open a second linked issue only for a distinct action in
-  another project. Skip duplicate reports and routine status mirrors.
+- Search existing issues and PRs first. When an issue is needed, keep one owning
+  issue in the repository that owns the fix. Open a second linked issue only for
+  a distinct action in another project. Skip duplicate reports and routine status
+  mirrors. Small self-contained changes can still go straight to a PR.
 - Include the smallest reproducer, exact revisions, expected and observed
   behavior, cleanup and the blocked caller. Link the fixing PR. Return consumer
   verification results to the owning issue or PR and close only after its
