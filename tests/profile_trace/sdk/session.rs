@@ -116,6 +116,7 @@ async fn cancelling_refresh_leaves_live_sibling_running_after_eose() {
     assert_eq!(seen_on(&end.store.unwrap(), HIGH_42), [R1]);
     assert_eq!(live.changed().await, Err(ReadError::Ended));
     assert!(live.initial().await.unwrap().is_clean());
+    assert_eq!(live.eose_revision(), Some(0));
   })
   .await;
 }
@@ -196,6 +197,7 @@ async fn profile_refresh_updates_two_local_views_while_the_feed_remains_open() {
     peer.sub = feed;
     peer.send(event(BROKEN_43));
     assert_eq!(current_id(&second.next().await.unwrap()), id(BROKEN_43));
+    peer.eose();
     peer.close("blocked");
     while live.report().is_complete() {
       live.changed().await.unwrap();
@@ -204,6 +206,7 @@ async fn profile_refresh_updates_two_local_views_while_the_feed_remains_open() {
       live.initial().await.unwrap().end,
       Some(FetchEnd::Closed { .. })
     ));
+    assert_eq!(live.eose_revision(), Some(1));
     finish.send(Ok(())).unwrap();
     session.shutdown().await.shutdown.unwrap();
   })

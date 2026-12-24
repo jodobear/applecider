@@ -2,7 +2,7 @@ use applecider::{
   Event, Filter, VerifiedEvent, relay::ReadRelayFactory, sdk::ReadSession, store::EventStore,
   streams::Capacity,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use std::io::{self, BufRead, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -48,49 +48,50 @@ async fn main() -> Result<()> {
   let (session, relay) = ReadSession::open(factory, &url, store, size, now)?;
   let client = session.client();
   let read = async {
+    let mut inserts = client.watch_inserts().await?;
     let mut live = client.follow(&relay, notes.clone()).await?;
     if !live.initial().await?.is_complete() {
-      return Err("live read stopped before EOSE, keep the cached note".into());
+      return Err("live feed stopped, keep the cached note".into());
     }
-    let mut latest = client.observe(notes.clone(), size);
-    let initial = latest.next().await.ok_or("observation ended")??;
-    let previous = initial.events.first().ok_or("missing initial note")?;
-    let mut show_change = |page: &applecider::store::Timeline| -> io::Result<bool> {
-      let Some(head) = page.events.first() else {
-        return Ok(false);
+    let boundary = live.eose_revision().ok_or("missing EOSE revision")?;
+    let refresh = client
+      .refresh_profile(&relay, author, Duration::from_secs(1))
+      .map(move |report| (live.report().is_clean(), report))
+      .shared();
+    let (clean, report) = loop {
+      let change = tokio::select! {
+        biased;
+        // Both writers have stopped. Drain the bounded queue without
+        // mistaking a cooperative yield for an empty queue.
+        result = refresh.clone() => match tokio::task::unconstrained(inserts.next()).now_or_never() {
+          Some(change) => change,
+          None => break result,
+        },
+        change = inserts.next() => change,
       };
-      if head.as_event().id == previous.as_event().id {
-        return Ok(false);
+      let change = change.ok_or("insert stream ended")??;
+      if change.revision <= boundary {
+        continue;
       }
-      writeln!(out, "live {}", head.as_event().id)?;
-      out.flush()?;
-      Ok(true)
-    };
-    let refresh = client.refresh_profile(&relay, author, Duration::from_secs(1));
-    tokio::pin!(refresh);
-    let report = loop {
-      tokio::select! {
-        result = &mut refresh => {
-          // A fast refresh can win before the next snapshot reaches this task.
-          show_change(&client.timeline(&notes, size).await?)?;
-          break result;
-        }
-        page = latest.next() => {
-          if show_change(&page.ok_or("observation ended")??)? { break refresh.await; }
-        }
+      let page = client.timeline(&notes, size).await?;
+      if let Some(head) = page.events.first()
+        && head.as_event().id == change.id
+      {
+        writeln!(out, "live {}", change.id)?;
+        out.flush()?;
+        break refresh.await;
       }
     };
-    Ok::<_, Box<dyn std::error::Error>>((live.report().is_clean(), report))
+    if !clean {
+      eprintln!("live read incomplete, keep the current feed");
+    }
+    Result::Ok((clean, report?))
   };
   let result = tokio::time::timeout(Duration::from_secs(3), read).await;
   let end = session.shutdown().await;
   let stopped = end.shutdown.inspect_err(|e| eprintln!("{e}"));
   let (clean, report) = result
     .map_err(|_| "feed deadline expired, history unresolved, keep the last verified view")??;
-  if !clean {
-    eprintln!("live read incomplete, keep the current feed");
-  }
-  let report = report?;
   let profile = end
     .store
     .and_then(|store| store.profile(author)?.content())

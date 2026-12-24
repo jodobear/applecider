@@ -41,6 +41,12 @@ def live_run(url, data, mode):
             deadline = start + 0.8
             if line(child.stdout, deadline) != "cached " + json.loads(data)["id"]:
                 raise RuntimeError("wrong cached note")
+            if mode == "refused":
+                out, err = child.communicate(timeout=4)
+                expected = b'Error: "live feed stopped, keep the cached note"\n'
+                if child.returncode != 1 or out or err != expected:
+                    raise RuntimeError("wrong result after refused subscription")
+                return
             if mode == "silent":
                 # Keep stdin open through the three-second feed deadline.
                 child.wait(timeout=start + 4 - time.monotonic())
@@ -80,7 +86,7 @@ def check(mode, data=None):
             url = line(peer.stdout, time.monotonic() + 4)
             if not url.startswith("ws://127.0.0.1:"):
                 raise RuntimeError("fixture did not supply its loopback URL")
-            if mode in ("live", "initial", "silent", "profile", "closed", "broken"):
+            if data is not None:
                 live_run(url, data, mode)
             else:
                 run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
@@ -128,7 +134,9 @@ if __name__ == "__main__":
     check("partial")
     check("live", cache)
     check("initial", cache)
+    check("immediate", cache)
     check("silent", cache)
+    check("refused", cache)
     check("closed", cache)
     for mode in ("profile", "broken"):
         check(mode, (json.dumps(AUTHOR["NOTE_60"]) + "\n").encode())

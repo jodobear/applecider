@@ -132,12 +132,24 @@ pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
 struct ReadStatus<E> {
   fetch: BoundedRelayFetch<E>,
   oldest: Option<u64>,
+  eose_revision: Option<u64>,
 }
 
 impl<E: Clone> Live<E> {
   /// Latest counts and relay outcome. EOSE leaves a live request open.
   pub fn report(&self) -> RelayFetch<E> {
     self.0.borrow().fetch.report.clone()
+  }
+
+  /// Store revision when the driver processed this request's first EOSE.
+  /// Returns `None` until then. Later events, repeated EOSE, failure and
+  /// shutdown leave it unchanged.
+  ///
+  /// Register [ordered inserts](Client::watch_inserts) before [following](Client::follow).
+  /// Inserts with higher revisions came after EOSE, even if they arrived
+  /// before [`Self::initial`] returned. Revisions include other reads too.
+  pub fn eose_revision(&self) -> Option<u64> {
+    self.0.borrow().eose_revision
   }
 
   /// Wait for EOSE or a terminal failure, keeping the live subscription.
@@ -480,6 +492,7 @@ where
         return Ok(ReadStatus {
           fetch,
           oldest: None,
+          eose_revision: None,
         });
       }
       let op = relay.measured_request(filters, timeout);
@@ -523,6 +536,7 @@ where
     let (status, rx) = watch::channel(ReadStatus {
       fetch,
       oldest: None,
+      eose_revision: None,
     });
     let read = Active {
       status: Arc::new(status),
@@ -593,6 +607,7 @@ impl<E> Active<E> {
         }
       }
       Ok(SubscriptionEvent::Eose) => {
+        status.eose_revision.get_or_insert(store.revision());
         report.end = Some(FetchEnd::Eose);
         keep = self.mode == ReqMode::Subscribe;
       }
