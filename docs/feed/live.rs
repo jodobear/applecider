@@ -50,10 +50,10 @@ async fn main() -> Result<()> {
   let read = async {
     let mut inserts = client.watch_inserts().await?;
     let mut live = client.follow(&relay, notes.clone()).await?;
-    live.initial().await?;
-    let boundary = live
-      .eose_revision()
-      .ok_or("live read stopped before EOSE, keep the cached note")?;
+    if !live.initial().await?.is_complete() {
+      return Err("live feed stopped, keep the cached note".into());
+    }
+    let boundary = live.eose_revision().ok_or("missing EOSE revision")?;
     let refresh = client
       .refresh_profile(&relay, author, Duration::from_secs(1))
       .map(move |report| (live.report().is_clean(), report))

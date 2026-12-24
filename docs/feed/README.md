@@ -90,6 +90,7 @@ The caller registers `watch_inserts` before `follow`. Then `live.eose_revision()
 |---|---|
 | `initial` | The first batch changes the cached row. Only the next arrival prints as `live` |
 | `immediate` | Same output as `initial`. The peer sends the next note with EOSE before reading the profile request |
+| `refused` | The relay refuses the subscription. The reader keeps the cached note and skips the profile request |
 | `closed` | The live subscription closes while the profile request stalls. Both failures appear on stderr |
 | `broken` | With `NOTE_60` as input, the profile signature verifies but the metadata is unreadable. The reader also reports the timeout and history gap |
 | `profile` | With `NOTE_60` from `examples/events.json` as input, the feed advances and prints `profile "alice-x"` from the refreshed store |

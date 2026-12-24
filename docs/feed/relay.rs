@@ -43,8 +43,19 @@ async fn serve(
       ))
       .await?;
   }
-  if matches!(mode, Some("silent" | "partial")) {
-    let frame = socket.next().await.ok_or("missing notes CLOSE")??;
+  if mode == Some("refused") {
+    socket
+      .send(Message::text(
+        json!(["CLOSED", req[1], "blocked: fixture"]).to_string(),
+      ))
+      .await?;
+  }
+  if matches!(mode, Some("silent" | "partial" | "refused")) {
+    let frame = socket.next().await.transpose()?;
+    if mode == Some("refused") && frame.as_ref().is_none_or(Message::is_close) {
+      return Ok(());
+    }
+    let frame = frame.ok_or("missing notes CLOSE")?;
     let close: Value = serde_json::from_str(frame.to_text()?)?;
     if close != json!(["CLOSE", req[1]]) {
       return Err("expected only the notes CLOSE before EOSE".into());
