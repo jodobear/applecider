@@ -10,6 +10,31 @@ SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 
+# Reviewed openings for guidance. Neither capitalization nor punctuation
+# distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
+SENTENCE_STARTS = {
+    "A", "An", "Applecider", "Authorization", "Authorized", "Check", "First", "Follow",
+    "Include", "Keep", "One", "Preserve", "Read", "Record", "Resolve", "Review", "Skip",
+    "Tags", "The", "Third-party", "This", "Try", "Two", "When",
+}
+# These first words also name commands. Only accept the reviewed phrases.
+SENTENCE_PHRASES = (
+    "Apply cross-project ", "For an ", "Inspect outgoing ", "Link the ",
+    "Push scoped ", "Search existing ", "Use one ", "Verify changes ", "Verify the ",
+)
+# Match whole headings, never a heading prefix followed by arbitrary arguments.
+HEADINGS = {
+    "Checks", "Cross-project coordination", "Different title", "Issues", "New scope",
+    "PR format", "PR scope", "Review",
+}
+PROSE_STARTS = {
+    "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
+    "the", "to", "with", "within",
+    "acceptance", "actual", "affected", "behavior", "changes", "cross-links", "cross-project",
+    "issue", "mirrors", "necessary", "needed", "owner", "permission", "project",
+    "public", "public-relay", "remain", "repositories", "required", "shared", "verification",
+}
+
 
 def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.PIPE).decode("utf-8")
@@ -23,8 +48,48 @@ def edits(old, new):
     before, after = old.split("\n"), new.split("\n")
     for tag, i, j, k, end in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
         if tag != "equal":
-            yield from before[i:j]
-            yield from after[k:end]
+            yield before[i:j]
+            yield after[k:end]
+
+
+def continuation(lines, index):
+    # Lowercase lines must continue prose in the same edit. An isolated
+    # insertion cannot borrow context from unchanged neighboring lines.
+    line = lines[index].strip()
+    if (not index or not re.search(r"[A-Za-z)],?$", lines[index - 1])
+            or not re.fullmatch(r"[a-z][a-z-]*(?:[.,]? [A-Za-z][A-Za-z'/-]*)+[.,]?", line)
+            or line.split()[0].rstrip(".,") not in PROSE_STARTS):
+        return False
+    # Punctuation must attach to a word. A standalone dot can be a path.
+    if re.search(r"[A-Za-z][.,](?: |$)", line):
+        return True
+    # Wrapped PR instructions can span three lines without punctuation.
+    return (index + 1 < len(lines)
+            and re.match(r" *[a-z].*[.?!](?: |$)", lines[index + 1])
+            and re.search(r" (?:and|or) ", line)
+            and re.search(r"\bPRs?\b", line)
+            and re.search(r"\b(?:to|the)\b", line))
+
+
+def command_label(label):
+    words = label.split()
+    if len(words) < 2:
+        return label.strip().lower() in {"if", "for", "inspect", "link", "look", "pr", "see", "verify"}
+    return len(words) >= 4 or (words[0] not in PROSE_STARTS and words[0] not in SENTENCE_STARTS)
+
+
+def sentence(text, line):
+    if text.startswith("See "):
+        # Only a single reference followed by a period.
+        source = line.strip()
+        if not source.startswith("See ") or not source.endswith("."):
+            return False
+        reference = source[4:-1]
+        return SIMPLE_LINK.fullmatch(reference) or PLAIN_PATH.fullmatch(reference)
+    # Project lists can wrap after a link, including before the final name.
+    return (not text or text.split()[0].rstrip(".,") in SENTENCE_STARTS
+            or text.startswith(SENTENCE_PHRASES)
+            or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
 
 
 def plain(old, new):
@@ -32,15 +97,31 @@ def plain(old, new):
     # around edited lines. Any change to inline commands goes through full CI.
     if max(len(old), len(new)) > 65536 or max(old.count("\n"), new.count("\n")) > 1500:
         return False
-    if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\x00", text) for text in (old, new)):
+    # Markdown splitlines() also recognizes separators that the LF diff
+    # cannot see. Only LF and CRLF are safe for line-by-line classification.
+    if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\r(?!\n)|[\x00\v\f\x1c-\x1e\x85\u2028\u2029]", text)
+           for text in (old, new)):
         return False
-    for line in edits(old, new):
-        # Leave titled links intact so their brackets require full checks.
-        text = SIMPLE_LINK.sub(r"Link \1", line)
-        if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|(?<!\w)-\w|://|^ *[./]/|\bdev/|^ */\w", text)
-                or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo)\s+\S", text)
-                or re.fullmatch(r" *(?:[-*] )?[a-z][\w-]*(?: +[\w-]+){0,2}", text)):
-            return False
+    for lines in edits(old, new):
+        for index, line in enumerate(lines):
+            if heading := re.fullmatch(r"#{1,6} (.+)", line.strip()):
+                if heading[1] not in HEADINGS:
+                    return False
+                continue
+            # Leave titled links intact so their brackets require full checks.
+            text = SIMPLE_LINK.sub(r"\1", line).strip()
+            # A familiar verb alone does not establish a sentence. Require
+            # punctuation at the end of each changed paragraph, except headings.
+            if (text and not text.endswith((".", "!"))
+                    and (index + 1 == len(lines) or not lines[index + 1].strip())):
+                return False
+            text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
+            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
+                    or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
+                    or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
+                    or (not sentence(text, line) and not continuation(lines, index))
+                    or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
+                return False
     return True
 
 

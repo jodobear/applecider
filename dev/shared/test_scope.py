@@ -208,6 +208,130 @@ class Guidance(unittest.TestCase):
     def test_wrapped_project_links(self):
         self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
 
+    def test_bare_command_in_committed_guide(self):
+        example = "kili id npub 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        prose = self.guide.read_text()
+        self.guide.write_text(prose + example + "\n")
+        self.assertFalse(self.select())
+        self.base = self.head
+        self.guide.write_text(prose)
+        self.assertFalse(self.select())
+
+    def test_bare_commands_have_no_argument_limit(self):
+        for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
+                     "- tool one two three four", "  * tool\tone two three  ",
+                     "tool one two input.txt", "tool one two path/to/file",
+                     "1. tool one two three", "[tool one two three](README.md)",
+                     "Check [tool one two three](README.md).",
+                     "Try kili id npub input.", "See [kili id](README.md).",
+                     "First line,\ntool one and two\nthen more prose.",
+                     "First line,\necho tests and CI\nthen more prose."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+
+    def test_wrapped_coordination_prose(self):
+        text = ("Authorization includes the issue reports, technical comments,\n"
+                "cross-links and scoped PRs needed to complete that task across these four\n"
+                "repositories. Continue coordination.\n"
+                "- Link the fixing PR. Return consumer\n"
+                "  verification results to the owning issue or PR and close only after its\n"
+                "  acceptance is met.")
+        self.assertTrue(plain("Read this.", text))
+        self.assertTrue(plain(text, "Read this."))
+
+    def test_wrapped_commands_cannot_use_argument_punctuation_as_prose(self):
+        for command in ("rg error, src tests", "rg fn. src tests",
+                        "unknown-tool first, second third", "unlisted word. Next sentence.",
+                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern", "Check MODE=debug.",
+                        "Look at [rg fn. src](README.md).", "Read [rg fn. src](README.md)."):
+            # The final line can itself force full checks. Test without it too.
+            for suffix in ("", "\nthen more prose.", "\nwith more prose."):
+                text = f"First line,\n{command}{suffix}"
+                for old, new in (("Read this.", text), (text, "Read this.")):
+                    with self.subTest(old=old, new=new):
+                        self.assertFalse(plain(old, new))
+
+        self.assertTrue(plain("Read this.", "Verify changes across\nall affected repositories."))
+        self.assertFalse(plain("Verify changes across\n", "Verify changes across\nall affected repositories."))
+        self.assertTrue(plain("Read this.", "Follow [shared rules](CONTRIBUTING.md)."))
+        self.assertFalse(plain("Read this.", "Follow [shared rules one two](CONTRIBUTING.md)."))
+
+    def test_punctuation_and_markdown_do_not_hide_commands(self):
+        for text in ("ls . AGENTS.md CONTRIBUTING.md", "ls AGENTS.md CONTRIBUTING.md LICENSE;",
+                     "ls .", "ls src;", "ls README.md && pwd", "ls src .; pwd",
+                     "First line,\nrg and LICENSE src\nthen more prose.",
+                     "First line,\nrg and PR src\nthen more prose.",
+                     "First line,\nall checks and PR rules\nwith more prose.",
+                     "[ls](CONTRIBUTING.md) AGENTS.md CONTRIBUTING.md LICENSE",
+                     "[ls](CONTRIBUTING.md) AGENTS.md.",
+                     "**ls AGENTS.md CONTRIBUTING.md LICENSE**", "*ls* AGENTS.md",
+                     "__ls__ AGENTS.md", "_ls AGENTS.md_", "- **ls** AGENTS.md",
+                     "## ls AGENTS.md", "1. [ls](CONTRIBUTING.md) AGENTS.md", "./tool one two",
+                     "[**ls**](CONTRIBUTING.md) AGENTS.md", "ls [src](CONTRIBUTING.md)"):
+            for old, new in (("Read this.", text), (text, "Read this.")):
+                with self.subTest(old=old, new=new):
+                    self.assertFalse(plain(old, new))
+
+        self.assertTrue(plain("Read this.", "Record results; skip routine mirrors."))
+
+    def test_capitalization_does_not_make_an_executable_prose(self):
+        for command in ("GET data:,one data:,two data:,three", "Write-Output one two three",
+                        "GET data:,one", "Unknown one two three.", "Get-Item README.md",
+                        "Kili id npub input", "KILI id npub input", "Kili.exe id npub input"):
+            for text in (command, f"- {command}", f"[{command}](CONTRIBUTING.md)",
+                         f"See [{command}](CONTRIBUTING.md)."):
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and Komori share checks."))
+
+    def test_markdown_line_breaks_cannot_hide_commands(self):
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            text = sep.join(("First line,", "rg fn. src tests", "then more prose."))
+            with self.subTest(sep=sep):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.\r\n", "Follow these rules.\r\n"))
+
+    def test_shell_keywords_are_not_general_sentence_openings(self):
+        for command in ("If exist README.md type README.md",
+                        "If not exist missing.txt type AGENTS.md",
+                        "For %f in (README.md AGENTS.md) do type %f",
+                        "For %%f in (README.md AGENTS.md) do type %%f",
+                        "Verify ON", "Verify OFF", "Verify"):
+            for text in (command, "- " + command, "## " + command,
+                         f"See [{command}](CONTRIBUTING.md).",
+                         command + "\nwith more prose."):
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "For an authorized merge, verify the results."))
+
+    def test_familiar_openings_need_complete_paragraphs(self):
+        for line in ("Check results", "Link the file", "Read three words", "Verify the target"):
+            with self.subTest(line=line):
+                self.assertFalse(plain("Read this.", line))
+                self.assertFalse(plain(line + "\n\nRead this.", "Read this."))
+                self.assertTrue(plain("Read this.", line + "."))
+        for line in ("Read %PATH%.", "Read README.md & dir.", "Check (results)."):
+            self.assertFalse(plain("Read this.", line))
+
+    def test_heading_words_are_not_command_prefixes(self):
+        for text in ("PR README.md AGENTS.md Cargo.tom?", "## PR README.md AGENTS.md Cargo.toml",
+                     "## PR scope README.md", "## PR src tests", "PR src tests.",
+                     "See [PR README.md](CONTRIBUTING.md).", "## Look README.md",
+                     "## Inspect README.md", "## See README.md", "## Link the file",
+                     "## Read README.md", "Read README.m?", "Look pattern src.",
+                     "Inspect README.md.", "See ..", "See README.md AGENTS.md.",
+                     "Read README.m? and AGENTS.md.",
+                     "Read README.m?\nwith more prose.", "Follow [PR](README.md).",
+                     "See README.md AGENTS.md\nwith more prose."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("## PR scope\n", "## New scope\n"))
+
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
                      "Run `unknown command`.", "cargo test", "$ do-something", "do-new --help",
