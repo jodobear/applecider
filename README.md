@@ -23,7 +23,7 @@ These capabilities describe `master`. See the [changelog](CHANGELOG.md) for vers
 | Capability | Available now | Boundary |
 |---|---|---|
 | [Event verification](src/event/verified.rs) | Offline with `VerifiedEvent::try_from` | Decoding alone leaves the ID and signature unchecked. |
-| [Profile discovery](docs/NOSTR-FIELD-GUIDE.md#1-profile-identity-and-sightings) | Offline with `EventStore::profiles_of` and `seen_on` | Retained versions supply candidates. Only sightings of the winning ID count for that version. |
+| [Profile discovery](docs/NOSTR-FIELD-GUIDE.md#1-profile-identity-and-sightings) | Offline with `EventStore::profiles_of` and `seen_on` | [Show an older readable profile as stale](examples/profile_history.rs). Only sightings of the winning ID count for that version. |
 | [Read-only relay pools](docs/CONCURRENT-READS.md#read-only-relay-pools) | Loopback with `ReadRelayFactory::loopback()` or public read with `ReadRelayFactory::public(&urls)?` | Supply exact WSS roots for public reads. Pass the factory to `RelayPool::new`. Both refuse publication. |
 | [Restart checkpoints](docs/ARCHITECTURE.md#local-restart-checkpoints) | Offline on Unix | Restoring the store grants no network access. |
 
