@@ -4,6 +4,8 @@ Applecider is a [Rust library and SDK](docs/PRODUCT.md) for Nostr applications o
 
 ## Try a feed on loopback
 
+Build a [standalone reader](docs/feed/README.md) in a fresh Cargo project. Try a clean reply, then a forged note beside valid data.
+
 With Rust 1.100.1 and a C compiler for aws-lc-rs, run [the recovery example](examples/recovery.rs). It supplies signed fixtures and a local relay. No keys or relay URLs required. All relay traffic stays on loopback.
 
 ```sh

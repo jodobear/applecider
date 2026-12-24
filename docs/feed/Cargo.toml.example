@@ -1,0 +1,13 @@
+[package]
+name = "feed"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+applecider = { git = "https://github.com/jodobear/rustic-applesauce", rev = "22872545f7f987000586c97e7a74effe40296c75" }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+serde_json = "1"
+tokio-tungstenite = "0.30"
