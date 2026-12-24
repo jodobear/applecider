@@ -9,6 +9,28 @@ use crate::{
 use std::{error::Error, fmt};
 use tokio::task::{JoinError, JoinHandle};
 
+/// Setup failed before either driver started. The caller can reuse the store.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct OpenError<E> {
+  /// The relay or pool error.
+  pub reason: RelayPoolError<E>,
+  /// The original store, including its active watches.
+  pub store: Box<EventStore>,
+}
+
+impl<E: fmt::Display> fmt::Display for OpenError<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.reason.fmt(f)
+  }
+}
+
+impl<E: Error + 'static> Error for OpenError<E> {
+  fn source(&self) -> Option<&(dyn Error + 'static)> {
+    Some(&self.reason)
+  }
+}
+
 /// Owns the client and pool tasks. Call [`Self::shutdown`] after success or
 /// failure. Dropping the session aborts both tasks, even during shutdown.
 /// Cancellation cannot confirm cleanup or recover the store.
@@ -76,6 +98,7 @@ where
 {
   /// Validate the first relay with the supplied factory and default pool
   /// settings before spawning either task. Local reads start no network I/O.
+  /// On failure [`OpenError`] returns the supplied store unchanged.
   /// See [`Client::open`] for the read budget and clock.
   ///
   /// # Panics
@@ -86,10 +109,22 @@ where
     store: EventStore,
     max_reads: Capacity,
     now: impl Fn() -> u64 + Send + 'static,
-  ) -> Result<(Self, PooledRelay<S>), RelayPoolError<F::Error>> {
-    let (pool, network) =
-      RelayPool::new(factory, Default::default()).map_err(RelayPoolError::Config)?;
-    let relay = pool.relay(url)?;
+  ) -> Result<(Self, PooledRelay<S>), OpenError<F::Error>> {
+    let setup = RelayPool::new(factory, Default::default())
+      .map_err(RelayPoolError::Config)
+      .and_then(|(pool, network)| {
+        let relay = pool.relay(url)?;
+        Ok((pool, network, relay))
+      });
+    let (pool, network, relay) = match setup {
+      Ok(parts) => parts,
+      Err(reason) => {
+        return Err(OpenError {
+          reason,
+          store: Box::new(store),
+        });
+      }
+    };
     let (client, driver) = Client::open(store, max_reads, now);
     let session = Self {
       client,
@@ -110,7 +145,8 @@ where
     &self.pool
   }
 
-  /// Stop all reads, including those held by clones, then join both tasks.
+  /// Stop client and relay operations, including those held by clones, and
+  /// join both tasks. Existing profile and insert watches follow the returned store.
   pub async fn shutdown(mut self) -> SessionEnd {
     self.client.shutdown();
     self.pool.shutdown();

@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
   }
   let r = read?;
-  if !r.is_complete() || r.invalid + r.unmatched + r.undecodable + r.dropped > 0 {
+  if !r.is_clean() {
     return Err("incomplete feed, keep verified rows and check relay response".into());
   }
   stopped.map_err(Into::into)

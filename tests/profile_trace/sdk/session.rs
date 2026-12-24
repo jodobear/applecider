@@ -154,6 +154,84 @@ async fn aborting_owner_during_silent_req_releases_both_drivers_despite_cloned_h
 }
 
 #[tokio::test(start_paused = true)]
+async fn profile_refresh_updates_two_local_views_while_the_feed_remains_open() {
+  bounded_trace(async {
+    let (factory, mut peer, finish) = fixture();
+    let mut store = EventStore::new();
+    store.insert(verified(OLD_41), None, NOW);
+    let (session, relay) =
+      ReadSession::open(factory, R1, store, Capacity::new(2).unwrap(), || NOW).unwrap();
+    let client = session.client();
+    let mut first = client.watch_profile(ALICE).await.unwrap();
+    let mut second = client.watch_profile(ALICE).await.unwrap();
+    for view in [&mut first, &mut second] {
+      assert_eq!(current_id(&view.next().await.unwrap()), id(OLD_41));
+    }
+    let deadline = Duration::from_secs(2);
+    assert!(matches!(
+      client.refresh_profile(&relay, "invalid", deadline).await,
+      Err(ReadError::InvalidKey(_))
+    ));
+    assert!(peer.reqs.try_recv().is_err());
+    let mut live = client.follow(&relay, Filter::default()).await.unwrap();
+    peer.accept().await;
+    let feed = peer.sub.clone();
+    assert!(live.initial().now_or_never().is_none());
+    peer.eose();
+    assert!(live.initial().await.unwrap().is_clean());
+    let (report, ()) = tokio::join!(client.refresh_profile(&relay, ALICE, deadline), async {
+      let mut expected = alice_profiles();
+      expected.limit = Some(1);
+      assert_eq!(peer.accept().await, [expected]);
+      peer.send(event(LOW_42));
+      peer.eose();
+    });
+    assert!(report.unwrap().is_clean());
+    for view in [&mut first, &mut second] {
+      assert_eq!(current_id(&view.next().await.unwrap()), id(LOW_42));
+    }
+    drop(first);
+    assert!(peer.reqs.try_recv().is_err());
+    peer.sub = feed;
+    peer.send(event(BROKEN_43));
+    assert_eq!(current_id(&second.next().await.unwrap()), id(BROKEN_43));
+    peer.close("blocked");
+    while live.report().is_complete() {
+      live.changed().await.unwrap();
+    }
+    assert!(matches!(
+      live.initial().await.unwrap().end,
+      Some(FetchEnd::Closed { .. })
+    ));
+    finish.send(Ok(())).unwrap();
+    session.shutdown().await.shutdown.unwrap();
+  })
+  .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_pending_shutdown_aborts_the_stalled_pool_driver() {
+  bounded_trace(async {
+    let (factory, mut peer, mut finish) = fixture();
+    let size = Capacity::new(1).unwrap();
+    let (session, relay) = ReadSession::open(factory, R1, EventStore::new(), size, || NOW).unwrap();
+    let _live = session
+      .client()
+      .follow(&relay, alice_profiles())
+      .await
+      .unwrap();
+    peer.accept().await;
+    let mut shutdown = Box::pin(session.shutdown());
+    assert!(shutdown.as_mut().now_or_never().is_none());
+    tokio::task::yield_now().await;
+    assert!(!finish.is_closed());
+    drop(shutdown);
+    finish.closed().await;
+  })
+  .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn interrupted_read_and_both_task_panics_remain_visible() {
   bounded_trace(async {
     let (factory, mut peer, finish) = fixture();
@@ -187,15 +265,26 @@ async fn interrupted_read_and_both_task_panics_remain_visible() {
 fn denied_relay_returns_before_spawning_tasks() {
   use applecider::relay::{ReadRelayError, ReadRelayFactory};
   let size = Capacity::new(1).unwrap();
-  let denied = ReadSession::open(
-    ReadRelayFactory::loopback(),
-    R1,
-    EventStore::new(),
-    size,
-    || NOW,
-  );
+  let mut store = EventStore::new();
+  store.insert(verified(OLD_41), None, NOW);
+  let mut profile = store.watch_profile(ALICE).unwrap();
+  let revision = store.revision();
+  let Err(error) = ReadSession::open(ReadRelayFactory::loopback(), R1, store, size, || NOW) else {
+    panic!("public relay opened by a loopback session")
+  };
   assert!(matches!(
-    denied,
-    Err(RelayPoolError::Factory(ReadRelayError::Denied))
+    error.reason,
+    RelayPoolError::Factory(ReadRelayError::Denied)
   ));
+  let mut store = *error.store;
+  assert_eq!(store.revision(), revision);
+  assert_eq!(
+    current_id(&profile.next().now_or_never().unwrap().unwrap()),
+    id(OLD_41)
+  );
+  store.insert(verified(LOW_42), None, NOW);
+  assert_eq!(
+    current_id(&profile.next().now_or_never().unwrap().unwrap()),
+    id(LOW_42)
+  );
 }

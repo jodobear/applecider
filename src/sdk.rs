@@ -69,7 +69,7 @@ mod routes;
 mod session;
 pub use history::{History, HistoryPage, PageProgress};
 pub use routes::{RelayPurpose, RelayRoutes, RouteError, relay_list_filter};
-pub use session::{ReadSession, SessionEnd, ShutdownError};
+pub use session::{OpenError, ReadSession, SessionEnd, ShutdownError};
 
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};
@@ -135,6 +135,18 @@ impl<E: Clone> Live<E> {
   /// Latest counts and relay outcome. EOSE leaves a live request open.
   pub fn report(&self) -> RelayFetch<E> {
     self.0.borrow().report.clone()
+  }
+
+  /// Wait for EOSE or a terminal failure, keeping the live subscription.
+  /// A relay can stay silent indefinitely. Set a deadline in the caller.
+  /// Reports coalesce, so a later failure can supersede EOSE.
+  pub async fn initial(&mut self) -> Result<RelayFetch<E>, ReadError> {
+    self
+      .0
+      .wait_for(|s| s.report.end.is_some())
+      .await
+      .map(|s| s.report.clone())
+      .map_err(|_| ReadError::Ended)
   }
 
   /// Waits for a newer report, coalescing intermediate values. Inspect
@@ -328,15 +340,10 @@ where
   /// EOSE ends the initial batch. Later notes can still arrive.
   ///
   /// ```no_run
-  /// use applecider::{Filter, client::RelayFetch, relay::WebSocketPool,
+  /// use applecider::{Filter, relay::WebSocketPool,
   ///     sdk::WebSocketClient, streams::Capacity};
   /// use futures_util::StreamExt;
   /// use std::time::Duration;
-  ///
-  /// fn clean<E>(r: &RelayFetch<E>) -> bool {
-  ///     r.is_complete() && r.dropped == 0 && r.future_dated == 0 &&
-  ///         r.invalid == 0 && r.unmatched == 0 && r.undecodable == 0
-  /// }
   ///
   /// async fn read(client: &WebSocketClient, pool: &WebSocketPool, url: &str,
   ///               author: String) -> Result<(), Box<dyn std::error::Error>> {
@@ -346,21 +353,12 @@ where
   ///     };
   ///     let mut live = client.follow(&relay, notes.clone()).await?;
   ///     let budget = Duration::from_secs(5);
-  ///     tokio::time::timeout(budget, async {
-  ///         while live.report().end.is_none() {
-  ///             live.changed().await?;
-  ///         }
-  ///         Ok::<_, applecider::sdk::ReadError>(())
-  ///     }).await??;
-  ///     if !clean(&live.report()) {
+  ///     if !tokio::time::timeout(budget, live.initial()).await??.is_clean() {
   ///         return Err("initial feed interrupted or rejected frames".into());
   ///     }
   ///
   ///     let mut feed = client.observe(notes, Capacity::new(50)?);
-  ///     let profile = Filter {
-  ///         authors: Some(vec![author]), kinds: Some(vec![0]), ..Filter::default()
-  ///     };
-  ///     let refresh = client.refresh(&relay, profile, budget);
+  ///     let refresh = client.refresh_profile(&relay, &author, budget);
   ///     tokio::pin!(refresh);
   ///     let report = loop {
   ///         tokio::select! {
@@ -372,7 +370,7 @@ where
   ///             }
   ///         }
   ///     };
-  ///     if !clean(&report) || !clean(&live.report()) {
+  ///     if !report.is_clean() || !live.report().is_clean() {
   ///         return Err("read interrupted or rejected frames".into());
   ///     }
   ///     println!("accepted {} profile frames", report.accepted);
@@ -398,6 +396,26 @@ where
     self
       .start(relay, filter, Box::pin(op.activate()), ReqMode::Subscribe)
       .await
+  }
+
+  /// Request the latest metadata for one author from one relay. The relay
+  /// learns the public key. A limit of one is a hint, not a work bound.
+  /// Use [`Self::watch_profile`] for cached data and subsequent changes.
+  /// Empty EOSE leaves the cached profile intact.
+  pub async fn refresh_profile(
+    &self,
+    relay: &PooledRelay<S>,
+    author: &str,
+    timeout: Duration,
+  ) -> Result<RelayFetch<FetchError<S>>, ReadError> {
+    crate::profile::check_pubkey(author).map_err(ReadError::InvalidKey)?;
+    let profile = Filter {
+      authors: Some(vec![author.to_owned()]),
+      kinds: Some(vec![0]),
+      limit: Some(1),
+      ..Default::default()
+    };
+    self.refresh(relay, profile, timeout).await
   }
 
   /// Refresh from one source. Poll independent refreshes together for
