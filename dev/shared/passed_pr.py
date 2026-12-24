@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from shared.scope import check_guidance, git, guidance
+from shared.scope import check_guidance, check_references, git, guidance
 
 LOOKUP = "Look for a passing PR run"
 PLAN = "Select checks"
@@ -174,6 +174,8 @@ def main(workflow, checks, allowed, external):
         prose = not push and env["SCOPE"] == "guidance"
         if env["CHECK_RESULT"] != ("skipped" if reused else "success"):
             raise SystemExit("unexpected reusable workflow result")
+        if not prose and not reused:
+            check_references(base, sha, allowed, external)
         run = {"id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
                "head_sha": sha if push else env["PR_HEAD"]}
         if not verdict(api, repo, run, inventory(checks, prose, push=push, reused=reused)):

@@ -1,11 +1,12 @@
 """Classify committed guidance changes using the base checkout's rules."""
 
 import difflib
+import posixpath
 import re
 import subprocess
 
-LINK = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
-PLAIN_PATH = re.compile(r"(?:[\w.-]+/)+[\w.-]+\.[\w-]+|[\w-]+\.(?:md|rs|py|toml|json|yml)\b")
+LINK = re.compile(r'\[([^\[\]\n]+)\]\(([^()\s]+)(?: +(?:"[^"\n]*"|\'[^\'\n]*\'))?\)')
+PLAIN_PATH = re.compile(r"\b(?:[\w.-]+/)+[\w.-]+|\b[\w-]+\.(?:md|rs|py|toml|json|yml)\b")
 
 
 def git(*args):
@@ -32,11 +33,9 @@ def plain(old, new):
     if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\x00", text) for text in (old, new)):
         return False
     for line in edits(old, new):
-        if any("`" in label for label, _ in LINK.findall(line)):
-            return False
-        text = LINK.sub("Link", line)
-        if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|://|^ *[./]/|\bdev/|^ */\w", text)
-                or re.search(r"\b(?:cargo|rustup|git|python3?|bash|sh|npm|make|sudo)\s+\S", text)
+        text = LINK.sub(r"Link \1", line)
+        if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|(?<!\w)-\w|://|^ *[./]/|\bdev/|^ */\w", text)
+                or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo)\s+\S", text)
                 or re.fullmatch(r" *(?:[-*] )?[a-z][\w-]*(?: +[\w-]+){0,2}", text)):
             return False
     return True
@@ -65,32 +64,83 @@ def guidance(base, revision, head, allowed):
     return changed
 
 
-def check_target(revision, source, target):
-    path, _, anchor = target.partition("#")
+def markdown(text):
+    """Only consider headings and references outside code fences."""
+    fence = None
+    for line in text.splitlines():
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", line):
+                fence = None
+        elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = match[1]
+        else:
+            yield line
+
+
+def headings(text):
+    for line in markdown(text):
+        if match := re.match(r" {0,3}#{1,6}\s+(.+)", line):
+            title = re.sub(r"\s+#+\s*$", "", match[1]).strip().lower()
+            yield re.sub(r"[^\w -]", "", title).replace(" ", "-")
+
+
+def check_target(revision, files, source, target):
+    path, separator, anchor = target.partition("#")
     path = path or source
     if not re.fullmatch(r"[\w./-]+", path) or ".." in path.split("/") or path.startswith("/"):
         raise ValueError(f"invalid local link in {source}")
-    if git("cat-file", "-t", f"{revision}:{path}").strip() != "blob":
+    if path not in files:
         raise ValueError(f"missing file in {source}")
-    if anchor:
-        titles = re.findall(r"^#{1,6} +(.+)$", document(revision, path), re.MULTILINE)
-        if anchor not in {re.sub(r"[^\w -]", "", t.lower()).replace(" ", "-") for t in titles}:
-            raise ValueError(f"missing anchor in {source}")
+    if separator and anchor not in headings(document(revision, path)):
+        raise ValueError(f"missing anchor in {source}")
+
+
+def check_incoming(revision, files, changed):
+    for source in files:
+        if not source.endswith(".md") or source in changed:
+            continue
+        for line in markdown(document(revision, source)):
+            for _, target in LINK.findall(line):
+                path, _, anchor = target.partition("#")
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+                if resolved in changed:
+                    check_target(revision, files, source, resolved + ("#" + anchor if anchor else ""))
+
+
+def check_references(base, revision, allowed, external):
+    """Check guide edits even when mixed changes or commands require full CI."""
+    diff = git("diff", "--name-status", "-z", "--no-renames", base, revision, "--", *allowed)
+    if not diff:
+        return
+    fields = diff.rstrip("\0").split("\0")
+    changed = {path: ("" if status == "A" else document(base, path),
+                      "" if status == "D" else document(revision, path))
+               for status, path in zip(fields[::2], fields[1::2], strict=True)}
+    check_guidance(revision, changed, allowed, external)
 
 
 def check_guidance(revision, changed, allowed, external):
-    if not changed:
+    if not changed or not set(changed) <= set(allowed):
         raise ValueError("no qualifying guidance change")
-    # Check incoming local links too, in case a heading was removed.
-    for path in allowed:
-        text = document(revision, path)
-        for _, target in LINK.findall(text):
-            if not target.startswith("https://"):
-                check_target(revision, path, target)
+    files = set(git("ls-tree", "-r", "-z", "--name-only", revision).rstrip("\0").split("\0"))
+    roots = {path.split("/")[0] for path in files} | {"scripts", "dev", "docs", "src", "tests"}
+    if any(set(headings(old)) - set(headings(new)) or not new for old, new in changed.values()):
+        check_incoming(revision, files, changed)
     for path, (old, new) in changed.items():
-        for _, target in set(LINK.findall(new)) - set(LINK.findall(old)):
-            if target.startswith("https://") and target not in external:
-                raise ValueError(f"unreviewed external link in {path}")
-        for line in set(new.split("\n")) - set(old.split("\n")):
-            for match in PLAIN_PATH.finditer(LINK.sub(" ", line)):
-                check_target(revision, path, match.group().rstrip("."))
+        previous = set(LINK.findall(old))
+        old_lines = set(markdown(old))
+        for line in markdown(new):
+            for label, target in LINK.findall(line):
+                if not target.startswith("https://"):
+                    check_target(revision, files, path, target)
+                elif (label, target) not in previous and target not in external:
+                    raise ValueError(f"unreviewed external link in {path}")
+            if line in old_lines:
+                continue
+            text = LINK.sub(" ", line)
+            if "](" in text:
+                raise ValueError(f"malformed link in {path}")
+            for match in PLAIN_PATH.finditer(re.sub(r"`[^`]*`", "", text)):
+                name = match.group().rstrip(".")
+                if "." in name or name.split("/")[0] in roots:
+                    check_target(revision, files, path, name)

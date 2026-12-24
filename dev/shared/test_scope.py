@@ -7,8 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from shared.scope import check_guidance, git, guidance, plain
+from shared import passed_pr
+from shared.scope import check_guidance, check_references, git, guidance, plain
 
 
 class Guidance(unittest.TestCase):
@@ -97,6 +99,57 @@ class Guidance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "anchor"):
             check_guidance(self.merge, changed, self.files, set())
 
+    def test_anchor_referenced_only_from_nested_document(self):
+        Path("docs").mkdir()
+        Path("docs/notes.md").write_text("[Scope](../CONTRIBUTING.md#pr-scope)\n")
+        rules = Path(self.files[1])
+        rules.write_text("# Review\n## PR scope\n")
+        self.base = self.commit()
+        rules.write_text("# Review\n## New scope\n")
+        changed = self.select()
+        self.assertTrue(changed)
+        with self.assertRaisesRegex(ValueError, "anchor in docs/notes.md"):
+            check_guidance(self.merge, changed, self.files, set())
+
+    def test_fenced_comments_are_not_headings(self):
+        Path("README.md").write_text(
+            "## Usage\n````sh\n```\n# Generate local API reference.\n````\n~~~\n# Example\n~~~\n")
+        self.base = self.commit()
+        for anchor in ("generate-local-api-reference", "example", "usage"):
+            with self.subTest(anchor=anchor):
+                self.guide.write_text(f"See [guide](README.md#{anchor}).\n")
+                changed = self.select()
+                self.assertTrue(changed)
+                if anchor == "usage":
+                    check_guidance(self.merge, changed, self.files, set())
+                else:
+                    with self.assertRaisesRegex(ValueError, "anchor"):
+                        check_guidance(self.merge, changed, self.files, set())
+
+    def test_full_selection_still_rejects_broken_references(self):
+        Path("Cargo.lock").touch()
+        for text in ('Read [guide](missing.md', '[API](missing.md "Docs")',
+                     'See scripts/missing-check.', 'See [rules](CONTRIBUTING.md#missing).'):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "malformed link|missing file|missing anchor"):
+                    check_references(self.base, self.merge, self.files, set())
+        self.guide.write_text('Read [rules](CONTRIBUTING.md#review "Docs").\n')
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+
+    def test_full_verdict_cannot_hide_malformed_links(self):
+        self.guide.write_text("Read [guide](missing.md\n")
+        self.assertFalse(self.select())
+        env = dict(GITHUB_SHA=self.merge, BEFORE=self.base, PR_HEAD=self.head,
+                   GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="pull_request",
+                   GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", SCOPE="full", CHECK_RESULT="success")
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["passed-pr", "verdict"]), \
+                patch.object(passed_pr, "verdict", return_value=True):
+            with self.assertRaisesRegex(ValueError, "malformed link"):
+                passed_pr.main("checks.yml", ["checks / native"], self.files, set())
+
     def test_unreviewed_external_link(self):
         self.guide.write_text("Read [more](https://example.invalid).\n")
         changed = self.select()
@@ -105,11 +158,13 @@ class Guidance(unittest.TestCase):
         check_guidance(self.merge, changed, self.files, {"https://example.invalid"})
 
     def test_missing_path(self):
-        self.guide.write_text("Read docs/missing.md.\n")
-        changed = self.select()
-        self.assertTrue(changed)
-        with self.assertRaises(subprocess.CalledProcessError):
-            check_guidance(self.merge, changed, self.files, set())
+        for path in ("docs/missing.md", "scripts/missing-check"):
+            with self.subTest(path=path):
+                self.guide.write_text(f"Read {path}.\n")
+                changed = self.select()
+                self.assertTrue(changed)
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_guidance(self.merge, changed, self.files, set())
 
     def test_wrapped_project_links(self):
         self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
@@ -117,6 +172,8 @@ class Guidance(unittest.TestCase):
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
                      "Run `unknown command`.", "cargo test", "$ do-something", "do-new --help",
+                     "unknown-tool -x input.txt", "Run [cargo test](README.md).",
+                     "Check [cargo test](README.md).", "Invoke [new-tool](README.md).",
                      "Run $(touch unexpected).", "Run [`echo hi`](guide.md).", "dev/check tools", "<pre>sample</pre>"):
             with self.subTest(text=text):
                 self.assertFalse(plain("Read this.", text))
