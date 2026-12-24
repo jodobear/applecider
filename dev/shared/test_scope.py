@@ -229,6 +229,44 @@ class Guidance(unittest.TestCase):
         self.select()
         check_references(self.base, self.merge, self.files, set())
 
+    def test_full_check_preserves_file_lists_and_sentence_boundaries(self):
+        Path("dev").mkdir()
+        Path("dev/check-publish").touch()
+        for name in ("Cargo.toml", "Cargo.lock", "LICENSE", "notes.txt"):
+            Path(name).touch()
+        for text in ("Read Cargo.toml, Cargo.lock, and tools/check-publish.",
+                     "Read Cargo.lock and tools/check-publish.",
+                     "See LICENSE or tools/check-publish.",
+                     "See [guide](CONTRIBUTING.md), notes.txt, LICENSE and tools/check-publish.",
+                     "See ``tools/check-publish``.", "Read `` tools/check-publish ``."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+        for text in ("Read dev/check-publish. And tags/releases need approval.",
+                     "Read dev/check-publish. Or input/output needs review.",
+                     "See Cargo.lock. And input/output needs review.",
+                     "Read Cargo.toml, Cargo.lock, LICENSE and dev/check-publish.",
+                     "See ``dev/check-publish``. And tags/releases need approval."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_reference_tokens_do_not_shadow_list_syntax(self):
+        roots = {"Read", "See", "also", "and", "or", "Cargo.lock", "LICENSE", "guide.md.in"}
+        for line, expected in (
+            ("Read Cargo.lock and tools/check.", ["tools/check"]),
+            ("See also LICENSE or tools/check.", ["tools/check"]),
+            ("Read guide.md.in and tools/check.", ["guide.md.in", "tools/check"]),
+            ("Read `` tools/check ``.", ["tools/check"]),
+            ("Read dev/check. And tags/releases need approval.", ["dev/check"]),
+            ("See Cargo.lock. Or tags/releases need approval.", []),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(list(referenced_paths(line, roots)), expected)
+
     def test_link_titles_require_full_checks(self):
         for title in ('"Run cargo test"', '"unknown-tool -x input.txt"', "'Docs'"):
             with self.subTest(title=title):

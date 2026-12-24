@@ -9,7 +9,10 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
-REFERENCE = re.compile(rf"(?P<link>{LINK.pattern})|`(?P<code>[^`]*)`|{PLAIN_PATH.pattern}")
+REFERENCE = re.compile(
+    rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
+    rf"|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)"
+)
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
 # distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
@@ -346,17 +349,23 @@ def referenced_paths(line, roots):
     end = 0
     explicit = False
     for match in REFERENCE.finditer(line):
+        # A tracked root name such as Cargo.lock or LICENSE can join two
+        # paths in a list. Leave ordinary words in the intervening prose.
+        name = match.group().rstrip(".")
+        if match["root"] and (name not in roots or name.lower() in {"read", "see", "also", "and", "or"}):
+            continue
         prefix = line[end:match.start()]
-        end = match.end()
+        # Leave sentence punctuation in the next prefix, before any "and".
+        end = match.start() + len(name)
         explicit = (bool(re.search(r"(?i)\b(?:read|see)(?:\s+also)?\s+$", prefix))
                     or (explicit and prefix.strip().lower() in {",", "and", "or", ", and", ", or"}))
-        if match["link"]:
-            continue  # Link destinations are checked separately.
+        if match["link"] or match["root"]:
+            continue  # Links are checked separately. Root names are already known.
         if match["code"] is not None:
-            if explicit and PLAIN_PATH.fullmatch(match["code"]):
-                yield match["code"]
+            code = match["code"].strip()
+            if explicit and PLAIN_PATH.fullmatch(code):
+                yield code
             continue
-        name = match.group().rstrip(".")
         if explicit or name.startswith("/") or "." in name or name.split("/")[0] in roots:
             yield name
 
