@@ -343,16 +343,16 @@ def check_references(base, revision, allowed, external):
     check_guidance(revision, changed, allowed, external)
 
 
-def referenced_paths(line, roots):
+def referenced_paths(line, roots, files):
     # Keep links in the list so a following path stays explicit even if its
     # first directory is misspelled. Outside lists, allow prose like tags/releases.
     end = 0
     explicit = False
     for match in REFERENCE.finditer(line):
-        # A tracked root name such as Cargo.lock or LICENSE can join two
-        # paths in a list. Leave ordinary words in the intervening prose.
+        # Only tracked root files such as Cargo.lock or LICENSE continue
+        # a list. Directory names like "examples" also occur in prose.
         name = match.group().rstrip(".")
-        if match["root"] and (name not in roots or name.lower() in {"read", "see", "also", "and", "or"}):
+        if match["root"] and (name not in files or name.lower() in {"read", "see", "also", "and", "or"}):
             continue
         prefix = line[end:match.start()]
         # Leave sentence punctuation in the next prefix, before any "and".
@@ -391,5 +391,5 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-            for name in referenced_paths(line, roots):
+            for name in referenced_paths(line, roots, files):
                 check_target(revision, files, path, name)

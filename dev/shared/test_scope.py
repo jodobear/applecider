@@ -184,7 +184,7 @@ class Guidance(unittest.TestCase):
         for separator in (", ", " and ", " or ", ", and ", ", or "):
             line = f"See [rules](README.md){separator}tools/check."
             with self.subTest(separator=separator):
-                self.assertEqual(list(referenced_paths(line, set())), ["tools/check"])
+                self.assertEqual(list(referenced_paths(line, set(), set())), ["tools/check"])
         for text, expected in (
             ("Read tools/check.", ["tools/check"]),
             ("See also tools/check.", ["tools/check"]),
@@ -199,7 +199,7 @@ class Guidance(unittest.TestCase):
             ("See [rules](README.md) for tags/releases and input/output.", []),
         ):
             with self.subTest(text=text):
-                self.assertEqual(list(referenced_paths(text, {"known"})), expected)
+                self.assertEqual(list(referenced_paths(text, {"known"}, {"known/check"})), expected)
 
     def test_full_selection_checks_explicit_paths_in_prose(self):
         Path("Cargo.lock").touch()
@@ -254,8 +254,28 @@ class Guidance(unittest.TestCase):
                 self.assertFalse(self.select())
                 check_references(self.base, self.merge, self.files, set())
 
+    def test_directories_do_not_continue_file_lists(self):
+        Path("examples").mkdir()
+        Path("examples/guide").touch()
+        Path("LICENSE").touch()
+        Path("Cargo.lock").touch()
+        self.base = self.commit()
+        for noun in ("examples", "scripts", "docs"):
+            with self.subTest(noun=noun):
+                self.guide.write_text(f"See {noun} and input/output formats.\n")
+                changed = self.select()
+                self.assertFalse(changed)
+                check_references(self.base, self.merge, self.files, set())
+        for line in ("Review examples/missing.", "Review scripts/missing.",
+                     "Read LICENSE and tools/missing.", "Read Cargo.lock and tools/missing."):
+            with self.subTest(line=line):
+                self.guide.write_text(line + "\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+
     def test_reference_tokens_do_not_shadow_list_syntax(self):
-        roots = {"Read", "See", "also", "and", "or", "Cargo.lock", "LICENSE", "guide.md.in"}
+        files = {"Read", "See", "also", "and", "or", "Cargo.lock", "LICENSE", "guide.md.in"}
         for line, expected in (
             ("Read Cargo.lock and tools/check.", ["tools/check"]),
             ("See also LICENSE or tools/check.", ["tools/check"]),
@@ -265,7 +285,7 @@ class Guidance(unittest.TestCase):
             ("See Cargo.lock. Or tags/releases need approval.", []),
         ):
             with self.subTest(line=line):
-                self.assertEqual(list(referenced_paths(line, roots)), expected)
+                self.assertEqual(list(referenced_paths(line, files, files)), expected)
 
     def test_link_titles_require_full_checks(self):
         for title in ('"Run cargo test"', '"unknown-tool -x input.txt"', "'Docs'"):
