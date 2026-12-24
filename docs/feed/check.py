@@ -1,7 +1,9 @@
 """Check the local binaries produced by the standalone Linux build."""
+import json
 import os
 from pathlib import Path
 from select import select
+import socket
 import subprocess
 import time
 
@@ -26,7 +28,39 @@ def line(stream, deadline):
     raise RuntimeError("missing complete output line before deadline")
 
 
-def check(mode):
+def live_run(url, data, mode):
+    ids = EXPECTED.splitlines()
+    # Leave stdin open. Neither row can wait for EOF or the profile timeout.
+    with subprocess.Popen([BIN / "live", url], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(data)
+            child.stdin.flush()
+            start = time.monotonic()
+            deadline = start + 0.8
+            if line(child.stdout, deadline) != "cached " + ids[2]:
+                raise RuntimeError("wrong cached note")
+            if mode == "silent":
+                # Keep stdin open through the three-second feed deadline.
+                child.wait(timeout=start + 4 - time.monotonic())
+                elapsed = time.monotonic() - start
+                out, err = child.communicate()
+                expected = b'Error: "feed deadline expired, history unresolved, keep the last verified view"\n'
+                if elapsed < 2.95 or child.returncode != 1 or out or err != expected:
+                    raise RuntimeError("wrong silent feed deadline, output or diagnostic")
+                return
+            if line(child.stdout, deadline) != "live " + ids[0]:
+                raise RuntimeError("wrong live note during refresh")
+            out, err = child.communicate(timeout=4)
+            if (child.returncode != 1 or out != b"history unresolved\n"
+                    or b"profile refresh timed out" not in err):
+                raise RuntimeError("missing profile timeout or history gap")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def check(mode, data=None):
     command = [BIN / "examples/relay"]
     if mode:
         command.append(mode)
@@ -35,10 +69,13 @@ def check(mode):
             url = line(peer.stdout, time.monotonic() + 4)
             if not url.startswith("ws://127.0.0.1:"):
                 raise RuntimeError("fixture did not supply its loopback URL")
-            run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
-            if (run.returncode != int(bool(mode)) or run.stdout != EXPECTED
-                    or ("incomplete feed" in run.stderr) != bool(mode)):
-                raise RuntimeError("wrong verified rows or diagnostic")
+            if mode in ("live", "initial", "silent"):
+                live_run(url, data, mode)
+            else:
+                run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
+                if (run.returncode != int(bool(mode)) or run.stdout != EXPECTED
+                        or ("incomplete feed" in run.stderr) != bool(mode)):
+                    raise RuntimeError("wrong verified rows or diagnostic")
             if peer.wait(timeout=4):
                 raise RuntimeError("fixture failed")
         finally:
@@ -46,7 +83,36 @@ def check(mode):
                 peer.kill()
 
 
+def refused_cache(data):
+    edited = json.loads(data)
+    edited["content"] = "rejected payload"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"ws://127.0.0.1:{listener.getsockname()[1]}/"
+        with socket.create_connection(listener.getsockname(), timeout=1):
+            listener.settimeout(1)
+            listener.accept()[0].close()
+        for raw, reason in [
+            (json.dumps(edited), "cache verification failed (event id does not match its signed fields), restore the original signed note"),
+            ('{"id":"bad","id":"bad"}', "cache decode failed, supply one signed note as JSON"),
+            ('{"kind":2,' + data.decode().lstrip()[1:], "cache decode failed, supply one signed note as JSON"),
+            ("x" * 65537, "cache line exceeds 64 KiB, supply one smaller signed note"),
+        ]:
+            run = subprocess.run([BIN / "live", url], input=raw, capture_output=True,
+                                 text=True, timeout=4)
+            if run.returncode != 1 or run.stdout or run.stderr != f'Error: "{reason}"\n':
+                raise RuntimeError("wrong cache refusal or unsafe diagnostic")
+            if select([listener], [], [], 0)[0]:
+                raise RuntimeError("contact during cache refusal")
+
+
 if __name__ == "__main__":
+    cache = subprocess.check_output([BIN / "examples/relay", "cache"], timeout=4)
+    refused_cache(cache)
     check(None)
     check("forged")
-    print("Clean and forged responses passed")
+    check("live", cache)
+    check("initial", cache)
+    check("silent", cache)
+    print("Clean, forged, live, silent and cache refusal checks passed")
