@@ -110,7 +110,7 @@ class PreparationTests(unittest.TestCase):
         self.runner.start()
         self.addCleanup(self.runner.stop)
 
-    def command(self, *args):
+    def command(self, *args, **kwargs):
         self.commands.append(args)
         if args[:2] == ('git', 'status'):
             return ''
@@ -119,7 +119,10 @@ class PreparationTests(unittest.TestCase):
         if args == ('rustc', '-Vv'):
             return f'rustc fixture\nhost: {self.host}\n'
         if args[:2] == ('cargo', 'metadata'):
-            return json.dumps({'packages': [{'name': self.package, 'targets': [{'name': self.package, 'kind': ['bin']}]}]})
+            manifest = Path(args[args.index('--manifest-path') + 1])
+            dep = tomllib.loads(manifest.read_text())['dependencies']['applecider']
+            return json.dumps({'packages': [{'name': 'applecider', 'source': None,
+                'manifest_path': str(Path(dep['path']) / 'Cargo.toml')}]})
         if args[:2] == ('cargo', 'package'):
             target = Path(args[args.index('--target-dir') + 1])
             fixture = target / 'fixture'
@@ -130,12 +133,20 @@ class PreparationTests(unittest.TestCase):
             archive.parent.mkdir()
             (fixture / 'dev/behavior/reference').mkdir(parents=True)
             shutil.copy(Path(spec.origin).parent / 'behavior/reference/events.json', fixture / 'dev/behavior/reference/events.json')
+            shutil.copytree(Path(spec.origin).parent.parent / 'docs/feed', fixture / 'docs/feed')
+            (fixture / 'tests/profile_trace/sdk').mkdir(parents=True)
+            (fixture / 'tests/profile_trace/sdk/history.json').write_text('[]')
+            (fixture / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
             with tarfile.open(archive, 'w:gz') as stream:
                 stream.add(fixture, arcname='applecider-0.1.0')
             return ''
-        if args[:2] in [('cargo', 'test'), ('cargo', 'check'), ('cargo', 'run')]:
+        if args[:2] in [('cargo', 'test'), ('cargo', 'check'), ('cargo', 'run'), ('cargo', 'doc')]:
             manifest = Path(args[args.index('--manifest-path') + 1])
             self.assertTrue(manifest.is_file())
+            if args[1] == 'doc':
+                self.assertTrue(kwargs['env']['RUSTDOCFLAGS'].endswith(' -D warnings'))
+                if 'CARGO_ENCODED_RUSTDOCFLAGS' in kwargs['env']:
+                    self.assertEqual(kwargs['env']['CARGO_ENCODED_RUSTDOCFLAGS'].split('\x1f')[-2:], ['-D', 'warnings'])
             if args[1] == 'run':
                 consumer = tomllib.loads(manifest.read_text())
                 dependency = consumer['dependencies']['applecider']
@@ -145,8 +156,17 @@ class PreparationTests(unittest.TestCase):
                 self.assertIn('pointer::{decode, Target}', source)
                 self.assertIn('pointer.target.matches(&candidate)', source)
                 self.assertIn('assert!(decode(', source)
-            return 'test result: ok. 1 passed\n'
+            return 'packaged nip19 consumer passed\n' if args[1] == 'run' else 'test result: ok. 0 passed\ntest result: ok. 1 passed\n'
+        if args[0] == sys.executable:
+            self.assertEqual(args[1:], ('-B', 'check.py'))
+            self.assertTrue((kwargs['cwd'] / 'check.py').is_file())
+            self.assertEqual((kwargs['cwd'] / 'examples/events.json').read_bytes(),
+                             (Path(spec.origin).parent / 'behavior/reference/events.json').read_bytes())
+            return ''
         if args[:2] == ('cargo', 'build'):
+            if '--bins' in args:
+                self.assertIn('--locked', args)
+                return ''
             target = Path(args[args.index('--target-dir') + 1])
             # Model Cargo's actual output layout, both before and after explicit --target.
             if '--target' in args:
@@ -178,16 +198,24 @@ class PreparationTests(unittest.TestCase):
         if self.package == 'applecider':
             with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
                 self.assertIn('applecider-0.1.0/src/lib.rs', stream.getnames())
-            self.assertEqual(sum(c[:2] == ('cargo', 'test') for c in self.commands), 2)
+            self.assertEqual(sum(c[:2] == ('cargo', 'test') for c in self.commands), 4)
             self.assertTrue(any(c[:2] == ('cargo', 'check') for c in self.commands))
+            docs = [c for c in self.commands if c[:2] == ('cargo', 'doc')]
+            self.assertEqual(len(docs), 2)
+            for feature in [False, True]:
+                tests = [c for c in self.commands if c[:2] == ('cargo', 'test') and ('--features' in c) == feature]
+                self.assertEqual(len(tests), 2)
+                self.assertTrue(any('--all-targets' in c for c in tests))
+                self.assertTrue(any('--doc' in c for c in tests))
+
             enabled = [c for c in self.commands if c[:2] == ('cargo', 'run')]
             self.assertEqual(len(enabled), 1)
             self.assertNotIn('--offline', enabled[0])
             self.assertIn('nip19-consumer/Cargo.toml', enabled[0][enabled[0].index('--manifest-path') + 1])
-            def fail_optional(*args):
+            def fail_optional(*args, **kwargs):
                 if args[:2] == ('cargo', 'run'):
                     raise subprocess.CalledProcessError(1, args, 'optional consumer failed')
-                return self.command(*args)
+                return self.command(*args, **kwargs)
             with patch.object(release, 'run', side_effect=fail_optional):
                 with self.assertRaises(subprocess.CalledProcessError):
                     release.prepare('0.1.0', self.root / 'failed-optional')
@@ -199,6 +227,70 @@ class PreparationTests(unittest.TestCase):
             build = next(c for c in self.commands if c[:2] == ('cargo', 'build'))
             self.assertIn('--target', build)
             self.assertEqual(identity['target'], self.host)
+
+    def test_each_test_invocation_requires_positive_passed_count(self):
+        for selected in range(4):
+            for stdout in ['', 'test result: ok. 0 passed; 0 failed; 1 ignored\n']:
+                with self.subTest(selected=selected, stdout=stdout):
+                    calls = 0
+                    def empty(*args, **kwargs):
+                        nonlocal calls
+                        result = self.command(*args, **kwargs)
+                        if args[:2] == ('cargo', 'test'):
+                            calls += 1
+                            if calls == selected + 1:
+                                return stdout
+                        return result
+                    output = self.root / f'empty-{selected}-{len(stdout)}'
+                    with patch.object(release, 'run', side_effect=empty):
+                        with self.assertRaisesRegex(ValueError, 'No tests passed'):
+                            release.prepare('0.1.0', output)
+                    self.assertFalse((output / 'SHA256SUMS').exists())
+
+    def test_consumer_requires_exact_success_marker(self):
+        for index, stdout in enumerate(['', 'packaged nip19 consumer passed extra\n',
+                                         'prefix packaged nip19 consumer passed\n']):
+            def noop(*args, **kwargs):
+                result = self.command(*args, **kwargs)
+                return stdout if args[:2] == ('cargo', 'run') else result
+            output = self.root / f'noop-{index}'
+            with self.subTest(stdout=stdout), patch.object(release, 'run', side_effect=noop):
+                with self.assertRaisesRegex(ValueError, 'success marker'):
+                    release.prepare('0.1.0', output)
+            self.assertFalse((output / 'SHA256SUMS').exists())
+
+    def test_encoded_rustdoc_flags_keep_warnings_denied(self):
+        for index, flags in enumerate(['', '-A\x1fwarnings']):
+            with self.subTest(flags=flags), patch.dict(os.environ, {'CARGO_ENCODED_RUSTDOCFLAGS': flags}):
+                release.prepare('0.1.0', self.root / f'encoded-{index}')
+
+    def test_source_identity_refuses_alternate_sources(self):
+        crate = self.root / 'unpacked/applecider-0.1.0'
+        good = dict(name='applecider', source=None, manifest_path=str(crate / 'Cargo.toml'))
+        for packages in [[], [good, good], [dict(good, source='git+file:///other')],
+                         [dict(good, source='registry+https://example.invalid')],
+                         [dict(good, manifest_path=str(self.root / 'other/Cargo.toml'))]]:
+            with self.subTest(packages=packages), patch.object(release, 'run', return_value=json.dumps({'packages': packages})):
+                with self.assertRaisesRegex(ValueError, 'extracted Applecider'):
+                    release.verify_consumer_source(self.root, crate)
+        with patch.object(release, 'run', return_value=json.dumps({'packages': [good]})):
+            release.verify_consumer_source(self.root, crate)
+
+    def test_each_qualification_failure_stops_candidate(self):
+        for boundary in [('cargo', 'doc'), ('cargo', 'build'), (sys.executable, '-B')]:
+            with self.subTest(boundary=boundary):
+                output = self.root / ('failed-' + boundary[1].lstrip('-'))
+                def fail(*args, **kwargs):
+                    if args[:2] == boundary:
+                        raise subprocess.CalledProcessError(1, args, 'qualification failed')
+                    return self.command(*args, **kwargs)
+                with patch.object(release, 'run', side_effect=fail):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        release.prepare('0.1.0', output)
+                self.assertFalse((output / 'SHA256SUMS').exists())
+                package = next(c for c in reversed(self.commands) if c[:2] == ('cargo', 'package'))
+                self.assertFalse(Path(package[package.index('--target-dir') + 1]).parent.exists())
+
 
     def test_unsupported_client_host_rejected_before_artifacts_or_build(self):
         if self.package == 'applecider':
@@ -237,7 +329,7 @@ class CargoPreparationTests(unittest.TestCase):
             sdk.mkdir()
             (sdk / 'src').mkdir()
             (sdk / 'Cargo.toml').write_text('[package]\nname="applecider"\nversion="0.1.0"\nedition="2024"\nlicense="MIT"\ndescription="Release test fixture"\n')
-            (sdk / 'src/lib.rs').write_text('#[derive(Default)] pub struct Store;\npub mod store { pub type EventStore = super::Store; }\npub mod sdk { pub struct WebSocketClient; }\n#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n')
+            (sdk / 'src/lib.rs').write_text('/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\n#[derive(Default)] pub struct Store;\npub mod store { pub type EventStore = super::Store; }\npub mod sdk { pub struct WebSocketClient; }\n#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n')
             (sdk / '.gitignore').write_text('/target\n')
             (sdk / 'CHANGELOG.md').write_text('## [0.1.0]\nLocal fixture.\n')
             if library:
@@ -253,16 +345,30 @@ impl TryFrom<Event> for VerifiedEvent { type Error = (); fn try_from(e: Event) -
 pub mod pointer {
     use super::VerifiedEvent;
     pub struct Pointer { pub target: Target, pub relay_hints: Vec<String> }
-    pub enum Target { Event {} }
-    pub struct Filter { pub ids: Option<Vec<String>> }
+    #[derive(Clone, Copy)] pub struct Key(u8);
+    impl std::str::FromStr for Key { type Err = (); fn from_str(s: &str) -> Result<Self, ()> { Ok(Self(if s.starts_with("17162") { 2 } else { 1 })) } }
+    pub enum Target { Event {}, Address { identifier: String, author: Key, kind: u32 } }
+    pub struct Filter { pub ids: Option<Vec<String>>, pub authors: Option<Vec<String>>, pub kinds: Option<Vec<u64>>, pub tags: std::collections::HashMap<String, Vec<String>> }
     pub fn decode(s: &str) -> Result<Pointer, ()> {
         if s == "nevent1qqs0pnxur8lzawhpw09yr6myhqdwhxdhkc286w35fmk6pmn25nalkns32202q" {
             Ok(Pointer {target: Target::Event {}, relay_hints: vec![]})
+        } else if s.starts_with("naddr1") {
+            Ok(Pointer { target: Target::Address {identifier: "stray".into(), author: Key(1), kind: 0}, relay_hints: vec![] })
         } else { Err(()) }
     }
     impl Target {
-        pub fn filter(&self) -> Filter { Filter { ids: Some(vec!["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".into()]) } }
-        pub fn matches(&self, e: &VerifiedEvent) -> bool { self.filter().ids.unwrap()[0] == e.0.id }
+        pub fn filter(&self) -> Filter {
+            match self {
+                Self::Event {} => Filter { ids: Some(vec!["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".into()]), authors: None, kinds: None, tags: Default::default() },
+                Self::Address { identifier, kind, .. } => Filter {ids: None, authors: Some(vec!["385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd".into()]), kinds: Some(vec![u64::from(*kind)]), tags: [("#d".into(), vec![identifier.clone()])].into() }
+            }
+        }
+        pub fn matches(&self, e: &VerifiedEvent) -> bool {
+            match self {
+                Self::Event {} => self.filter().ids.unwrap()[0] == e.0.id,
+                Self::Address { identifier, author, kind } => author.0 == 1 && u64::from(*kind) == e.0.kind && e.0.tags == vec![vec!["d".to_owned(), identifier.clone()]],
+            }
+        }
     }
 }
 ''')
@@ -276,6 +382,16 @@ pub mod pointer {
                 with (sdk / 'Cargo.toml').open('a') as manifest:
                     manifest.write(f'include = {json.dumps(include)}\n[features]\nnip19=[]\n')
                 (sdk / 'docs').mkdir()
+                feed = sdk / 'docs/feed'
+                feed.mkdir()
+                (feed / 'Cargo.toml.example').write_text('[package]\nname="feed"\nversion="0.1.0"\nedition="2024"\n[dependencies]\napplecider={git="https://example.invalid/sdk",rev="unused"}\n')
+                for name in ['first.rs', 'live.rs', 'relay.rs']:
+                    (feed / name).write_text('fn main() {}\n')
+                (feed / 'relay.rs').write_text('fn main() { assert!(!include_str!("events.json").is_empty()); }\n')
+                (feed / 'check.py').write_text('from pathlib import Path\nimport json\nassert json.loads(Path("examples/events.json").read_text())["OLD_41"]\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\n')
+                (sdk / 'tests/profile_trace/sdk').mkdir(parents=True)
+                (sdk / 'tests/profile_trace/sdk/history.json').write_text('[]')
+                (sdk / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
                 (sdk / 'docs/README.md').write_text('Reader guide.\n')
                 (sdk / 'docs/UPSTREAM.md').write_text('Contributor scratch directory.\n')
             env = dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1', CARGO_HOME=str(root / 'cargo-cache'))
@@ -302,6 +418,31 @@ pub mod pointer {
                 commit(project)
             env['CARGO_NET_OFFLINE'] = 'true'
             run(sys.executable, '-B', str(helper), '0.1.0', '--check', cwd=project)
+            host = run('rustc', '-vV').split('host: ', 1)[1].splitlines()[0]
+            runner_env = {'CARGO_TARGET_' + host.upper().replace('-', '_') + '_RUNNER': 'true'}
+            noop = subprocess.run([sys.executable, '-B', str(helper), '0.1.0',
+                                   str(root / 'noop-tests')], cwd=project,
+                                  env=dict(env, **runner_env), capture_output=True, text=True)
+            self.assertNotEqual(noop.returncode, 0, noop.stdout + noop.stderr)
+            self.assertIn('No tests passed', noop.stderr)
+            self.assertFalse((root / 'noop-tests/SHA256SUMS').exists())
+            if library:
+                source_file = sdk / 'src/lib.rs'
+                original = source_file.read_text()
+                source_file.write_text(original + '\n/// [MissingReleaseItem]\npub struct Warning;\n')
+                run('git', 'add', 'src/lib.rs')
+                run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Add warning control')
+                warning = subprocess.run([sys.executable, '-B', str(helper), '0.1.0',
+                                          str(root / 'warning-artifacts')], cwd=project,
+                                         env=dict(env, CARGO_ENCODED_RUSTDOCFLAGS='-A\x1fwarnings'),
+                                         capture_output=True, text=True)
+                self.assertNotEqual(warning.returncode, 0, warning.stdout + warning.stderr)
+                self.assertIn('MissingReleaseItem', warning.stdout + warning.stderr)
+                self.assertFalse((root / 'warning-artifacts/SHA256SUMS').exists())
+                source_file.write_text(original)
+                run('git', 'add', 'src/lib.rs')
+                run('git', '-c', 'user.name=Release test', '-c', 'user.email=release-test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Restore warning-free fixture')
+                sha = run('git', 'rev-parse', 'HEAD')
             output = root / 'artifacts'
             run(sys.executable, '-B', str(helper), '0.1.0', str(output), cwd=project)
             identity = json.loads((output / 'release.json').read_text())
@@ -313,6 +454,11 @@ pub mod pointer {
                 with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
                     stream.extractall(root / 'installed', filter='data')
                 crate = root / 'installed/applecider-0.1.0'
+                noop_scratch = root / 'noop-pointer'
+                noop_scratch.mkdir()
+                with patch.dict(os.environ, dict(env, **runner_env)):
+                    with self.assertRaisesRegex(ValueError, 'success marker'):
+                        release.check_nip19_consumer(crate, noop_scratch)
                 self.assertEqual((crate / 'docs/README.md').read_text(), 'Reader guide.\n')
                 self.assertFalse((crate / 'docs/UPSTREAM.md').exists())
                 # Same package name, different source. Reject it even without a checkout.
