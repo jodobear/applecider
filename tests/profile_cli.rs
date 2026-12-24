@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
 use tokio_tungstenite::{
   WebSocketStream, accept_async,
   tungstenite::{Error, Message, error::ProtocolError},
@@ -54,6 +54,10 @@ async fn watchdog_reports_pending_phase_at_shared_deadline() {
   .await;
 }
 
+// A sibling fork can keep a pipe reader alive until exec, even with CLOEXEC.
+// One successful update write would leave the follower waiting for another event.
+static SPAWN: Mutex<()> = Mutex::const_new(());
+
 enum Stdout {
   Capture,
   CloseAfterFirstLine,
@@ -75,7 +79,11 @@ struct Output {
 }
 
 impl ProfileProcess {
-  fn spawn(args: &[String], mode: Stdout) -> Self {
+  async fn capture(args: &[String]) -> Self {
+    Self::spawn(args, Stdout::Capture, &SPAWN.lock().await)
+  }
+
+  fn spawn(args: &[String], mode: Stdout, _guard: &MutexGuard<'_, ()>) -> Self {
     let executable = std::env::var_os("PROFILE_EXAMPLE")
       .expect("PROFILE_EXAMPLE must name the built profile example");
     assert!(
@@ -384,7 +392,8 @@ fn report(output: &Output) -> &Value {
 async fn read_import() {
   bounded(async |_| {
     let file = ImportFile::new();
-    let output = ProfileProcess::spawn(&args("read", &[file.argument()]), Stdout::Capture)
+    let output = ProfileProcess::capture(&args("read", &[file.argument()]))
+      .await
       .finish()
       .await;
     check(&output, 0);
@@ -399,7 +408,8 @@ async fn read_import() {
         .contains("2 stored, 0 repeated, 0 refused by the store, 1 rejected")
     );
     let missing = format!("--import={}", file.0.join("missing").display());
-    let output = ProfileProcess::spawn(&args("read", &[missing]), Stdout::Capture)
+    let output = ProfileProcess::capture(&args("read", &[missing]))
+      .await
       .finish()
       .await;
     check(&output, 1);
@@ -414,10 +424,7 @@ async fn read_import() {
 async fn fetch_success() {
   bounded(async |phase| {
     let listener = listener().await;
-    let process = ProfileProcess::spawn(
-      &args("fetch", &[relay_argument(&listener)]),
-      Stdout::Capture,
-    );
+    let process = ProfileProcess::capture(&args("fetch", &[relay_argument(&listener)])).await;
     let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
     peer.eose().await;
@@ -442,10 +449,11 @@ async fn fetch_success() {
 async fn partial_timeout() {
   bounded(async |phase| {
     let listener = listener().await;
-    let process = ProfileProcess::spawn(
-      &args("fetch", &[relay_argument(&listener), "--timeout=1".into()]),
-      Stdout::Capture,
-    );
+    let process = ProfileProcess::capture(&args(
+      "fetch",
+      &[relay_argument(&listener), "--timeout=1".into()],
+    ))
+    .await;
     let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
     let output = finish(process, peer, phase).await;
@@ -471,10 +479,11 @@ async fn partial_timeout() {
 async fn follow_update_after_eose() {
   bounded(async |phase| {
     let listener = listener().await;
-    let mut process = ProfileProcess::spawn(
-      &args("follow", &[relay_argument(&listener), "--seconds=5".into()]),
-      Stdout::Capture,
-    );
+    let mut process = ProfileProcess::capture(&args(
+      "follow",
+      &[relay_argument(&listener), "--seconds=5".into()],
+    ))
+    .await;
     let mut peer = Peer::accept(listener, phase).await;
     peer.event(OLD_41).await;
     peer.eose().await;
@@ -506,7 +515,7 @@ async fn repeated_canonical_url() {
     let listener = listener().await;
     let first = relay_argument(&listener);
     let second = first.replacen("ws://", "WS://", 1) + "/";
-    let process = ProfileProcess::spawn(&args("fetch", &[first, second]), Stdout::Capture);
+    let process = ProfileProcess::capture(&args("fetch", &[first, second])).await;
     let mut peer = Peer::accept(listener, phase).await;
     peer.eose().await;
     let output = finish(process, peer, phase).await;
@@ -528,9 +537,12 @@ async fn repeated_canonical_url() {
 async fn ctrl_c() {
   bounded(async |phase| {
     let listener = listener().await;
+    // Reserve both launches before the fetch deadline starts.
+    let launches = SPAWN.lock().await;
     let process = ProfileProcess::spawn(
       &args("fetch", &[relay_argument(&listener)]),
       Stdout::Capture,
+      &launches,
     );
     // Withholding replies after REQ also keeps the stop listener active.
     let peer = Peer::accept(listener, phase).await;
@@ -538,6 +550,7 @@ async fn ctrl_c() {
       .args(["-s", "INT", &process.child.id().to_string()])
       .status()
       .unwrap();
+    drop(launches);
     assert!(status.success());
     let output = finish(process, peer, phase).await;
     check(&output, 2);
@@ -557,7 +570,7 @@ async fn credentials_rejected_without_connection() {
   bounded(async |_| {
     let listener = listener().await;
     let bad = format!("--relay=ws://user:SECRET@{}/", listener.local_addr().unwrap());
-    let process = ProfileProcess::spawn(&args("fetch", &[relay_argument(&listener), bad]), Stdout::Capture);
+    let process = ProfileProcess::capture(&args("fetch", &[relay_argument(&listener), bad])).await;
     let output = tokio::select! {
       output = process.finish() => output,
       connection = listener.accept() => panic!("rejected input acquired network demand: {connection:?}"),
@@ -575,15 +588,23 @@ async fn credentials_rejected_without_connection() {
 async fn closed_stdout() {
   bounded(async |phase| {
     let listener = listener().await;
+    phase.set("waiting to isolate the stdout pipe");
+    let pipe = SPAWN.lock().await;
     let mut process = ProfileProcess::spawn(
       &args("follow", &[relay_argument(&listener)]),
       Stdout::CloseAfterFirstLine,
+      &pipe,
+    );
+    assert!(
+      ProfileProcess::capture(&[]).now_or_never().is_none(),
+      "sibling launch could inherit the reader"
     );
     let mut peer = Peer::accept(listener, phase).await;
     phase.set("waiting for first profile");
     process.profile(None).await;
     phase.set("waiting for stdout reader to confirm pipe closure");
     process.stdout_finished().await; // Explicit completion follows actual pipe drop.
+    drop(pipe);
     phase.set("sending update EVENT");
     peer.event(OLD_41).await;
     let output = finish(process, peer, phase).await;
