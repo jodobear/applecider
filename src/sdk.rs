@@ -1,8 +1,9 @@
-//! Concurrent reads against one host-driven store.
+//! Concurrent reads against one store.
 //!
 //! All readers share retained events. Use one client per data-sharing policy.
-//! The host authorizes relays and runs the client driver plus the pool driver
-//! for network reads. On success or error, signal shutdown and await both.
+//! Choose a relay factory and use [`ReadSession`] to run both drivers on Tokio.
+//! For manual control use [`Client::open`] and [`RelayPool::new`](crate::relay::RelayPool::new).
+//! On success or error, shut down and await both drivers.
 //! No automatic routing or retries.
 //!
 //! - Read a bounded [page](Client::timeline) or [observe](Client::observe) the
@@ -32,36 +33,28 @@
 //! Make one [history](Client::history) request to an authorized relay.
 //!
 //! ```no_run
-//! use applecider::{Filter, relay::{WebSocketPool, WebSocketRelayFactory},
-//!     sdk::WebSocketClient, store::EventStore,
-//!     streams::Capacity};
+//! use applecider::{Filter, relay::WebSocketRelayFactory, sdk::ReadSession,
+//!     store::EventStore, streams::Capacity};
 //! use std::time::{Duration, SystemTime, UNIX_EPOCH};
 //!
 //! async fn read(url: &str) -> Result<(), Box<dyn std::error::Error>> {
-//!     let (pool, network) = WebSocketPool::new(WebSocketRelayFactory, Default::default())?;
-//!     let relay = pool.relay(url)?;
 //!     let size = Capacity::new(50)?;
-//!     let (client, driver) = WebSocketClient::open(EventStore::new(), Capacity::new(2)?, || {
-//!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-//!     });
-//!     let network = tokio::spawn(network);
-//!     let owner = tokio::spawn(driver);
+//!     let (session, relay) = ReadSession::open(
+//!         WebSocketRelayFactory, url, EventStore::new(), Capacity::new(2)?,
+//!         || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+//!     )?;
 //!     let notes = Filter { kinds: Some(vec![1]), ..Default::default() };
-//!     let mut pages = client.history(&relay, notes, size);
+//!     let mut pages = session.client().history(&relay, notes, size);
 //!     let result = pages.next_page(Duration::from_secs(5)).await;
-//!     client.shutdown();
-//!     let stopped = owner.await;
-//!     pool.shutdown();
-//!     let drained = network.await;
-//!     let store = stopped?;
-//!     drained??;
+//!     let end = session.shutdown().await;
+//!     let stopped = end.shutdown.inspect_err(|e| eprintln!("{e}"));
 //!     if let Some(page) = result? {
-//!         if page.report.is_timeout() {
+//!         if page.report.is_timeout() && let Some(store) = end.store {
 //!             eprintln!("timeout, retained {} events", store.len());
 //!         }
 //!         println!("{:?} {:?}", page.progress, page.report);
 //!     }
-//!     Ok(())
+//!     stopped.map_err(Into::into)
 //! }
 //! ```
 
@@ -73,8 +66,10 @@ mod gap;
 pub use gap::HistoryGap;
 mod history;
 mod routes;
+mod session;
 pub use history::{History, HistoryPage, PageProgress};
 pub use routes::{RelayPurpose, RelayRoutes, RouteError, relay_list_filter};
+pub use session::{ReadSession, SessionEnd, ShutdownError};
 
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};

@@ -2,9 +2,9 @@
 //! timeline and network examples](sdk). Run `cargo run --locked --example recovery`
 //! in the repository to see a slow reader recover a page over loopback.
 //!
-//! For network reads, import [`relay::WebSocketPool`] alongside
-//! [`sdk::WebSocketClient`]. The [history example](sdk) shows how to run both
-//! drivers. On success or failure, signal shutdown and await both tasks.
+//! For network reads, [`sdk::ReadSession`] runs both drivers. The [history
+//! example](sdk) shows how to join them after success or failure. For manual
+//! control, use [`relay::WebSocketPool`] and [`sdk::WebSocketClient`].
 //!
 //! For local imports, convert each [`Event`] to a [`VerifiedEvent`] before
 //! inserting it into an [`EventStore`](store::EventStore). Use
