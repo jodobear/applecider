@@ -285,6 +285,8 @@ class Guidance(unittest.TestCase):
         Path("tools/__init__.py").touch()
         self.base = self.commit()
         for text in ("_Please see `dev/check_`_.", "__See ``dev/check_``__.",
+                     "See **`dev/check_`**--it runs tests.",
+                     "See *`deev/check-g4-suite`*--run it first.",
                      "**_See `dev/check_`_**.", "_Read [guide](tools/__init__.py) and `dev/check_`_."):
             with self.subTest(text=text):
                 self.guide.write_text(text + "\n")
@@ -305,9 +307,18 @@ class Guidance(unittest.TestCase):
             with self.subTest(literal=literal):
                 self.assertEqual(unwrap_emphasis(f"_Read {literal}_."), f"Read {literal}.")
         for path in ("tools/__init__.py", "tools/_entry_/check", "tools/my_file-name",
-                     "tools/_file_.md", "tools/check_", "tools/_check_", "_entry_/check"):
+                     "tools/_file_.md", "tools/check_", "tools/_check_", "_entry_/check",
+                     "_entry_--name/check", "tools/my-_file_-name"):
             with self.subTest(path=path):
                 self.assertEqual(list(referenced_paths(f"See {path}.", set(), set())), [path])
+
+    def test_punctuation_after_emphasized_spans(self):
+        for mark in ("*", "**", "***", "_", "__", "___"):
+            for suffix in ("--run it first.", "-use it.", ".Next", "/other", ".", ", then stop."):
+                for literal in ("`dev/check_`", "``tools/__init__.py``", "[guide](dev/check_)"):
+                    with self.subTest(mark=mark, suffix=suffix, literal=literal):
+                        line = f"See {mark}{literal}{mark}{suffix}"
+                        self.assertEqual(unwrap_emphasis(line), f"See {literal}{suffix}")
 
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")

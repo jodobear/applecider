@@ -12,9 +12,11 @@ LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
-# Keep underscores inside filenames and directory components such as tools/__init__.py.
+# A complete inline span ends before any following punctuation. For plain
+# paths, keep underscores adjoining separators in names like tools/__init__.py.
 EMPHASIS = re.compile(
-    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)(?P=mark)(?![\w/-]|\.\w)",
+    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
+    r"(?:(?<=`)(?P=mark)|(?P=mark)(?![/-]|\.\w))(?!\w)",
     re.DOTALL,
 )
 
@@ -374,7 +376,7 @@ def reference_blocks(text):
 def unwrap_emphasis(text):
     # Find delimiters outside complete code spans and links. Keep offsets
     # identical so every filename comes from the original text.
-    masked = re.sub(INLINE, lambda m: "." * len(m[0]), text)
+    masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
     parts = []
     start = 0
     for pair in EMPHASIS.finditer(masked):
