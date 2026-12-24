@@ -8,6 +8,7 @@ import subprocess
 import time
 
 BIN = Path("target/debug")
+AUTHOR = json.loads(Path("examples/events.json").read_text())
 EXPECTED = """e873c0c18af7cd56ea046516f3b299c265fc23d3e493999def36f37a1f6afb47
 d5465e6049939cdd09f384d553de81c97c81bad1393e7c9c107febd60b008d54
 cd43ecf7b85195c1478a1d9ac2bc9e969654331c796ab15aa2394daef4e79781
@@ -38,7 +39,7 @@ def live_run(url, data, mode):
             child.stdin.flush()
             start = time.monotonic()
             deadline = start + 0.8
-            if line(child.stdout, deadline) != "cached " + ids[2]:
+            if line(child.stdout, deadline) != "cached " + json.loads(data)["id"]:
                 raise RuntimeError("wrong cached note")
             if mode == "silent":
                 # Keep stdin open through the three-second feed deadline.
@@ -52,6 +53,12 @@ def live_run(url, data, mode):
             if line(child.stdout, deadline) != "live " + ids[0]:
                 raise RuntimeError("wrong live note during refresh")
             out, err = child.communicate(timeout=4)
+            if mode == "profile":
+                if child.returncode or err or out != b'profile "alice-x"\nhistory unresolved\n':
+                    raise RuntimeError("profile did not update on the live feed")
+                return
+            if mode == "closed" and b"live read incomplete" not in err:
+                raise RuntimeError("profile timeout hid the live failure")
             if (child.returncode != 1 or out != b"history unresolved\n"
                     or b"profile refresh timed out" not in err):
                 raise RuntimeError("missing profile timeout or history gap")
@@ -69,11 +76,12 @@ def check(mode, data=None):
             url = line(peer.stdout, time.monotonic() + 4)
             if not url.startswith("ws://127.0.0.1:"):
                 raise RuntimeError("fixture did not supply its loopback URL")
-            if mode in ("live", "initial", "silent"):
+            if mode in ("live", "initial", "silent", "profile", "closed"):
                 live_run(url, data, mode)
             else:
                 run = subprocess.run([BIN / "feed", url], capture_output=True, text=True, timeout=4)
-                if (run.returncode != int(bool(mode)) or run.stdout != EXPECTED
+                expected = EXPECTED.splitlines()[1] + "\n" if mode == "partial" else EXPECTED
+                if (run.returncode != int(bool(mode)) or run.stdout != expected
                         or ("incomplete feed" in run.stderr) != bool(mode)):
                     raise RuntimeError("wrong verified rows or diagnostic")
             if peer.wait(timeout=4):
@@ -98,6 +106,7 @@ def refused_cache(data):
             ('{"id":"bad","id":"bad"}', "cache decode failed, supply one signed note as JSON"),
             ('{"kind":2,' + data.decode().lstrip()[1:], "cache decode failed, supply one signed note as JSON"),
             ("x" * 65537, "cache line exceeds 64 KiB, supply one smaller signed note"),
+            (json.dumps(AUTHOR["LOW_42"]), "expected cached note"),
         ]:
             run = subprocess.run([BIN / "live", url], input=raw, capture_output=True,
                                  text=True, timeout=4)
@@ -112,7 +121,10 @@ if __name__ == "__main__":
     refused_cache(cache)
     check(None)
     check("forged")
+    check("partial")
     check("live", cache)
     check("initial", cache)
     check("silent", cache)
-    print("Clean, forged, live, silent and cache refusal checks passed")
+    check("closed", cache)
+    check("profile", (json.dumps(AUTHOR["NOTE_60"]) + "\n").encode())
+    print("Finite, live, profile, interruption and cache refusal checks passed")

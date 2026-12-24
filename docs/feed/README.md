@@ -13,7 +13,7 @@ cp docs/feed/Cargo.toml.example "$project/Cargo.toml"
 cp rust-toolchain.toml docs/feed/check.py "$project/"
 cp docs/feed/first.rs "$project/src/main.rs"
 cp docs/feed/live.rs "$project/src/bin/"
-cp docs/feed/relay.rs tests/profile_trace/sdk/history.json "$project/examples/"
+cp docs/feed/relay.rs tests/profile_trace/sdk/history.json dev/behavior/reference/events.json "$project/examples/"
 cd "$project"
 cargo build --bins --example relay
 ```
