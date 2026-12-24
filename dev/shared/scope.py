@@ -9,6 +9,7 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
+REFERENCE = re.compile(rf"(?P<link>{LINK.pattern})|`(?P<code>[^`]*)`|{PLAIN_PATH.pattern}")
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
 # distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
@@ -339,6 +340,27 @@ def check_references(base, revision, allowed, external):
     check_guidance(revision, changed, allowed, external)
 
 
+def referenced_paths(line, roots):
+    # Keep links in the list so a following path stays explicit even if its
+    # first directory is misspelled. Outside lists, allow prose like tags/releases.
+    end = 0
+    explicit = False
+    for match in REFERENCE.finditer(line):
+        prefix = line[end:match.start()]
+        end = match.end()
+        explicit = (bool(re.search(r"(?i)\b(?:read|see)(?:\s+also)?\s+$", prefix))
+                    or (explicit and prefix.strip().lower() in {",", "and", "or", ", and", ", or"}))
+        if match["link"]:
+            continue  # Link destinations are checked separately.
+        if match["code"] is not None:
+            if explicit and PLAIN_PATH.fullmatch(match["code"]):
+                yield match["code"]
+            continue
+        name = match.group().rstrip(".")
+        if explicit or name.startswith("/") or "." in name or name.split("/")[0] in roots:
+            yield name
+
+
 def check_guidance(revision, changed, allowed, external):
     if not changed or not set(changed) <= set(allowed):
         raise ValueError("no qualifying guidance change")
@@ -360,7 +382,5 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-            for match in PLAIN_PATH.finditer(re.sub(r"`[^`]*`", "", text)):
-                name = match.group().rstrip(".")
-                if name.startswith("/") or "." in name or name.split("/")[0] in roots:
-                    check_target(revision, files, path, name)
+            for name in referenced_paths(line, roots):
+                check_target(revision, files, path, name)
