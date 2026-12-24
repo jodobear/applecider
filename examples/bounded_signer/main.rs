@@ -1,67 +1,28 @@
-//! Run with `cargo run --example bounded_signer`. Uses loopback peers only.
-//! Host supplies signing and approval. No keys, signer protocol or durable grants.
-//! Production hosts must persist intent before dispatch and own signer deadlines.
+//! Run with `cargo run --locked --example bounded_signer`. All peers use loopback.
+//! The host owns the signing key. Only its public identity enters the session.
+mod loopback;
+
 use applecider::{
   Event,
   event::note_draft,
-  relay::{PoolConfig, RelayConfig, RelayIdentity, WebSocketRelayFactory},
+  relay::WebSocketRelayFactory,
   sdk::{AccountSession, Attempt},
   streams::Capacity,
 };
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use loopback::{destination, peer, policy};
+use nostr::{
+  event::{AsyncSignEvent, UnsignedEvent},
+  key::Keys,
+};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-// Recorded host response for this exact draft. Never create or store a private key.
-const SIGNED: &str = r#"{"id":"e70d4db4b3711c26dbed7b7c10dd2710c490b02a8cd4c82f88d4508f117fbd08","pubkey":"385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd","created_at":60,"kind":1,"tags":[],"content":"not a profile","sig":"ce7ce8f2eeec8e95a682144bffef3389627977548e73f8eebe603b21e0b3d2224ac86f6b5c73c9d3ab8fa00deb26d7c100f27287307033460659dc1188e4fecc"}"#;
-
-fn host_reply() -> Event {
-  serde_json::from_str(SIGNED).expect("recorded host event")
-}
-
-fn account() -> AccountSession {
-  AccountSession::new(
-    host_reply().pubkey.parse().expect("recorded public key"),
-    Capacity::new(5).expect("nonzero destination budget"),
-  )
-}
-
-fn destination(peer: &TcpListener) -> RelayIdentity {
-  RelayIdentity::try_new(format!("ws://{}", peer.local_addr().unwrap())).unwrap()
-}
-
-fn policy() -> PoolConfig {
-  PoolConfig::default()
-    .with_retry_attempts(0)
-    .with_relay_config(RelayConfig {
-      publish_timeout: Duration::from_millis(750),
-      ..RelayConfig::default()
-    })
-}
-
-// A peer checks the exact EVENT and rejects any second EVENT on this connection.
-async fn peer(listener: &TcpListener, accepted: Option<bool>) {
-  let (io, _) = listener.accept().await.unwrap();
-  let mut ws = accept_async(io).await.unwrap();
-  let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
-  let event: Value = serde_json::from_str(SIGNED).unwrap();
-  assert_eq!(
-    serde_json::from_str::<Value>(&frame).unwrap(),
-    json!(["EVENT", event])
-  );
-  if let Some(accepted) = accepted {
-    ws.send(Message::text(
-      json!(["OK", event["id"], accepted, "loopback reply"]).to_string(),
-    ))
-    .await
-    .unwrap();
-  }
-  assert!(matches!(
-    ws.next().await,
-    None | Some(Ok(Message::Close(_)))
-  ));
+async fn sign(
+  signer: &impl AsyncSignEvent,
+  draft: &UnsignedEvent,
+) -> Result<Event, Box<dyn std::error::Error>> {
+  let signed = signer.sign_event_async(draft.clone()).await?;
+  Ok(serde_json::from_value(serde_json::to_value(signed)?)?)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -72,17 +33,20 @@ async fn main() {
 }
 
 async fn demo() {
-  let session = account();
-  let draft = note_draft(host_reply().pubkey.parse().unwrap(), 60, "not a profile");
-  // Review every signed field. Freeze the approved value before invoking the host.
+  let signer = Keys::generate();
+  let session = AccountSession::new(signer.public_key(), Capacity::new(5).unwrap());
+  let draft = note_draft(signer.public_key(), 60, "Hello from loopback");
+  // This host approves the fixed demo note. An interactive host asks the user.
   println!("Review draft: {draft:?}");
   let approved = draft.clone();
+  // A timeout drops a pending future. It cannot interrupt synchronous signing
+  // or cancel a request already sent to an external signer.
   let event = tokio::time::timeout(
     Duration::from_secs(2),
     session.sign(
       &draft,
       |candidate| candidate == &approved,
-      async |_| Ok::<_, std::io::Error>(host_reply()),
+      async |request| sign(&signer, request).await,
     ),
   )
   .await
@@ -105,9 +69,9 @@ async fn demo() {
       &config,
       |signed, relay| signed.as_event().id == event.as_event().id && relay != &destinations[4]
     ),
-    peer(&peers[0], Some(true)),
-    peer(&peers[1], Some(false)),
-    peer(&peers[2], None),
+    peer(&peers[0], event.as_event(), Some(true)),
+    peer(&peers[1], event.as_event(), Some(false)),
+    peer(&peers[2], event.as_event(), None),
     async {
       drop(peers[3].accept().await.unwrap());
     }
@@ -120,7 +84,16 @@ async fn demo() {
   assert!(matches!(reports[4].outcome, Attempt::Denied));
   // Results follow input order, including destinations with no network demand.
   for (destination, report) in destinations.iter().zip(reports) {
-    println!("{destination:?}: {:?}", report.outcome);
+    let status = match report.outcome {
+      Attempt::Accepted(_) => "accepted",
+      Attempt::Rejected(_) => "rejected",
+      Attempt::Unknown(_) => "delivery unknown",
+      Attempt::Unsent(_) => "unsent",
+      Attempt::Denied => "denied",
+      Attempt::Setup(_) => "setup failed",
+      _ => "unrecognized outcome",
+    };
+    println!("{destination:?}: {status}");
     report.retirement.expect("driver retired");
   }
   for listener in &peers {

@@ -18,6 +18,8 @@ The [example](examples/recovery.rs) feeds three signed notes through a loopback 
 
 For a standalone Cargo project, start with the [feed reader](docs/feed/README.md).
 
+Run `cargo run --locked --example bounded_signer` to [sign a note](examples/bounded_signer/main.rs) with an ephemeral key and publish it once to loopback relays. A missing acknowledgement leaves delivery unknown.
+
 ## Current API
 
 These links track `master`. See the [changelog](CHANGELOG.md) for version-specific changes.

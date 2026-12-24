@@ -1,5 +1,21 @@
 use super::*;
 use applecider::event::SignError;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+fn host_reply() -> Event {
+  let fixtures: std::collections::HashMap<String, Event> =
+    serde_json::from_str(include_str!("../../dev/behavior/reference/events.json")).unwrap();
+  fixtures["NOTE_60"].clone()
+}
+
+fn account() -> AccountSession {
+  AccountSession::new(
+    host_reply().pubkey.parse().unwrap(),
+    Capacity::new(5).unwrap(),
+  )
+}
 
 #[tokio::test]
 async fn loopback_reports_keep_destinations_and_never_resend() {
@@ -40,6 +56,29 @@ async fn denial_changed_draft_and_invalid_signature_cannot_publish() {
     )
     .await;
   assert!(matches!(invalid, Err(SignError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn switching_accounts_cannot_reuse_draft_approval() {
+  let draft = note_draft(host_reply().pubkey.parse().unwrap(), 60, "not a profile");
+  let other = Keys::generate();
+  let switched = AccountSession::new(other.public_key(), Capacity::new(1).unwrap());
+  let result = switched
+    .sign(
+      &draft,
+      |_| true,
+      async |_| -> Result<Event, ()> { panic!("wrong account reached signer") },
+    )
+    .await;
+  assert!(matches!(result, Err(SignError::Denied)));
+  let result = account()
+    .sign(
+      &draft,
+      |_| true,
+      async |_| sign(&other, &note_draft(other.public_key(), 60, "not a profile")).await,
+    )
+    .await;
+  assert!(matches!(result, Err(SignError::Mismatch)));
 }
 
 #[tokio::test]
@@ -124,10 +163,7 @@ async fn revocation_after_dispatch_keeps_delivery_unknown_and_retires_driver() {
         let mut ws = accept_async(io).await.unwrap();
         let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
         let wire: Value = serde_json::from_str(&frame).unwrap();
-        assert_eq!(
-          wire,
-          json!(["EVENT", serde_json::from_str::<Value>(SIGNED).unwrap()])
-        );
+        assert_eq!(wire, json!(["EVENT", host_reply()]));
         session.revoke();
         assert!(matches!(
           ws.next().await,

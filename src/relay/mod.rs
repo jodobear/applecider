@@ -62,10 +62,11 @@
 //!   // Acceptance is the relay's claim; it proves no delivery to readers.
 //!   Some(Ok(PublishAck { accepted: true, .. })) => {}
 //!   // An explicit rejection, distinct from a transport failure.
-//!   Some(Ok(PublishAck { accepted: false, message })) => eprintln!("rejected: {message}"),
-//!   // Admission failure, timeout, or an indeterminate post-admission loss.
-//!   Some(Err(error)) => eprintln!("publish failed: {error}"),
-//!   None => {}
+//!   Some(Ok(PublishAck { accepted: false, .. })) => eprintln!("rejected"),
+//!   Some(Err(PublishError::Admission(_) | PublishError::CapabilityMissing(_))) => {
+//!     eprintln!("event unsent");
+//!   }
+//!   Some(Err(_)) | None => eprintln!("delivery unknown"),
 //! }
 //!
 //! // Timeout, cancellation or post-admission loss may mean the EVENT arrived.
