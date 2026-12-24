@@ -73,9 +73,10 @@ pub use session::{OpenError, ReadSession, SessionEnd, ShutdownError};
 
 use crate::Filter;
 use crate::client::{FetchEnd, FetchError, RelayFetch};
+use crate::event::VerifiedEvent;
 use crate::profile::{ProfileContent, PubkeyError};
 use crate::relay::{PooledRelay, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket};
-use crate::store::{EventStore, ProfileView, StoreChange, Timeline};
+use crate::store::{EventStore, InsertOutcome, ProfileView, StoreChange, Timeline};
 use crate::streams::{BoxStream, Capacity, Shutdown, StreamError};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::sync::{Arc, Weak};
@@ -169,6 +170,7 @@ pub struct Client<S: TypedRelaySocket> {
 }
 
 enum Command<E> {
+  Import(VerifiedEvent, oneshot::Sender<InsertOutcome>),
   Profile(
     String,
     oneshot::Sender<Result<BoxStream<ProfileView>, PubkeyError>>,
@@ -238,6 +240,21 @@ where
       _ = self.stop.cancelled() => Err(ReadError::Ended),
       result = answered => result,
     }
+  }
+
+  /// Import a verified event into the local store without relay provenance.
+  ///
+  /// Uses the store's admission rules and the driver's clock. Successful
+  /// changes notify local observers; duplicates and refusals keep the revision.
+  /// This does not publish the event or start any relay request.
+  ///
+  /// Returns [`ReadError::Busy`] if the command queue is full, or
+  /// [`ReadError::Ended`] if the driver stops before answering. Dropping this
+  /// future before the driver begins admission skips the import. Once admission
+  /// begins, cancellation cannot roll it back and the outcome may be unknown
+  /// to the caller.
+  pub async fn import(&self, event: VerifiedEvent) -> Result<InsertOutcome, ReadError> {
+    self.call(|reply| Command::Import(event, reply)).await
   }
 
   /// Open a local store watch. No relay request. The watch belongs to
@@ -564,6 +581,17 @@ async fn drive<E: Clone>(
       _ = stop.cancelled() => break,
       command = commands.recv() => match command {
         None => break,
+        Some(Command::Import(event, reply)) => {
+          if !reply.is_closed() && !stop.is_shutdown() {
+            let before = store.revision();
+            let outcome = store.insert(event, None, now());
+            if before != store.revision() {
+              revision.send_replace(store.revision());
+            }
+            // Admission is synchronous; a departed caller cannot undo it.
+            let _ = reply.send(outcome);
+          }
+        }
         Some(Command::Profile(key, reply)) => {
           // A canceled caller no longer needs a result or a new watch.
           if !reply.is_closed() {
