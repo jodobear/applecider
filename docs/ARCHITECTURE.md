@@ -2,15 +2,15 @@
 
 ## Existing client
 
-Current structure checked against [exports](../src/lib.rs) and [manifest](../Cargo.toml). Baseline [f026dca](https://github.com/hzrd149/rustic-applesauce/tree/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9) is single Rust 2024 package, Tokio/native WebSockets. Public wire types remain mutable, unverified. Event deserialization requires an object with each known field exactly once. File import and both EVENT codecs share this rule; codecs decode event fields before a JSON map can discard duplicates. Unknown extension values are validated, then ignored. `VerifiedEvent` checks them through rust-nostr's `nostr` crate (`std` feature only). The [read-only signer](../src/event/readonly.rs) exposes identity and refuses signing. The [SDK](CONCURRENT-READS.md#available-now) offers raw and parsed profile watches. Storage remains in memory. Account management, a relay server and Unix transport remain outside this package. Original [scope](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/PROJECT.md#L26-L49) and [dependency rationale](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/research/STACK.md#L98-L115) explain initial transport boundary. Original planning records remain accessible through pinned Git history.
+[Applecider](../src/lib.rs) ships as one [Rust crate](../Cargo.toml). The native client uses Tokio and WebSockets. The SDK driver owns the in-memory store. Each relay operation reports its own outcome. See [concurrent reads](CONCURRENT-READS.md) for the caller lifecycle.
 
 | Component | Responsibility and source |
 |---|---|
 | Domain values | [event/mod.rs](../src/event/mod.rs): `Event`, `Filter`, replacement keys, newest-first ordering with lower-ID tie-break. `Filter::matches` ignores history limit. |
 | Verification | [verified.rs](../src/event/verified.rs): `VerifiedEvent::try_from(Event)` rejects non-lowercase or wrong-length hex, off-curve keys, kinds above 65535 and empty tags, then recomputes the ID and verifies the signature. Fields stay private and unchanged; no unchecked constructor or deserialization. `VerifyError` returns the rejected event with the failed check. Request filters remain the caller's check. |
 | Profiles | [profile.rs](../src/profile.rs): `ProfileSlot` keeps one author's current kind-0 `VerifiedEvent` using `replace_key` and `candidate_wins`, returning displaced events. `ProfileContent` parses content separately, keeping unknown fields. |
-| Store | [store.rs](../src/store.rs): `EventStore` keeps inserted `VerifiedEvent`s by ID up to its capacity, the relays that sent it, a `ProfileSlot` per author and a revision. One `&mut` insert commits event, sighting and profile change together; local imports credit no relay. Each insert takes the caller's `now` and refuses new profile IDs dated more than 900 seconds after it; exactly 900 is allowed. An already stored verified ID may gain an exact-ID sighting after clock rollback (decision 29). `watch_profile` coalesces to the current profile; `changes` delivers every change in revision order and reports lag. Profile watches start with a current value; the change feed supplies a revision. Both do no relay work. Register the feed, then enumerate `entries` and query current slots under one uninterrupted store borrow for a matching retained-state snapshot. `profiles_of` lists an author's stored profiles best first. Holds 65,536 events by default; past that it evicts the earliest-stored events but never a watched current profile (decision 28). |
-| Client | [client.rs](../src/client.rs): `fetch_into` runs one finite request per caller-chosen `PooledRelay`, checks each candidate against the request filters, verifies it, and inserts it crediting that relay. Returns per-relay counts, including ID mismatches by content shape, undecodable frames and refused future-dated profiles, and how each request ended; a timeout or the caller's stop future keeps what was accepted. `follow_into` applies the same checks to one live subscription per relay until the caller's stop future completes or every subscription has ended, then closes them. `fetch_into` never retries. `follow_into` ignores the handles' retry setting and reconnects a failed subscription only under the caller's `Reconnect` policy, with doubling delays and a cap on failures in a row that resets once the relay sends EOSE again. The report counts reconnects and keeps the latest failure. Only failures a new subscription can fix are reconnected: not CLOSED, a removed relay, a shut-down pool, a stopped socket driver or an invalid request. A request or subscription that falls behind ends there, so a later EOSE cannot mark it complete. No routing yet. |
+| Store | [EventStore](../src/store.rs) commits a verified event, its indexes, sighting and profile change together. Local imports credit no relay. See [retention rules](DECISIONS.md#profiles-and-store). |
+| Client | [Verified ingestion](../src/client.rs) checks the requested filter and signature before crediting a relay. The direct helpers borrow the store throughout the operation. Use the [SDK](../src/sdk.rs) for concurrent access. |
 | Streams | [streams/](../src/streams/mod.rs): `Source`, `Sender`, `Duplex`, lazy `OperationSpec`/`Operation`, bounded views, sharing, operators, driver/shutdown contracts. |
 | Transport | [connection.rs](../src/transport/connection.rs): demand, lifecycle, command admission, cooldown, teardown. [websocket.rs](../src/transport/websocket.rs): finite WebSocket sessions. |
 | Relay protocol | [wire.rs](../src/relay/wire.rs) encodes and decodes NIP-01 JSON. [protocol.rs](../src/relay/protocol.rs) handles capabilities, subscriptions, requests, publication acknowledgments and parent events. |
@@ -112,24 +112,7 @@ Group, pool and protocol error wrappers expose contained errors through `source(
 
 ## Target design
 
-[Decisions](DECISIONS.md) own agreements and rationale. Runtime/state/profile sections describe agreed direction. Optional wire representation remains proposal. Names illustrative; no APIs promised. Preserve package identity and follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). Begin with modules; split into workspace members only for real dependency/platform boundary. See [product responsibilities](PRODUCT.md) and [Rust library reuse](#rust-library-reuse) before choosing dependencies.
-
-| Responsibility | Owns | Dependencies |
-|---|---|---|
-| Core | Canonical event serialization, checked immutable events, exact matching/ordering, fallible typed views, draft transforms | Selected `nostr` values/crypto, pure data; no wire-profile dependencies |
-| Store | Local facts, current versions, per-ID sightings, revisions, snapshots/changes | Core; start in memory |
-| Models | Local queries/projections, profiles/threads | Core, local store reads; explicit account inputs for private views |
-| Relay protocol | Typed messages, request/session transitions, correlation, deadlines, outcomes, cancellation; pure bounded message encoding/decoding | Core; explicit time/connection inputs |
-| Driver | Execution/task ownership, sockets, I/O, timers, bounded queues; WebSocket handshake/extensions, fragmentation, control frames, backpressure, teardown | Protocol decisions, native/browser adapters; session owns selected wire/compression settings |
-| Client | Fetch/watch coordination, route planning, network policy, ingestion | Models, store, relay ops |
-| Account | Identity, signer capabilities, permissions, private state | Explicit client/signer handles |
-| SDK/bindings | Convenient compositions, host integration | Assemble existing responsibilities; host-specific adapters |
-
-### First SDK workflow
-
-[Concurrent reads](CONCURRENT-READS.md#available-now) use one store owner and independent relay operations. The SDK reuses the library's checked ingestion and reports. The host drives the client and pool. Local snapshots and live leases have separate lifetimes.
-
-[Application architecture](APPLICATIONS.md) records the experiments, proposed boundaries, failure cases and conditions for revisiting packaging. [Rust library reuse](#rust-library-reuse) covers dependency choices.
+[Decisions](DECISIONS.md) records the design constraints. Keep the SDK on the same library interfaces available to [other applications](APPLICATIONS.md). Split packages only when a dependency or platform requires it.
 
 ### Rust library reuse
 
@@ -145,15 +128,6 @@ Recommendations below apply to the inspected versions. The production [manifest]
 | Routing and synchronization | Evaluate [`NostrGossip` 0.45.1](https://github.com/nostrdevkit/nostr/blob/2b89c14404428306e10cf01b08f488c595162059/gossip/nostr-gossip/src/lib.rs#L200-L240) for relay recommendations. Apply host policy to each final destination. Try [negentropy 0.5.3](https://crates.io/crates/negentropy/0.5.3) for ID reconciliation. Fetch and verify missing bodies separately. |
 | Durable writes | Compare [NMP's write intents](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md) against cancel, restart and lost acknowledgment cases. Embedding its engine alongside Applecider would add a second owner of routing and publication. Keep it as a reference. |
 
-#### Reproducing the comparisons
-
-Native Rust consumers in temporary projects used Rust 1.100.1 and [signed fixtures](../src/fixtures.rs) at `bb443fb`, before the Applecider rename. The following observations cover only these cases. Other recommendations above come from source review.
-
-- Decode `LOW_42` in both libraries. Round-trip its author and ID through Bech32. Compare local `Filter::matches` with `nostr::filter::Filter::match_event` under default options after JSON decoding. Both accept a kind-0 filter and reject a kind-1 filter and a missing `#t` value. Only rust-nostr matches `{"authors":[]}`, `{"#topic":["x"]}` and `{"&t":["x"]}`. Its last two filters serialize back to `{}`.
-- Insert verified `LOW_42` then `BROKEN_43` into a fresh `EventStore` at time 1000 and an unbounded `MemoryDatabase`. Both retain the newer event. Only `EventStore` still returns the older one by ID, needed for [explicit stale display](DECISIONS.md#profiles-and-store).
-- Enable `local-relay`, `aws_lc_rs` and `rustls-tls-webpki-roots` on `nostr-sdk` 0.45.7 with defaults off. Bind an explicit loopback port, seed `LOW_42` via `add_event`, then use the fork's native pool and `fetch_into` for that author and kind. Verified one accepted event, winner ID, relay sighting, EOSE and pool shutdown. This exercised plaintext loopback only.
-- Reconcile two sealed negentropy vectors at timestamp 42 with one shared ID and one distinct ID per side. Both differences matched. This leaves relay interoperability and full NIP-77 recovery untested.
-
 ### Runtime boundary
 
 Decision 06 keeps Tokio as default native runtime. Functional core stays synchronous, deterministic, runtime-independent. Incrementally apply Sans-I/O principles: protocol rules take state, time, input; return next state and requested effects. Appropriate runtime layers own execution, timers, networking, task lifetimes. Browser/WASM may use browser-native execution and WebSockets.
@@ -166,31 +140,11 @@ The [browser probe](../.github/wasm-probe/src/lib.rs) compiles selected modules 
 
 ### State, execution and delivery
 
-Core/store operations work offline. Importers need no network driver; transport consumers need no database. Scope mutable state to explicit client/store/account handles. No process-wide active client/account. Ordinary mutable access suffices for offline imports; one owner coordinates concurrent updates.
+One owner commits store changes. Scope subscriptions to a client, account and data-sharing policy. Register receivers before sending. Reject unsupported guarantees before dispatch. Preserve error causes, lag and cancellation when adapting streams. A latest-value view may coalesce updates.
 
-- New adapters reject unsupported guarantees before sending. Never invent completion, infer acknowledgment from successful write, silently drop filter.
-- Full event streams preserve lower-layer lifecycle, cancellation, error, lag signals through transformations. Typed translations retain cause. Document what filtered/coalescing views omit and where full stream remains available.
-- Bound queues/fan-out. Define backpressure, observable lag or rejection according to contract. Latest-value view may coalesce; ordered-change consumer must detect loss and recover.
+Use [individual relay operations](../src/client.rs) when provenance matters. Group merging preserves order within a source only. Pool removal invalidates old handles but allows a fresh lookup. Keep commands and cleanup tied to the original session.
 
-Original [lifecycle](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/02-demand-driven-websocket-lifecycle/02-CONTEXT.md), [relay operations](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/03-typed-single-relay-operations/03-CONTEXT.md), [pool/group decisions](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/04-pool-and-multi-relay-composition/04-CONTEXT.md) and [security boundaries](https://github.com/hzrd149/rustic-applesauce/blob/f026dca246b8f3b8cba4ba7c9bcf0fafdc877af9/.planning/phases/03-typed-single-relay-operations/03-SECURITY.md) records explain session boundaries. Scope writes, terminal signals, best-effort cleanup to owning session. Pool removal invalidates stale handles; later lookup gets fresh relay. Group merging preserves per-child order, promises no cross-relay timestamp order. Membership removal cancels that child; membership failure ends owned tree. App owns endpoint policy and safe rendering of untrusted relay text. Original reports describe past intent/evidence; current limits above qualify guarantees.
-
-### Profile call patterns
-
-Use `store.profile` for a local answer and `store.watch_profile` or `client.watch_profile` for a local watch. No network work starts. For an online view, keep the watch open while driving a finite refresh or holding a live lease for the author and kind 0. A timeout changes network status and keeps accepted data. See the [SDK calls](CONCURRENT-READS.md#available-now).
-
-The [profile CLI](../examples/profile/main.rs) continues to use the direct library helpers `fetch_into` and `follow_into`. These borrow the store for the duration of the operation.
-
-### Proposed trusted ingress
-
-1. Caller supplies intent/scope. Planner proposes destinations/filters. Apply app network policy to normalized final destinations, including hints/fallbacks.
-2. Register receive route before send. Keep owning connection, relay source, original filter until validation. Start with individual pooled relay ops to avoid current group deduplication.
-3. Check shape/limits and exact filter. Recompute ID from canonical NIP-01 UTF-8 JSON array `[0, pubkey, created_at, kind, tags, content]`, verify signature with [rust-nostr](https://github.com/nostrdevkit/nostr/blob/90a84d4ed808071b297167f70c5cf044db0d1efd/nostr/src/event/mod.rs#L180-L200). Only checked conversion creates private-field `VerifiedEvent`; no unchecked deserialization/mutation.
-   Preserve strings, Unicode, tag order, empty slots, duplicates, unknown valid kinds. Treat embedded JSON/encrypted content as opaque strings. Same verification library/rules for file, JSON or future negotiated ingress.
-4. Store owner commits event, winner, affected indexes, per-ID sighting together. Later honest duplicate can add source without changing profile content.
-5. Model parses separate typed view. Malformed signed content differs from verification failure or fetch timeout. Unreadable winning profile stays current and reports a parse error (decision 27).
-6. Client reports each relay's completion/uncertainty. EOSE settles one relay's history boundary; live view continues.
-
-### Proposed snapshot/watch contract
+### Snapshot and watch
 
 The in-memory store supports current-state recovery through `changes()` plus borrowed, unordered `entries()`. Register the feed, then enumerate retained verified events and exact-ID sighting sets under the same uninterrupted borrow. Discover authors through rows and query `profile(pubkey)` for actual winners; retained older history may have no current slot after eviction. With an external mutex, keep one guard through registration and copying, then release it before awaiting. On lag, discard the stale projection and repeat registration and traversal. The first later published change has snapshot revision + 1; renewed lag requires another recovery.
 
@@ -198,35 +152,16 @@ This projection excludes private cutoff ranks, insertion age and active watches.
 
 Each consumer owns interest. Dropping releases it immediately; socket closure/flushing may finish later. Explicit shutdown confirms completion. Shared work must preserve account, policy, filter, lifetime boundaries. Replay one item only when that item is whole current answer.
 
-### Proposed writing/privacy contract
+### Signing and publication
 
-Pure draft transforms precede signing. Freeze intended author/fields. Check returned author, intended ID, signature. Store/publish independently; helpers document effects. Local write, relay acceptance, recipient receipt remain distinct.
-
-Optional durable outbox records approved destinations, exact signed event, unresolved outcomes. Re-encoding for another representation never signs again. Recheck permissions before retry. No implicit send after restart. Scope plaintext, private caches, signer work to account. Discard stale approvals after account/session change. Unsigned inner message object never becomes verified public event.
+[Signing](../src/event/signing.rs) checks the returned event against the intended author and draft. [AccountSession](../src/sdk/account.rs) separates signing from publication. Relay acceptance does not establish recipient delivery. Recheck approvals after account changes and restart. Keep private data scoped to the account.
 
 ### Proposed wire representation
 
-JSON stays default and only implementation for now. Optional versioned profile remains proposal, gated by measurements; first new capability remains kind-0 profile CLI. [binostr](https://github.com/jodobear/binostr) stays external experiment/fixture source. Core/store/models depend on Nostr semantics, never negotiated representation.
+[JSON](../src/relay/wire.rs) is the only implemented format. An alternative must preserve signed fields, verification, relay identity and delivery outcomes. [binostr](https://github.com/jodobear/binostr) is an external experiment.
 
-Keep two pure bounded conversions beside relay protocol: typed client message to one complete WebSocket data message; complete data message to untrusted typed relay message. API changes follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). If second representation earns support, start private functions plus concrete selection. Avoid public codec trait, registry, extra crate or intermediate JSON conversion without actual need.
+- Negotiate per physical session with explicit opt-in. Reject unoffered formats and never infer a downgrade from a failed handshake. The current connector discards the handshake response.
+- Bound encoded, decoded and queued bytes. Reject malformed input without committing partial state. Never replay admitted EVENT or AUTH messages on reconnect.
+- Compare equivalent traffic against JSON with and without compression. Measure link bytes, p95 completion time, CPU and peak memory. Require interoperability vectors before adoption.
 
-Future opt-in session contract:
-
-1. Ordinary JSON handshake and UTF-8 JSON in binary messages unchanged. Offer supported versioned subprotocols only on explicit opt-in. Accept one exact offered selection; reject invalid/conflicting/unoffered selection. Never sniff payloads or switch profile mid-session.
-2. Confirmed non-selection before any application write may allow at most one fresh JSON dial without offer. Preserve authorized destination/account/route/TLS policy, cancellation, original deadline; record reason. Opaque handshake failure, denial, TLS error, malformed message grants no fallback authority. Browser errors can be opaque; never infer non-selection from generic failure.
-3. First valid active poll acquires demand. Register actual receiver before write admission; encode after selection through same session. Queued replies, cancellation, best-effort CLOSE stay with original owner. Keep lag/terminal loss observable.
-4. Fresh connection renegotiates. Discard stale commands, approvals, compression state. Never automatically replay admitted EVENT/AUTH; retain uncertainty after unacknowledged write. Reject incompatible pool sharing without changing relay identity/provenance. Account owns signing; AUTH distinct from publication.
-
-Current [encoding](../src/relay/protocol.rs) precedes waiting for open, and connector discards handshake response. Future selection therefore belongs to physical session, never shared latest-codec state. Keep overlay routing below WebSockets.
-
-Bound frames, complete messages, decompressed/reconstructed data, nesting, collections, aggregate queued bytes. Check declared lengths before allocation. Reject truncation, trailing data, duplicate required fields, invalid UTF-8, overflow. Recoverable failures diagnostic; unsafe framing/resource exhaustion ends session. New diagnostics avoid retaining peer payloads; errors retain useful categories and causes. Rejected input causes no partial trusted state, alternate decoding or silent downgrade.
-
-Before implementation, compare packed CBOR/MessagePack with JSON over real WebSockets, matched compression and uncompressed controls. Include mixed/ID-heavy traffic, reconnects, full NIP-77 reconciliation plus verified bodies, direct/multi-hop paths where applicable. Record negotiated settings, summed link bytes, packets, p95 verified-completion time, CPU, peak retained memory; same semantic outcomes required. Measure repeated decode at 1/10/100 concurrent operations. Proposed evaluation targets, not commitments: 15% fewer link bytes or 10% lower p95, without material CPU/memory regression. Require reproducible bounded decoding and independent interoperability vectors. Retaining JSON alone valid.
-
-Evaluate compression separately. [Tungstenite 0.30 handshake](https://github.com/snapview/tungstenite-rs/blob/v0.30.0/src/handshake/client.rs#L272-L290) rejects missing subprotocol echo; current connector exposes no confirmed non-selection. Recheck transport/compression support before designing fallback. If justified later, one optional Cargo feature/dependency set plus runtime opt-in; check default dependency tree/JSON benchmarks for added cost.
-
-### Porting references
-
-Check the [capability inventory](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for omissions and the [semantic checklist](TESTING.md#behavior-across-implementations) for caller-visible differences.
-
-Pinned [Applesauce source](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517) supplies behavioral reference, not Rust API spec. Carry protocol rules, model/routing lessons, signer/account boundaries into applicable modules. Keep framework hooks in hosts. Defer database/binding choices, wallet/payment products, full media services until concrete use case. [Field guide](NOSTR-FIELD-GUIDE.md) owns detailed source-linked examples and intentional policy differences.
+See the [field guide](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for protocol coverage and [porting checks](TESTING.md#behavior-across-implementations) for caller-visible differences.

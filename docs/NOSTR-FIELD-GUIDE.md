@@ -27,7 +27,7 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | core, collapse repeated relay path slashes | Ported | [Identity tests](../src/relay/identity.rs) preserve this [normalization rule](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/helpers/url.ts#L229-L251). |
 | core, store and reactive models | Partial | [Local snapshots and watches](CONCURRENT-READS.md#available-now) cover profiles and bounded timelines. [Insert and parsed profile replays](../tests/behavior_reference/core.rs) exercise independent consumers and stopping callbacks. Insert reports carry IDs and commit details. General model composition remains open. |
 | core, profile relay sightings | Deviated | [Discovery across retained profiles](#1-profile-identity-and-sightings) leaves the winning ID’s own sightings intact. |
-| core, live timeline ties | Deviated | [Same-second replay](READ-EXPERIMENTS.md#timeline) motivates [lower ID first](../tests/timeline.rs) regardless of arrival order. |
+| core, live timeline ties | Deviated | The [pinned model](https://github.com/hzrd149/applesauce/blob/6642bf3925e5cfdfd4e17174c094609c3f6d2517/packages/core/src/models/timeline.ts#L60-L64) can put the last arrival first. Rust uses [lower ID first](../tests/timeline.rs) regardless of arrival order. |
 | core, unsigned profile draft | Ported | [Profile content](../src/profile.rs) edits fields and builds a kind-0 draft at a caller-supplied time. [Draft replay](../tests/behavior_reference/core.rs) checks fields, kind, tags and timestamp. |
 | core and common, typed drafts | Partial | [Plain notes](../src/event/signing.rs) preserve text and explicit time. [Marked replies](../src/event/reply.rs) require verified root and parent notes. [Signing tests](../tests/signing.rs) cover direct and nested replies. Automatic text tags and general factory composition remain open. |
 | common, note threads | Partial | [Verified parent chains](../src/event/thread.rs) identify missing parents within supplied events. [Tests](../tests/signing.rs) cover descendants arriving first, duplicate IDs and invalid paths. Legacy unmarked replies and automatic lookup remain unsupported. |
@@ -39,12 +39,12 @@ Use the [package list at 6642bf39](https://github.com/hzrd149/applesauce/blob/66
 | relay, pool and subscriptions | Partial | [Requests and publication](ARCHITECTURE.md#current-contract-limits) work. Account authentication policy remains open. |
 | relay, abort observations | Ported | [Reference replay](../tests/behavior_reference/relay.rs) wraps [`Shutdown::cancelled`](../src/streams/driver.rs) in a one-item stream. Dropping a waiting view releases its wake registration. |
 | relay, counts and reconciliation | Partial | [COUNT payload validation](../src/relay/count.rs) covers the count, approximation flag and sketch encoding. COUNT requests and reconciliation need caller and fallback policies. See lesson 43. |
-| loaders, timeline paging | Deviated | [Changing caps](READ-EXPERIMENTS.md#timeline) keep gaps visible in the [history cursor](../src/sdk/history.rs). |
+| loaders, timeline paging | Deviated | When a relay [reduces its page cap](../tests/profile_trace/sdk/history.rs), the [history cursor](../src/sdk/history.rs) keeps the ambiguous second unresolved. |
 | loaders, automatic batching and address lookup | Unassessed | Check sharing, cancellation and source scope before choosing a policy. |
 | signers, read-only identity | Ported | [ReadOnlySigner](../src/event/readonly.rs) returns the supplied public key and denies signing through rust-nostr. See [readonly-signer](../tests/behavior_reference.rs). |
 | signers and accounts, active signer and multiple identities | Partial | [Host signing](../src/event/signing.rs) checks approval before dispatch and on reply. The host owns account selection, request correlation and revocation. See lessons 34 and 35. |
 | actions, follow, mute and bookmark writes | Deferred | Need an authorized signer and per-destination outcomes. |
-| react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#which-product-owns-a-feature). |
+| react, framework hooks in the SDK | Rejected | [Hosts own rendering](PRODUCT.md#library-sdk-and-host). |
 | sqlite, persistent event store | Partial | [Unix checkpoints](ARCHITECTURE.md#local-restart-checkpoints) restore retained events and rank history from a trusted local file. SQLite and automatic persistence remain deferred. |
 | wallet and wallet-connect, payments | Deferred | Outside first applications. See lesson 46. |
 | extra, messaging | Deferred | Requires private delivery. |

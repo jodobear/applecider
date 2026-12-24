@@ -64,6 +64,6 @@ Name tests for assertions proved. Default grace duration check proves configured
 
 Unit tests beside implementation; large suites may use sibling `tests.rs`. `tests/` for public-API cross-module behavior.
 
-Test pure rules with a small table of independent expected results. Include both permitted and forbidden cases for shared rules. Exercise races through the real manager with a scripted peer. See [Testing](docs/TESTING.md#choosing-where-a-test-goes) for tool selection.
+Test pure rules with a small table of independent expected results. Include both permitted and forbidden cases for shared rules. Exercise races through the real manager with a [scripted peer](docs/TESTING.md#test-fixtures).
 
 Use controlled time, explicit synchronization. In [group grace test](tests/pool_group.rs), one relay stays silent, preventing every-member completion. For exact deadline, poll without waiting immediately before/at boundary. Open-ended await can advance paused clock past it.
