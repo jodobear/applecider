@@ -42,10 +42,14 @@ python3 dev/release.py VERSION --check
 python3 dev/release.py VERSION /absolute/new/output
 ```
 
-The library candidate tests the extracted crate and compiles a fresh default
-consumer. A second fresh consumer enables `nip19` and runs public pointer
-decoding, exact-filter, verified-match and refusal checks against the extracted
-crate. Both consumers use the packaged source.
+Library candidate runs extracted-crate all-target tests, doctests and warning-free
+docs for default features and `nip19`. Fresh consumers check default API imports
+and execute nevent/naddr filter, verified-match and refusal controls. Cargo
+metadata must resolve exactly the extracted Applecider source for each consumer.
+
+Candidate also copies the standalone `docs/feed` project, replaces its parsed
+Applecider dependency with the extracted path, builds both binaries plus relay,
+and runs `check.py`. Public Git pin compatibility remains a separate check.
 
 Clients require Linux x86-64 GNU host. Candidate never tags or publishes.
 

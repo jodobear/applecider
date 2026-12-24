@@ -3,10 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import tarfile
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -49,14 +51,75 @@ def build_artifacts(package, version, output, scratch):
     with tarfile.open(archive) as stream:
         stream.extractall(unpacked, filter="data")
     crate = unpacked / f"{package}-{version}"
-    run("cargo", "test", "--locked", "--all-targets", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(scratch / "tests"))
-    run("cargo", "test", "--locked", "--doc", "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(scratch / "tests"))
+    for features in [(), ("--features", "nip19")]:
+        common = ("--locked", "--manifest-path", str(crate / "Cargo.toml"),
+                  "--target-dir", str(scratch / "tests"), *features)
+        run("cargo", "test", "--all-targets", *common)
+        run("cargo", "test", "--doc", *common)
+        run("cargo", "doc", "--no-deps", *common,
+            env=dict(os.environ, RUSTDOCFLAGS=os.environ.get("RUSTDOCFLAGS", "") + " -D warnings"))
     consumer = scratch / "consumer"
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text('[package]\nname="release-consumer"\nversion="0.0.0"\nedition="2024"\n[dependencies]\napplecider={path=' + json.dumps(str(crate)) + '}\n')
     (consumer / "src/main.rs").write_text('use applecider::store::EventStore;\nfn main() { let _ = EventStore::default(); let _ = std::mem::size_of::<applecider::sdk::WebSocketClient>(); }\n')
-    run("cargo", "check", "--manifest-path", str(consumer / "Cargo.toml"), "--target-dir", str(scratch / "consumer-target"))
+    verify_consumer_source(consumer, crate)
+    run("cargo", "check", "--locked", "--manifest-path", str(consumer / "Cargo.toml"), "--target-dir", str(scratch / "consumer-target"))
     check_nip19_consumer(crate, scratch)
+    check_feed_consumer(crate, scratch)
+
+
+def verify_consumer_source(consumer, crate):
+    """Resolve the complete graph, then refuse every other Applecider source."""
+    metadata = json.loads(run("cargo", "metadata", "--format-version", "1",
+                              "--manifest-path", str(consumer / "Cargo.toml")))
+    packages = [p for p in metadata["packages"] if p["name"] == "applecider"]
+    if len(packages) != 1 or packages[0]["source"] is not None or Path(
+            packages[0]["manifest_path"]).resolve() != (crate / "Cargo.toml").resolve():
+        raise ValueError("Consumer must resolve only the extracted Applecider crate")
+
+
+def check_feed_consumer(crate, scratch):
+    """Run the standalone guide against this archive, separately from its Git pin."""
+    consumer = scratch / "feed-consumer"
+    (consumer / "src/bin").mkdir(parents=True)
+    (consumer / "examples").mkdir()
+    guide = crate / "docs/feed"
+    manifest = tomllib.loads((guide / "Cargo.toml.example").read_text())
+    # Override the whole dependency table structurally. No pin-text substitution.
+    manifest["dependencies"]["applecider"] = {"path": str(crate)}
+    text = ""
+    for section, values in manifest.items():
+        text += "[" + section + "]\n"
+        for key, value in values.items():
+            if isinstance(value, dict):
+                value = "{" + ",".join(k + "=" + json.dumps(v) for k, v in value.items()) + "}"
+            else:
+                value = json.dumps(value)
+            text += key + "=" + value + "\n"
+    (consumer / "Cargo.toml").write_text(text)
+    for source, destination in [
+        (guide / "first.rs", "src/main.rs"), (guide / "live.rs", "src/bin/live.rs"),
+        (guide / "relay.rs", "examples/relay.rs"), (guide / "check.py", "check.py"),
+        (crate / "tests/profile_trace/sdk/history.json", "examples/history.json"),
+        (crate / "rust-toolchain.toml", "rust-toolchain.toml"),
+    ]:
+        shutil.copy2(source, consumer / destination)
+    verify_consumer_source(consumer, crate)
+    run("cargo", "build", "--locked", "--bins", "--example", "relay",
+        "--manifest-path", str(consumer / "Cargo.toml"), "--target-dir", str(consumer / "target"))
+    run(sys.executable, "-B", "check.py", cwd=consumer)
+
+
+def event_fields(event):
+    """Keep the signed fixture's fields intact in the Rust consumer."""
+    def literal(value):
+        if isinstance(value, str):
+            return json.dumps(value, ensure_ascii=False) + ".into()"
+        if isinstance(value, list):
+            return "vec![" + ",".join(map(literal, value)) + "]"
+        return str(value)
+    return ",".join(name + ":" + literal(event[name])
+                    for name in ["id", "pubkey", "created_at", "kind", "tags", "content", "sig"])
 
 
 def check_nip19_consumer(crate, scratch):
@@ -66,11 +129,8 @@ def check_nip19_consumer(crate, scratch):
     (consumer / "Cargo.toml").write_text(
         '[package]\nname="release-nip19-consumer"\nversion="0.0.0"\nedition="2024"\n'
         '[dependencies]\napplecider={path=' + json.dumps(str(crate)) + ',features=["nip19"]}\n')
-    fixture = json.loads((crate / "dev/behavior/reference/events.json").read_text())["OLD_41"]
-    fields = ",".join(name + ":" + (json.dumps(fixture[name]) + ".into()" if isinstance(fixture[name], str)
-                                   else "vec![]" if name == "tags" else str(fixture[name]))
-                      for name in ["id", "pubkey", "created_at", "kind", "tags", "content", "sig"])
-    if fixture["tags"]:
+    fixtures = json.loads((crate / "dev/behavior/reference/events.json").read_text())
+    if fixtures["OLD_41"]["tags"]:
         raise ValueError("Expected untagged packaged pointer fixture")
     source = r'''use applecider::{Event, VerifiedEvent, pointer::{decode, Target}};
 fn main() {
@@ -86,11 +146,31 @@ fn main() {
     assert!(decode("not-a-pointer").is_err());
     assert!(decode("note1lrxdcx0796aww8x2g84khwq6awvh0dky05arxzacmr4xlf0m4d8qd6x3t7").is_err());
     assert!(decode(&text[..text.len()-1]).is_err());
+    let address = decode("naddr1qqzhxarjv9usygpctsaxas9e64ayxvxm6c5ynzd7t0gqusw9xhuu5wdk4e79yxupe5psgqqqqqqq6tf5nt").expect("public naddr");
+    let named = Event { NAMED_FIXTURE };
+    let named = VerifiedEvent::try_from(named).expect("verified address fixture");
+    let filter = address.target.filter();
+    assert!(filter.ids.is_none());
+    assert_eq!(filter.authors.as_deref(), Some(["385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd".to_owned()].as_slice()));
+    assert_eq!(filter.kinds.as_deref(), Some([0].as_slice()));
+    assert_eq!(filter.tags.get("#d"), Some(&vec!["stray".to_owned()]));
+    assert!(address.relay_hints.is_empty());
+    assert!(address.target.matches(&named));
+    assert!(!pointer.target.matches(&named));
+    assert!(!address.target.matches(&candidate));
+    if let Target::Address { identifier, author, kind } = address.target {
+        assert!(!Target::Address { identifier: "other".into(), author, kind }.matches(&named));
+        assert!(!Target::Address { identifier: identifier.clone(), author, kind: 1 }.matches(&named));
+        assert!(!Target::Address { identifier, author: "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917".parse().unwrap(), kind }.matches(&named));
+    } else { panic!("expected address"); }
     println!("packaged nip19 consumer passed");
 }
 '''
-    (consumer / "src/main.rs").write_text(source.replace("FIXTURE", fields))
-    run("cargo", "run", "--manifest-path", str(consumer / "Cargo.toml"),
+    (consumer / "src/main.rs").write_text(
+        source.replace("NAMED_FIXTURE", event_fields(fixtures["STRAY_D_44"]))
+              .replace("FIXTURE", event_fields(fixtures["OLD_41"])))
+    verify_consumer_source(consumer, crate)
+    run("cargo", "run", "--locked", "--manifest-path", str(consumer / "Cargo.toml"),
         "--target-dir", str(scratch / "nip19-consumer-target"))
 
 
