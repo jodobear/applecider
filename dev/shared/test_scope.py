@@ -267,6 +267,37 @@ class Guidance(unittest.TestCase):
                     self.assertFalse(plain(old, new))
                     self.assertFalse(plain(new, old))
 
+    def test_unchanged_command_before_edited_arguments(self):
+        Path("README.md").write_text("Guide.\n")
+        for label in ("kili", "_kili_", "echo"):
+            prefix = f"Read [{label}](README.md)\n"
+            self.guide.write_text(prefix)
+            self.base = self.commit()
+            for suffix in ("Pipsqueak and\nKomori.\n", ""):
+                self.guide.write_text(prefix + suffix)
+                with self.subTest(label=label, adding=bool(suffix)):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_edits_must_preserve_block_boundaries(self):
+        for old, new in (
+            ("Read kili\n\nRead results.", "Read kili\nRead results."),
+            ("Read kili\nRead results.", "Read kili\nKeep the evidence."),
+            ("Read results.\nkili id", "Keep the evidence.\nkili id"),
+            ("Read kili\n\nKeep results.", "Read kili\nRead results.\n\nKeep results."),
+            ("Read kili\n", "Read kili\n  Read results.\n"),
+            ("- Read kili\n", "- Read kili\nRead results.\n"),
+            ("Read kili\n", "Read kili\n- Read results.\n"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertFalse(plain(old, new))
+                self.assertFalse(plain(new, old))
+        for prefix in ("Read kili\n\n", "## Review\n", "- Check results.\n"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(plain(prefix + "- Read results.\n", prefix + "- Keep results.\n"))
+        self.assertTrue(plain("Check results.\n## Review", "Read results.\n## Review"))
+        self.assertTrue(plain("Read results.\n\nRead kili", "Check results.\n\nRead kili"))
+
     def test_bare_commands_have_no_argument_limit(self):
         for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
                      "- tool one two three four", "  * tool\tone two three  ",

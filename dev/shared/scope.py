@@ -48,8 +48,17 @@ def edits(old, new):
     before, after = old.split("\n"), new.split("\n")
     for tag, i, j, k, end in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
         if tag != "equal":
-            yield before[i:j]
-            yield after[k:end]
+            yield before, i, j
+            yield after, k, end
+
+
+def boundary(lines, index):
+    if index == 0 or index == len(lines):
+        return True
+    left, right = lines[index - 1], lines[index]
+    return (not left.strip(" \r") or not right.strip(" \r")
+            or re.match(r"^#{1,6} ", left) or re.match(r"^#{1,6} ", right)
+            or (left.startswith("- ") and right.startswith("- ")))
 
 
 def continuation(lines, index):
@@ -118,7 +127,12 @@ def plain(old, new):
                      r"|\r(?!\n)|[\x00\t\v\f\x1c-\x1e\x85\u2028\u2029]", text)
            for text in (old, new)):
         return False
-    for lines in edits(old, new):
+    for document_lines, start, end in edits(old, new):
+        # A soft line break can attach new arguments to an unchanged command.
+        # Check the empty side too when adding or removing a paragraph break.
+        if not boundary(document_lines, start) or not boundary(document_lines, end):
+            return False
+        lines = document_lines[start:end]
         for index, line in enumerate(lines):
             if heading := re.fullmatch(r"#{1,6} (.+)", line.strip()):
                 if heading[1] not in HEADINGS:
