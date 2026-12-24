@@ -57,22 +57,20 @@
 //! let driver = tokio::spawn(driver);
 //! let relay = Relay::new(Nip01Codec::new(socket));
 //! let safe: OperationSpec<PublishAck, PublishError<ManagedSocketEvent>, ()> =
-//!   relay.publish_with_timeout(event.clone(), Duration::from_secs(10));
+//!   relay.publish_with_timeout(event, Duration::from_secs(10));
 //! match safe.activate().next().await {
 //!   // Acceptance is the relay's claim; it proves no delivery to readers.
 //!   Some(Ok(PublishAck { accepted: true, .. })) => {}
 //!   // An explicit rejection, distinct from a transport failure.
-//!   Some(Ok(PublishAck { accepted: false, message })) => eprintln!("rejected: {message}"),
-//!   // Admission failure, timeout, or an indeterminate post-admission loss.
-//!   Some(Err(error)) => eprintln!("publish failed: {error}"),
-//!   None => {}
+//!   Some(Ok(PublishAck { accepted: false, .. })) => eprintln!("rejected"),
+//!   Some(Err(PublishError::Admission(_) | PublishError::CapabilityMissing(_))) => {
+//!     eprintln!("event unsent");
+//!   }
+//!   Some(Err(_)) | None => eprintln!("delivery unknown"),
 //! }
 //!
-//! // Advanced opt-in: retry preserves emitted values and may duplicate work.
-//! let risky = relay.publish_attempt(event).retry(1, |error| {
-//!   matches!(error, PublishError::Indeterminate { .. })
-//! });
-//! let _outcome = risky.activate().next().await;
+//! // Timeout, cancellation or post-admission loss may mean the EVENT arrived.
+//! // Keep that outcome unknown. A new attempt needs separate host approval.
 //!
 //! relay.shutdown();
 //! driver.await??;
