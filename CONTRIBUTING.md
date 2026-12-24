@@ -14,6 +14,37 @@ Name caller problem and observable acceptance. Add useful reproduction, prior ar
 
 Example: relay replies before initiating operation listens. Success means immediate EOSE reaches request, immediate OK reaches publisher, delayed replies still work.
 
+## Cross-project coordination
+
+This process covers [Applecider](https://github.com/jodobear/applecider),
+[Kili](https://github.com/jodobear/kili),
+[Pipsqueak](https://github.com/jodobear/pipsqueak) and
+[Komori](https://github.com/jodobear/komori).
+
+Authorization to work on a task includes the issue reports, technical comments,
+cross-links and scoped PRs needed to complete that task across these four
+repositories. Continue that coordination without requesting permission again.
+Keep the work within the authorized outcome and use each repository's existing
+owner for delivery and overlapping changes.
+
+- Search existing issues and PRs first. Keep one owning issue in the repository
+  that owns the fix. Open a second linked issue only for a distinct action in
+  another project. Skip duplicate reports and routine status mirrors.
+- Include the smallest reproducer, exact revisions, expected and observed
+  behavior, cleanup and the blocked caller. Link the fixing PR. Return consumer
+  verification results to the owning issue or PR and close only after its
+  acceptance is met.
+- Push scoped PRs and complete authorized merges when independent review and
+  all required checks pass on the current head. Verify the merged tree and
+  affected consumers. Follow each repository's check matrix and ownership rules.
+- Inspect outgoing text, patches, attachments and metadata before publication.
+  Keep credentials, private evidence and local setup details private. Publish
+  only the project facts and verification needed for the action.
+
+Third-party repositories, tags, releases, public network trials and permission
+changes retain their separate approval requirements. Tool approval failures
+remain blockers to resolve through the normal approval process.
+
 ## Upstream contributions
 
 - Record Applesauce bugs, test gaps and docs opportunities in [contribution log](docs/UPSTREAM.md) when found. Link existing evidence; label unverified claims.
