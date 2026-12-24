@@ -128,11 +128,23 @@ class PreparationTests(unittest.TestCase):
             (fixture / 'src/lib.rs').write_text('pub struct Fixture;\n')
             archive = target / 'package' / 'applecider-0.1.0.crate'
             archive.parent.mkdir()
+            (fixture / 'dev/behavior/reference').mkdir(parents=True)
+            shutil.copy(Path(spec.origin).parent / 'behavior/reference/events.json', fixture / 'dev/behavior/reference/events.json')
             with tarfile.open(archive, 'w:gz') as stream:
                 stream.add(fixture, arcname='applecider-0.1.0')
             return ''
-        if args[:2] in [('cargo', 'test'), ('cargo', 'check')]:
-            self.assertTrue(Path(args[args.index('--manifest-path') + 1]).is_file())
+        if args[:2] in [('cargo', 'test'), ('cargo', 'check'), ('cargo', 'run')]:
+            manifest = Path(args[args.index('--manifest-path') + 1])
+            self.assertTrue(manifest.is_file())
+            if args[1] == 'run':
+                consumer = tomllib.loads(manifest.read_text())
+                dependency = consumer['dependencies']['applecider']
+                self.assertEqual(dependency['features'], ['nip19'])
+                self.assertTrue(Path(dependency['path']).is_relative_to(manifest.parent.parent / 'unpacked'))
+                source = (manifest.parent / 'src/main.rs').read_text()
+                self.assertIn('pointer::{decode, Target}', source)
+                self.assertIn('pointer.target.matches(&candidate)', source)
+                self.assertIn('assert!(decode(', source)
             return 'test result: ok. 1 passed\n'
         if args[:2] == ('cargo', 'build'):
             target = Path(args[args.index('--target-dir') + 1])
@@ -168,6 +180,17 @@ class PreparationTests(unittest.TestCase):
                 self.assertIn('applecider-0.1.0/src/lib.rs', stream.getnames())
             self.assertEqual(sum(c[:2] == ('cargo', 'test') for c in self.commands), 2)
             self.assertTrue(any(c[:2] == ('cargo', 'check') for c in self.commands))
+            enabled = [c for c in self.commands if c[:2] == ('cargo', 'run')]
+            self.assertEqual(len(enabled), 1)
+            self.assertNotIn('--offline', enabled[0])
+            self.assertIn('nip19-consumer/Cargo.toml', enabled[0][enabled[0].index('--manifest-path') + 1])
+            def fail_optional(*args):
+                if args[:2] == ('cargo', 'run'):
+                    raise subprocess.CalledProcessError(1, args, 'optional consumer failed')
+                return self.command(*args)
+            with patch.object(release, 'run', side_effect=fail_optional):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    release.prepare('0.1.0', self.root / 'failed-optional')
         else:
             with tarfile.open(output / f'{self.package}-0.1.0-{self.host}.tar.gz') as stream:
                 self.assertEqual(stream.extractfile(self.package).read(), b'fixture binary\n')
@@ -218,12 +241,40 @@ class CargoPreparationTests(unittest.TestCase):
             (sdk / '.gitignore').write_text('/target\n')
             (sdk / 'CHANGELOG.md').write_text('## [0.1.0]\nLocal fixture.\n')
             if library:
-                (sdk / 'dev').mkdir()
+                # This tiny API models the release helper's consumer wiring only.
+                # Actual pointer verification is exercised against the real crate separately.
+                with (sdk / 'src/lib.rs').open('a') as code:
+                    code.write(r'''
+pub struct Event { pub id: String, pub pubkey: String, pub created_at: u64, pub kind: u64,
+    pub tags: Vec<Vec<String>>, pub content: String, pub sig: String }
+pub struct VerifiedEvent(Event);
+impl TryFrom<Event> for VerifiedEvent { type Error = (); fn try_from(e: Event) -> Result<Self, ()> { Ok(Self(e)) } }
+#[cfg(feature="nip19")]
+pub mod pointer {
+    use super::VerifiedEvent;
+    pub struct Pointer { pub target: Target, pub relay_hints: Vec<String> }
+    pub enum Target { Event {} }
+    pub struct Filter { pub ids: Option<Vec<String>> }
+    pub fn decode(s: &str) -> Result<Pointer, ()> {
+        if s == "nevent1qqs0pnxur8lzawhpw09yr6myhqdwhxdhkc286w35fmk6pmn25nalkns32202q" {
+            Ok(Pointer {target: Target::Event {}, relay_hints: vec![]})
+        } else { Err(()) }
+    }
+    impl Target {
+        pub fn filter(&self) -> Filter { Filter { ids: Some(vec!["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".into()]) } }
+        pub fn matches(&self, e: &VerifiedEvent) -> bool { self.filter().ids.unwrap()[0] == e.0.id }
+    }
+}
+''')
+                (sdk / 'dev/behavior/reference').mkdir(parents=True)
+                shutil.copy(helper.parent / 'behavior/reference/events.json', sdk / 'dev/behavior/reference/events.json')
+            if library:
+                (sdk / 'dev').mkdir(exist_ok=True)
                 shutil.copy(helper.with_name('consumer'), sdk / 'dev')
                 # Exercise the real package selection against both kinds of documentation.
                 include = tomllib.loads((helper.parent.parent / 'Cargo.toml').read_text())['package']['include']
                 with (sdk / 'Cargo.toml').open('a') as manifest:
-                    manifest.write(f'include = {json.dumps(include)}\n')
+                    manifest.write(f'include = {json.dumps(include)}\n[features]\nnip19=[]\n')
                 (sdk / 'docs').mkdir()
                 (sdk / 'docs/README.md').write_text('Reader guide.\n')
                 (sdk / 'docs/UPSTREAM.md').write_text('Contributor scratch directory.\n')
