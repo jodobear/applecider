@@ -37,7 +37,7 @@ Give history its own time range, page budget and deadline. A relay can ignore `l
 
 EOSE ends a finite request even if the store refused an insert. Check `dropped` and local results before reporting an empty page. A cancelled page leaves the cursor unchanged.
 
-For resumable history, save a [`HistoryGap`](../src/sdk/gap.rs) for each unresolved second before persisting the new cursor. Its filter narrows a retry to that second. Even a successful retry cannot prove all events arrived.
+On Unix, save a [`HistoryGap`](../src/sdk/gap.rs) for each unresolved second before persisting the new cursor. Its filter narrows a retry to that second. Even a successful retry cannot prove all events arrived.
 
 ## Read-only relay pools
 

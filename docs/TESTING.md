@@ -98,7 +98,8 @@ dev/downstream "$APP_CHECKOUT" "$APP_SHA" "$SDK_SHA" "$OUT"
 python3 -B dev/test-downstream.py
 ```
 
-- The helper runs the committed `dev/check-sdk` twice offline. Uncommitted edits have no effect. Use a temporary consumer commit for SDK version or caller migrations and retain the original baseline.
+- The helper runs the committed `dev/check-sdk` twice with Cargo offline. The script inherits the environment. Never run unreviewed revisions with private sources or credentials.
+- Uncommitted edits have no effect. Use a temporary consumer commit for SDK version or caller migrations and retain the original baseline.
 - Check Cargo resolution, enabled features, test names, counts and outcomes. Kili covers client and scripted relay. Preserve `nip19` and the shared `bech32` resolution when enabled. Pipsqueak may report its historical runner name, `Timeline`.
 - Require exit zero and a passing pair. Keep `summary.json` and both logs private. Record failures and missing evidence. Test desktop or terminal behavior separately.
 - On a pin change, inspect `pair.diff` and `other_pin_files`. Run `git apply --check "$OUT/pair.diff"` in the app checkout. Verify the final Git dependency with the app's normal locked checks.
