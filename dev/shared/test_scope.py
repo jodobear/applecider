@@ -266,6 +266,10 @@ class Guidance(unittest.TestCase):
                 with self.subTest(marker=marker, fence=fence):
                     self.assertFalse(plain(old, new))
                     self.assertFalse(plain(new, old))
+                    # Blank lines isolate the fence check from edit boundaries.
+                    isolated = opening + "\n" + new.removeprefix(opening)
+                    self.assertFalse(plain(old, isolated))
+                    self.assertFalse(plain(isolated, old))
 
     def test_unchanged_command_before_edited_arguments(self):
         Path("README.md").write_text("Guide.\n")
