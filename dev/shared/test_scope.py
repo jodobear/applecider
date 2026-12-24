@@ -229,6 +229,47 @@ class Guidance(unittest.TestCase):
                     self.assertFalse(self.select())
                 self.base = self.head
 
+    def test_command_prompts_in_committed_guides(self):
+        prose = self.guide.read_text()
+        self.base = self.commit()
+        for example in ("Check output with: wc README.md AGENTS.md\nKeep the result.",
+                        "Check output with ls ."):
+            for content in (prose + "\n" + example + "\n", prose):
+                self.guide.write_text(content)
+                with self.subTest(example=example, adding=content != prose):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_command_context_does_not_depend_on_the_executable_name(self):
+        for text in ("Check output with tool input.", "Read results using newtool input.",
+                     "Check results via [tool](README.md) input.", "Check results: tool input.",
+                     "Check results [with](README.md) tool input.", "Check output with\nall files.",
+                     "Check results WITH tool input.", "Read results. Example tool input.",
+                     "Check results. Try tool input.", "Check results like tool input.",
+                     "Check results; tool input.", "Check tool .", "Read tool 123.",
+                     "Read [Check ls .](README.md).", "Read [Check ls 123](README.md).",
+                     "Check output from wc src tests.", "Check results by running wc src tests.",
+                     "Check results such  as tool input.", "Check results. Use ls src tests.",
+                     "Read results from tool input.", "Read output tool input.",
+                     "Check results by tool input.", "Check results after running tool input.",
+                     "Check results after executing tool input.", "Check results invoking tool input.",
+                     "Check results. Use one tool input.", "Check results. Enter tool input.",
+                     "Check results. Type tool input.", "Check commands tool input.",
+                     "Check wc README.md AGENTS.md.", "Read tool README.md.",
+                     "Read [tool](README.md) AGENTS.md.", "Check tool docs/input.",
+                     "Read tool and docs/input.", "Read docs/input and tool args.",
+                     "Read results with linked issues tool input."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read results.", text))
+                self.assertFalse(plain(text, "Read results."))
+        for text in ("Keep any needed issue where the fix belongs, with linked issues only for distinct actions.",
+                     "Record reproductions, revisions, fixing PRs and verification; skip routine mirrors.",
+                     "Use one GitHub issue in the repository that owns the fix.",
+                     "Follow the review rules. Use the existing project owner.",
+                     "Read README.md and .github/workflows/ci.yml.", "Read [rules](README.md) and docs/input."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Read results.", text))
+
     def test_quotes_are_not_command_boundaries(self):
         for name in ('ki"li"', "k'i'li", "ki''li", 'ki""li', '"new-tool"', "'s'",
                      "'echo'", '"Pipsqueak"', "'komori'", "kili'", 'kili"', "ki'sli",

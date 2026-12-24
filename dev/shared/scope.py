@@ -101,6 +101,37 @@ def sentence(text, line):
             or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
 
 
+def prose_words(text):
+    return all(re.fullmatch(r"[A-Za-z]+(?:[-'][A-Za-z]+)*[.,!]?", word) for word in text.split())
+
+
+def prose_context(text, line):
+    # An unfamiliar executable after a prompt looks like any other word.
+    # Check visible text, including link labels, before any project list rewrite.
+    prompts = text.removesuffix(", with linked issues only for distinct actions.")
+    if re.search(r"(?i)\b(?:with|using|via|like|try|examples?|commands?|type|enter|such|"
+                 r"output|from|by|running|invoking|executing)\b", prompts):
+        return False
+    if re.search(r"(?i)\buse\b(?! (?:one (?:GitHub issue|in the repository)|"
+                 r"the existing project owner|each (?:project|repository)'s existing)\b)", text):
+        return False
+    # Accept words with attached punctuation. Keep reviewed coordination
+    # clauses, but never treat arbitrary text after a shell separator as prose.
+    words = text.removesuffix("; skip routine mirrors.").replace("tags/releases,", "tags,")
+    if prose_words(words):
+        return True
+    # Paths can also be command arguments. Accept only explicit references.
+    source = line.strip()
+    if not source.startswith(("Read ", "See ")) or not source.endswith("."):
+        return False
+    references = source.split(" ", 1)[1][:-1].split(" and ")
+    for ref in references:
+        link = SIMPLE_LINK.fullmatch(ref)
+        if not (prose_words(link[1]) if link else PLAIN_PATH.fullmatch(ref)):
+            return False
+    return True
+
+
 def executable(text):
     # Only reviewed document suffixes are unambiguous in visible prose.
     # Link destinations are validated separately, including on full runs.
@@ -153,6 +184,7 @@ def plain(old, new):
                 return False
             text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
             if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*_?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
+                    or not prose_context(text, line)
                     or executable(text)
                     or (not sentence(text, line) and not continuation(lines, index))
                     or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
