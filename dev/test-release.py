@@ -182,7 +182,7 @@ class PreparationTests(unittest.TestCase):
             self.assertTrue(any(c[:2] == ('cargo', 'check') for c in self.commands))
             enabled = [c for c in self.commands if c[:2] == ('cargo', 'run')]
             self.assertEqual(len(enabled), 1)
-            self.assertIn('--offline', enabled[0])
+            self.assertNotIn('--offline', enabled[0])
             self.assertIn('nip19-consumer/Cargo.toml', enabled[0][enabled[0].index('--manifest-path') + 1])
             def fail_optional(*args):
                 if args[:2] == ('cargo', 'run'):

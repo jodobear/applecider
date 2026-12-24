@@ -90,7 +90,7 @@ fn main() {
 }
 '''
     (consumer / "src/main.rs").write_text(source.replace("FIXTURE", fields))
-    run("cargo", "run", "--offline", "--manifest-path", str(consumer / "Cargo.toml"),
+    run("cargo", "run", "--manifest-path", str(consumer / "Cargo.toml"),
         "--target-dir", str(scratch / "nip19-consumer-target"))
 
 
