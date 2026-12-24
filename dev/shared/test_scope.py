@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from shared import passed_pr
-from shared.scope import check_guidance, check_references, git, guidance, plain
+from shared.scope import check_guidance, check_references, git, guidance, plain, referenced_paths
 
 
 class Guidance(unittest.TestCase):
@@ -165,6 +165,127 @@ class Guidance(unittest.TestCase):
                 self.assertTrue(changed)
                 with self.assertRaisesRegex(ValueError, "missing file"):
                     check_guidance(self.merge, changed, self.files, set())
+
+    def test_explicit_paths_require_tracked_files_under_any_root(self):
+        for line in ("See deev/check-g4-suite.", "Read tools/check-publish.",
+                     "Read CONTRIBUTING.md and tools/check-publish.",
+                     "Read [one](AGENTS.md) and [two](CONTRIBUTING.md) and tools/check-publish.",
+                     "Read [rules](CONTRIBUTING.md) and tools/check-publish."):
+            with self.subTest(line=line):
+                self.guide.write_text(line + "\n")
+                changed = self.select()
+                self.assertTrue(changed)
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_guidance(self.merge, changed, self.files, set())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+
+    def test_plain_path_context(self):
+        for separator in (", ", " and ", " or ", ", and ", ", or "):
+            line = f"See [rules](README.md){separator}tools/check."
+            with self.subTest(separator=separator):
+                self.assertEqual(list(referenced_paths(line, set(), set())), ["tools/check"])
+        for text, expected in (
+            ("Read tools/check.", ["tools/check"]),
+            ("See also tools/check.", ["tools/check"]),
+            ("Please read tools/check.", ["tools/check"]),
+            ("See `tools/check`.", ["tools/check"]),
+            ("See `tool sub/command`.", []),
+            ("Example `tools/check`.", []),
+            ("Review known/check.", ["known/check"]),
+            ("Keep tags/releases separate.", []),
+            ("Check /other/check and other/a.md.", ["/other/check", "other/a.md"]),
+            ("Read tools/check. Review tags/releases.", ["tools/check"]),
+            ("See [rules](README.md) for tags/releases and input/output.", []),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(list(referenced_paths(text, {"known"}, {"known/check"})), expected)
+
+    def test_full_selection_checks_explicit_paths_in_prose(self):
+        Path("Cargo.lock").touch()
+        for line in ("- See deev/check-g4-suite.", "Read tools/check-publish.",
+                     "Review the changes. See also other/check.",
+                     "See [rules](CONTRIBUTING.md), tools/check-publish.",
+                     "Read [rules](CONTRIBUTING.md) or tools/check-publish.",
+                     "See `tools/check-publish`.", "Read `CONTRIBUTING.md` and other/check.",
+                     "For details, read tools/check-publish."):
+            with self.subTest(line=line):
+                self.guide.write_text(line + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+
+    def test_explicit_paths_and_slash_separated_prose(self):
+        Path("tools").mkdir()
+        Path("tools/check-publish").touch()
+        self.base = self.commit()
+        self.guide.write_text("Read tools/check-publish.\n")
+        changed = self.select()
+        self.assertTrue(changed)
+        check_guidance(self.merge, changed, self.files, set())
+        self.guide.write_text("Read tools/check-publish. Keep tags/releases separate.\n"
+                              "See [rules](CONTRIBUTING.md) for tags/releases.\n"
+                              "Read `tools/check-publish`. Example `dev/not-a-command`.\n")
+        self.select()
+        check_references(self.base, self.merge, self.files, set())
+
+    def test_full_check_preserves_file_lists_and_sentence_boundaries(self):
+        Path("dev").mkdir()
+        Path("dev/check-publish").touch()
+        for name in ("Cargo.toml", "Cargo.lock", "LICENSE", "notes.txt"):
+            Path(name).touch()
+        for text in ("Read Cargo.toml, Cargo.lock, and tools/check-publish.",
+                     "Read Cargo.lock and tools/check-publish.",
+                     "See LICENSE or tools/check-publish.",
+                     "See [guide](CONTRIBUTING.md), notes.txt, LICENSE and tools/check-publish.",
+                     "See ``tools/check-publish``.", "Read `` tools/check-publish ``."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+        for text in ("Read dev/check-publish. And tags/releases need approval.",
+                     "Read dev/check-publish. Or input/output needs review.",
+                     "See Cargo.lock. And input/output needs review.",
+                     "Read Cargo.toml, Cargo.lock, LICENSE and dev/check-publish.",
+                     "See ``dev/check-publish``. And tags/releases need approval."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_directories_do_not_continue_file_lists(self):
+        Path("examples").mkdir()
+        Path("examples/guide").touch()
+        Path("LICENSE").touch()
+        Path("Cargo.lock").touch()
+        self.base = self.commit()
+        for noun in ("examples", "scripts", "docs"):
+            with self.subTest(noun=noun):
+                self.guide.write_text(f"See {noun} and input/output formats.\n")
+                changed = self.select()
+                self.assertFalse(changed)
+                check_references(self.base, self.merge, self.files, set())
+        for line in ("Review examples/missing.", "Review scripts/missing.",
+                     "Read LICENSE and tools/missing.", "Read Cargo.lock and tools/missing."):
+            with self.subTest(line=line):
+                self.guide.write_text(line + "\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+
+    def test_reference_tokens_do_not_shadow_list_syntax(self):
+        files = {"Read", "See", "also", "and", "or", "Cargo.lock", "LICENSE", "guide.md.in"}
+        for line, expected in (
+            ("Read Cargo.lock and tools/check.", ["tools/check"]),
+            ("See also LICENSE or tools/check.", ["tools/check"]),
+            ("Read guide.md.in and tools/check.", ["guide.md.in", "tools/check"]),
+            ("Read `` tools/check ``.", ["tools/check"]),
+            ("Read dev/check. And tags/releases need approval.", ["dev/check"]),
+            ("See Cargo.lock. Or tags/releases need approval.", []),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(list(referenced_paths(line, files, files)), expected)
 
     def test_link_titles_require_full_checks(self):
         for title in ('"Run cargo test"', '"unknown-tool -x input.txt"', "'Docs'"):

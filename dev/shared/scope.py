@@ -9,6 +9,10 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
+REFERENCE = re.compile(
+    rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
+    rf"|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)"
+)
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
 # distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
@@ -339,6 +343,33 @@ def check_references(base, revision, allowed, external):
     check_guidance(revision, changed, allowed, external)
 
 
+def referenced_paths(line, roots, files):
+    # Keep links in the list so a following path stays explicit even if its
+    # first directory is misspelled. Outside lists, allow prose like tags/releases.
+    end = 0
+    explicit = False
+    for match in REFERENCE.finditer(line):
+        # Only tracked root files such as Cargo.lock or LICENSE continue
+        # a list. Directory names like "examples" also occur in prose.
+        name = match.group().rstrip(".")
+        if match["root"] and (name not in files or name.lower() in {"read", "see", "also", "and", "or"}):
+            continue
+        prefix = line[end:match.start()]
+        # Leave sentence punctuation in the next prefix, before any "and".
+        end = match.start() + len(name)
+        explicit = (bool(re.search(r"(?i)\b(?:read|see)(?:\s+also)?\s+$", prefix))
+                    or (explicit and prefix.strip().lower() in {",", "and", "or", ", and", ", or"}))
+        if match["link"] or match["root"]:
+            continue  # Links are checked separately. Root names are already known.
+        if match["code"] is not None:
+            code = match["code"].strip()
+            if explicit and PLAIN_PATH.fullmatch(code):
+                yield code
+            continue
+        if explicit or name.startswith("/") or "." in name or name.split("/")[0] in roots:
+            yield name
+
+
 def check_guidance(revision, changed, allowed, external):
     if not changed or not set(changed) <= set(allowed):
         raise ValueError("no qualifying guidance change")
@@ -360,7 +391,5 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-            for match in PLAIN_PATH.finditer(re.sub(r"`[^`]*`", "", text)):
-                name = match.group().rstrip(".")
-                if name.startswith("/") or "." in name or name.split("/")[0] in roots:
-                    check_target(revision, files, path, name)
+            for name in referenced_paths(line, roots, files):
+                check_target(revision, files, path, name)
