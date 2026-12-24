@@ -13,7 +13,16 @@ CHECKS = (
 )
 
 GUIDES = ("AGENTS.md", "CONTRIBUTING.md")
+# Reviewed Markdown only. Exclude release notes, generated inputs and fixtures.
+DOCS = (
+    ".github/pull_request_template.md",
+    "README.md", "STYLE.md", "dev/SHARED.md", "docs/AGENT_WORK.md", "docs/APPLICATIONS.md",
+    "docs/ARCHITECTURE.md", "docs/BENCHMARKS.md", "docs/CONCURRENT-READS.md", "docs/DECISIONS.md",
+    "docs/LEAN.md", "docs/NOSTR-FIELD-GUIDE.md", "docs/PRODUCT.md", "docs/README.md",
+    "docs/RELEASING.md", "docs/ROADMAP.md", "docs/TESTING.md", "docs/UPSTREAM.md",
+    "docs/feed/README.md", "proofs/lean/README.md", "proofs/lean/extraction.md",
+)
 LINKS = {f"https://github.com/jodobear/{repo}" for repo in ("applecider", "kili", "pipsqueak", "komori")}
 
 if __name__ == "__main__":
-    main(WORKFLOW, CHECKS, GUIDES, LINKS)
+    main(WORKFLOW, CHECKS, GUIDES, LINKS, docs=DOCS)

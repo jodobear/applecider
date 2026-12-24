@@ -154,6 +154,16 @@ class PassedPr(unittest.TestCase):
         self.data[JOBS]["total_count"] -= 1
         self.assertFalse(reuse())
 
+    def test_documentation_reuse_requires_matching_policy_and_jobs(self):
+        data = receipt("native.yml", self.checks, prose=True)
+        for path in ("desktop/README.md", ".github/pull_request_template.md", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                data[COMPARE]["files"] = [dict(CHANGE, filename=path)]
+                args = (data.__getitem__, "o/r", MERGE, BASE, "native.yml", self.checks)
+                self.assertEqual(decide(*args, guides=(path,))[0], not path.endswith(".yml"))
+                self.assertFalse(decide(*args, guides=("AGENTS.md",))[0])
+                self.assertFalse(decide(*args)[0])
+
     def test_live_verdict(self):
         for prose in (False, True):
             data = receipt("native.yml", self.checks, prose)

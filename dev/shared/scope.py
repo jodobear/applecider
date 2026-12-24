@@ -6,6 +6,8 @@ import posixpath
 import re
 import subprocess
 
+PR_TEMPLATE = ".github/pull_request_template.md"
+
 LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
@@ -279,9 +281,20 @@ def plain(old, new):
     return True
 
 
-def guidance(base, revision, head, allowed):
+def documentation(old, new):
+    """Human documentation is data. Changed Rust examples require compilation."""
+    def examples(text):
+        return re.findall(r"(?ims)^ *(?:`{3,}|~{3,}) *(?:rust|rs)\b.*?(?:^ *(?:`{3,}|~{3,}) *$|\Z)", text)
+
+    return "\0" not in old + new and examples(old) == examples(new)
+
+
+def guidance(base, revision, head, allowed, *, docs=()):
     """Return the changed documents, or an empty mapping to require full checks."""
-    if not allowed or not set(allowed) <= {"AGENTS.md", "CONTRIBUTING.md"}:
+    if (not allowed or not set(allowed) <= {"AGENTS.md", "CONTRIBUTING.md"}
+            or any((path != PR_TEMPLATE and not re.fullmatch(r"(?:[\w-]+/)*[\w-]+\.md", path))
+                   or path.split("/")[-1] in {"AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md"}
+                   for path in docs)):
         return {}
     if git("show", "-s", "--format=%P", revision).split() != [base, head]:
         return {}
@@ -293,10 +306,11 @@ def guidance(base, revision, head, allowed):
         return {}
     changed = {}
     for meta, path in zip(fields[::2], fields[1::2]):
-        if path not in allowed or not re.fullmatch(r":100644 100644 [a-f0-9]{40} [a-f0-9]{40} M", meta):
+        if path not in (*allowed, *docs) or not re.fullmatch(r":100644 100644 [a-f0-9]{40} [a-f0-9]{40} M", meta):
             return {}
         old, new = document(base, path), document(revision, path)
-        if not plain(old, new):
+        classify = documentation if path in docs else plain
+        if not classify(old, new):
             return {}
         changed[path] = (old, new)
     return changed
@@ -336,6 +350,37 @@ def check_target(revision, files, source, target):
         raise ValueError(f"missing anchor in {source}")
 
 
+def check_page(revision, files, source, text):
+    """Check inline local destinations relative to the page, without network access."""
+    prose = " ".join(markdown(text))
+    if "](" in LINK.sub(" ", prose):
+        raise ValueError(f"malformed link in {source}")
+    for _, target in LINK.findall(prose):
+        if target.startswith(("https://", "http://", "mailto:")):
+            continue
+        path, separator, anchor = target.partition("#")
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(source), path)) if path else source
+        if not separator and any(name.startswith(resolved + "/") for name in files):
+            continue
+        if path.endswith(("/", "/.")):
+            raise ValueError(f"invalid directory link in {source}")
+        if resolved in files and (line := re.fullmatch(r"L([1-9]\d*)", anchor)):
+            if int(line[1]) > len(document(revision, resolved).splitlines()):
+                raise ValueError(f"missing line in {source}")
+            continue
+        check_target(revision, files, source, resolved + separator + anchor)
+
+
+def check_docs(revision):
+    files = set(git("ls-tree", "-r", "-z", "--name-only", revision).rstrip("\0").split("\0"))
+    pages = sorted(p for p in files if p.endswith(".md") and not p.startswith("dev/test-passed-pr-fixtures/"))
+    if not pages:
+        raise ValueError("no documentation found")
+    for page in pages:
+        check_page(revision, files, page, document(revision, page))
+    print(f"Checked {len(pages)} Markdown pages at {revision}")
+
+
 def check_incoming(revision, files, changed):
     for source in files:
         if not source.endswith(".md") or source in changed:
@@ -348,16 +393,16 @@ def check_incoming(revision, files, changed):
                     check_target(revision, files, source, resolved + ("#" + anchor if anchor else ""))
 
 
-def check_references(base, revision, allowed, external):
+def check_references(base, revision, allowed, external, *, docs=()):
     """Check guide edits even when mixed changes or commands require full CI."""
-    diff = git("diff", "--name-status", "-z", "--no-renames", base, revision, "--", *allowed)
+    diff = git("diff", "--name-status", "-z", "--no-renames", base, revision, "--", *allowed, *docs)
     if not diff:
         return
     fields = diff.rstrip("\0").split("\0")
     changed = {path: ("" if status == "A" else document(base, path),
                       "" if status == "D" else document(revision, path))
                for status, path in zip(fields[::2], fields[1::2], strict=True)}
-    check_guidance(revision, changed, allowed, external)
+    check_guidance(revision, changed, allowed, external, docs=docs)
 
 
 def reference_blocks(text):
@@ -437,14 +482,17 @@ def referenced_paths(line, roots, files):
             yield name
 
 
-def check_guidance(revision, changed, allowed, external):
-    if not changed or not set(changed) <= set(allowed):
+def check_guidance(revision, changed, allowed, external, *, docs=()):
+    if not changed or not set(changed) <= set(allowed) | set(docs):
         raise ValueError("no qualifying guidance change")
     files = set(git("ls-tree", "-r", "-z", "--name-only", revision).rstrip("\0").split("\0"))
     roots = {path.split("/")[0] for path in files} | {"scripts", "dev", "docs", "src", "tests"}
     if any(set(headings(old)) - set(headings(new)) or not new for old, new in changed.values()):
         check_incoming(revision, files, changed)
     for path, (old, new) in changed.items():
+        if path in docs:
+            check_page(revision, files, path, new)
+            continue
         previous = set(LINK.findall(old))
         old_lines = set(markdown(old))
         for line in markdown(new):
