@@ -156,14 +156,20 @@ async fn busy_rebuild_preserves_the_page_until_a_snapshot_succeeds() {
   use futures_util::FutureExt;
 
   let size = Capacity::new(2).unwrap();
-  let filter = Filter::default();
+  // Exclude the newest note and leave three matches for a two-row page.
+  let filter = Filter {
+    until: Some(103),
+    ..Filter::default()
+  };
   let notes: Vec<Event> =
     serde_json::from_str(include_str!("../tests/profile_trace/sdk/history.json")).unwrap();
   for stop in [false, true] {
     let mut store = EventStore::new();
     let mut page = store.timeline(&filter, size);
-    let note = VerifiedEvent::try_from(notes[0].clone()).unwrap();
-    store.insert(note, None, 1000);
+    for event in &notes[..4] {
+      let note = VerifiedEvent::try_from(event.clone()).unwrap();
+      store.insert(note, None, 1000);
+    }
     let (client, driver) = WebSocketClient::open(store, size, || 1000);
 
     // Keep the driver unpolled until the command queue is full.
@@ -186,13 +192,15 @@ async fn busy_rebuild_preserves_the_page_until_a_snapshot_succeeds() {
       .unwrap();
     client.shutdown();
     let store = owner.await.unwrap();
-    assert_eq!(store.revision(), 1);
+    assert_eq!(store.revision(), 4);
     if stop {
       assert!(matches!(result, Err(ReadError::Ended)));
     } else {
       page = result.unwrap();
-      assert_eq!(page.events[0].as_event().id, notes[0].id);
+      assert_eq!(page.events.len(), 2);
+      assert_eq!(page.events[0].as_event().id, notes[1].id);
+      assert_eq!(page.events[1].as_event().id, notes[2].id);
     }
-    assert_eq!(page.revision, u64::from(!stop));
+    assert_eq!(page.revision, if stop { 0 } else { 4 });
   }
 }
