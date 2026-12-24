@@ -12,11 +12,17 @@ LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
-# Keep internal underscores when a directory continues after a dash or
-# the emphasis closes later in the same clause. Stop before the next path.
+# A slash after a dash can belong to prose such as "--CI/CD". Require
+# a later closing mark before treating the dash as part of a filename.
 INTERNAL_UNDERSCORE = re.compile(
     r"(?<=[\w.-])(?<!_)_+(?!_)"
-    r"(?=-[\w.-]*/|(?:-[\w./-]*)?(?:\s+[^\W_]+)*\**_+(?!\w))"
+    r"(?=(?:-[\w./-]*)?(?:\s+[^\W_]+)*\**_+(?!\w))"
+)
+# An emphasized sentence can include a list. Do not extend emphasis
+# to another path when the underscore opened on the path itself.
+DASHED_LIST_PATH = re.compile(
+    r"(?<!\S)([^\W_][\w./-]*?)(_+)"
+    r"(?=-[\w./-]+(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+\**_+(?!\w))"
 )
 EMPHASIS = re.compile(
     r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
@@ -381,6 +387,7 @@ def unwrap_emphasis(text):
     # Find delimiters outside complete code spans and links. Keep offsets
     # identical so every filename comes from the original text.
     masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
+    masked = DASHED_LIST_PATH.sub(lambda m: m[1] + "x" * len(m[2]), masked)
     masked = INTERNAL_UNDERSCORE.sub(lambda m: "x" * len(m[0]), masked)
     parts = []
     start = 0

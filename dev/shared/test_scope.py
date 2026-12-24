@@ -383,6 +383,43 @@ class Guidance(unittest.TestCase):
                 text = f"See _tools/check_ and {path}."
                 self.assertEqual(list(referenced_paths(text, set(), set())), ["tools/check", path])
 
+    def test_emphasized_path_before_slash_prose(self):
+        for mark in ("_", "__", "_**", "**_", "*", "**"):
+            for suffix in ("--CI/CD uses it.", "-input/output formats."):
+                with self.subTest(mark=mark, suffix=suffix):
+                    line = f"{mark}See deev/check{mark[::-1]}{suffix}"
+                    self.assertEqual(list(referenced_paths(line, set(), set())), ["deev/check"])
+
+    def test_dashed_filename_before_another_reference(self):
+        for other in ("tools/example.py", "`tools/example`", "tools/_example", "tools/example"):
+            for join in (" and ", ", ", " or\n", ", and "):
+                with self.subTest(other=other, join=join):
+                    line = f"_See tools/_entry_--name/check{join}{other}_."
+                    self.assertEqual(list(referenced_paths(line, set(), set())),
+                                     ["tools/_entry_--name/check", other.strip("`")])
+        line = "See _tools/check_--run and tools/other_."
+        self.assertEqual(list(referenced_paths(line, {"tools"}, set())), ["tools/check", "tools/other_"])
+
+    def test_dashes_in_emphasized_lists_and_after_sentences(self):
+        for name in ("dev/check", "tools/_check", "tools/_valid_-name", "tools/example", "tools/example_"):
+            target = Path(name)
+            target.parent.mkdir(exist_ok=True)
+            target.touch()
+        self.base = self.commit()
+        for missing, tracked in (
+            ("_See deev/check_--CI/CD uses it.", "_See dev/check_--CI/CD uses it."),
+            ("_See tools/_check_-name and tools/example_.", "_See tools/_valid_-name and tools/example_."),
+        ):
+            with self.subTest(missing=missing):
+                self.guide.write_text(missing + "\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+            with self.subTest(tracked=tracked):
+                self.guide.write_text(tracked + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")
         self.base = self.commit()
