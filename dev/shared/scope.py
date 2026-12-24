@@ -10,6 +10,16 @@ SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 
+# Reviewed starts of wrapped guidance and link labels. Punctuation alone cannot
+# distinguish an unfamiliar executable from a word in a sentence.
+PROSE_STARTS = {
+    "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
+    "the", "to", "with", "within",
+    "acceptance", "actual", "affected", "behavior", "changes", "cross-links", "cross-project",
+    "issue", "mirrors", "necessary", "needed", "owner", "permission", "project",
+    "public", "public-relay", "remain", "repositories", "required", "shared", "verification",
+}
+
 
 def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.PIPE).decode("utf-8")
@@ -32,7 +42,8 @@ def continuation(lines, index):
     # insertion cannot borrow context from unchanged neighboring lines.
     line = lines[index].strip()
     if (not index or not re.search(r"[A-Za-z)],?$", lines[index - 1])
-            or not re.fullmatch(r"[a-z][a-z-]*(?:[.,]? [A-Za-z][A-Za-z'/-]*)+[.,]?", line)):
+            or not re.fullmatch(r"[a-z][a-z-]*(?:[.,]? [A-Za-z][A-Za-z'/-]*)+[.,]?", line)
+            or line.split()[0].rstrip(".,") not in PROSE_STARTS):
         return False
     # Punctuation must attach to a word. A standalone dot can be a path.
     if re.search(r"[A-Za-z][.,](?: |$)", line):
@@ -43,6 +54,12 @@ def continuation(lines, index):
             and re.search(r" (?:and|or) ", line)
             and re.search(r"\bPRs?\b", line)
             and re.search(r"\b(?:to|the)\b", line))
+
+
+def command_label(label):
+    words = label.split()
+    return (len(words) > 1 and re.match(r"[a-z]", words[0])
+            and (words[0] not in PROSE_STARTS or len(words) >= 4))
 
 
 def plain(old, new):
@@ -57,12 +74,11 @@ def plain(old, new):
             # Leave titled links intact so their brackets require full checks.
             text = SIMPLE_LINK.sub(r"\1", line).strip()
             text = re.sub(r"^(?:[-*+]|\d+[.)]|#{1,6})\s+", "", text)
-            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*]|;$|&&|--\w|(?<!\w)-\w|://|\bdev/", text)
+            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*=]|;$|&&|--\w|(?<!\w)-\w|://|\bdev/", text)
                     or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
                     or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
                     or (re.match(r"[a-z]", text) and not continuation(lines, index))
-                    or any(re.match(r"[a-z]", label.strip()) and len(label.split()) >= 4
-                           for label, _ in SIMPLE_LINK.findall(line))):
+                    or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
                 return False
     return True
 

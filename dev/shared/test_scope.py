@@ -240,11 +240,29 @@ class Guidance(unittest.TestCase):
         self.assertTrue(plain("Read this.", text))
         self.assertTrue(plain(text, "Read this."))
 
+    def test_wrapped_commands_cannot_use_argument_punctuation_as_prose(self):
+        for command in ("rg error, src tests", "rg fn. src tests",
+                        "unknown-tool first, second third", "unlisted word. Next sentence.",
+                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern",
+                        "Look at [rg fn. src](README.md)."):
+            # The final line can itself force full checks. Test without it too.
+            for suffix in ("", "\nthen more prose."):
+                text = f"First line,\n{command}{suffix}"
+                for old, new in (("Read this.", text), (text, "Read this.")):
+                    with self.subTest(old=old, new=new):
+                        self.assertFalse(plain(old, new))
+
+        self.assertTrue(plain("Read this.", "Verify changes across\nall affected repositories."))
+        self.assertFalse(plain("Verify changes across\n", "Verify changes across\nall affected repositories."))
+        self.assertTrue(plain("Read this.", "Follow [shared rules](CONTRIBUTING.md)."))
+        self.assertFalse(plain("Read this.", "Follow [shared rules one two](CONTRIBUTING.md)."))
+
     def test_punctuation_and_markdown_do_not_hide_commands(self):
         for text in ("ls . AGENTS.md CONTRIBUTING.md", "ls AGENTS.md CONTRIBUTING.md LICENSE;",
                      "ls .", "ls src;", "ls README.md && pwd", "ls src .; pwd",
                      "First line,\nrg and LICENSE src\nthen more prose.",
                      "First line,\nrg and PR src\nthen more prose.",
+                     "First line,\nall checks and PR rules\nwith more prose.",
                      "[ls](CONTRIBUTING.md) AGENTS.md CONTRIBUTING.md LICENSE",
                      "**ls AGENTS.md CONTRIBUTING.md LICENSE**", "*ls* AGENTS.md",
                      "__ls__ AGENTS.md", "_ls AGENTS.md_", "- **ls** AGENTS.md",
