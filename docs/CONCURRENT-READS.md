@@ -23,6 +23,13 @@ For a current view, replace the visible page on each snapshot. For an ordered in
 
 On `StreamError::Lagged`, keep history unresolved and continue polling the same reader for queued inserts. A view-only caller can re-register if it can discard that queue. Rebuild with `timeline` using the same filter and size. Advance the view watermark only after a successful read. Repeat on further lag. A snapshot cannot reconstruct evicted rows or prove what happened between revisions. Any network repair needs explicit caller policy.
 
+If `timeline` returns `ReadError::Busy`, keep the old page and its revision.
+The [recovery caller](../examples/recovery.rs) queues one more snapshot by
+taking the first item of `observe` with the same filter and size. This waits
+for command capacity within the caller's deadline. Keep polling the original
+insert stream after the snapshot. Drop it explicitly when leaving the view,
+since it can outlive the client while the returned store remains alive.
+
 Run [the loopback example](../examples/recovery.rs) with `cargo run --locked --example recovery`.
 Three inserts overflow two slots. The reader reports one overwritten change, rebuilds two rows at revision 3 and still records inserts 2 and 3. Neither record needs another view update.
 

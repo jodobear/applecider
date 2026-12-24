@@ -4,8 +4,8 @@
 use applecider::{
   Filter,
   relay::{WebSocketPool, WebSocketRelayFactory},
-  sdk::WebSocketClient,
-  store::EventStore,
+  sdk::{ReadError, WebSocketClient},
+  store::{EventStore, Timeline},
   streams::{Capacity, StreamError},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -16,6 +16,22 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+async fn snapshot(
+  client: &WebSocketClient,
+  filter: &Filter,
+  size: Capacity,
+) -> std::result::Result<Timeline, ReadError> {
+  match client.timeline(filter, size).await {
+    // Queue one local read within the demo deadline. Keep the ordered reader.
+    Err(ReadError::Busy) => client
+      .observe(filter.clone(), size)
+      .next()
+      .await
+      .ok_or(ReadError::Ended)?,
+    result => result,
+  }
+}
 
 async fn read(
   client: &WebSocketClient,
@@ -43,13 +59,13 @@ async fn read(
       Err(StreamError::Lagged { missed }) => {
         unresolved = true;
         writeln!(output, "overwritten store changes {missed}")?;
-        page = client.timeline(&filter, size).await?;
+        page = snapshot(client, &filter, size).await?;
       }
       Ok(change) => {
         // Emit ordered evidence even when the page already includes this commit.
         writeln!(output, "insert {} {}", change.revision, change.id)?;
         if change.revision > page.revision {
-          page = client.timeline(&filter, size).await?;
+          page = snapshot(client, &filter, size).await?;
         }
         if change.revision == 3 {
           break;
@@ -57,6 +73,7 @@ async fn read(
       }
     }
   }
+  drop(inserts);
   writeln!(
     output,
     "view {} rows at {}, history unresolved {unresolved}",
@@ -105,9 +122,15 @@ async fn demo(output: &mut impl Write) -> Result<()> {
   client.shutdown();
   pool.shutdown();
   let (stopped, drained) = tokio::join!(owner, transport);
+  if stopped.is_err() {
+    eprintln!("store driver failed during shutdown");
+  }
+  if !matches!(drained, Ok(Ok(_))) {
+    eprintln!("relay driver failed during shutdown");
+  }
+  result??;
   stopped?;
   drained??;
-  result??;
   Ok(())
 }
 
@@ -125,4 +148,51 @@ async fn rebuilt_view_keeps_gap_and_queued_inserts() {
       notes[2]["id"].as_str().unwrap()
     )
   );
+}
+
+#[tokio::test]
+async fn busy_rebuild_preserves_the_page_until_a_snapshot_succeeds() {
+  use applecider::{Event, VerifiedEvent};
+  use futures_util::FutureExt;
+
+  let size = Capacity::new(2).unwrap();
+  let filter = Filter::default();
+  let notes: Vec<Event> =
+    serde_json::from_str(include_str!("../tests/profile_trace/sdk/history.json")).unwrap();
+  for stop in [false, true] {
+    let mut store = EventStore::new();
+    let mut page = store.timeline(&filter, size);
+    let note = VerifiedEvent::try_from(notes[0].clone()).unwrap();
+    store.insert(note, None, 1000);
+    let (client, driver) = WebSocketClient::open(store, size, || 1000);
+
+    // Keep the driver unpolled until the command queue is full.
+    for _ in 0..32 {
+      assert!(client.timeline(&filter, size).now_or_never().is_none());
+    }
+    assert!(matches!(
+      client.timeline(&filter, size).now_or_never(),
+      Some(Err(ReadError::Busy))
+    ));
+    let mut pending = Box::pin(snapshot(&client, &filter, size));
+    assert!(pending.as_mut().now_or_never().is_none());
+    assert_eq!(page.revision, 0);
+    if stop {
+      client.shutdown();
+    }
+    let owner = tokio::spawn(driver);
+    let result = tokio::time::timeout(Duration::from_secs(1), pending)
+      .await
+      .unwrap();
+    client.shutdown();
+    let store = owner.await.unwrap();
+    assert_eq!(store.revision(), 1);
+    if stop {
+      assert!(matches!(result, Err(ReadError::Ended)));
+    } else {
+      page = result.unwrap();
+      assert_eq!(page.events[0].as_event().id, notes[0].id);
+    }
+    assert_eq!(page.revision, u64::from(!stop));
+  }
 }
