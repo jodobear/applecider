@@ -69,7 +69,9 @@ To find candidates for a refresh, iterate `EventStore::profiles_of(pubkey)` and 
 
 The [public API test](../tests/store_convergence.rs) exercises this local query in both arrival orders, including duplicates, an unrelated author, a note and eviction.
 
-Run `cargo run --locked --example profile_history` offline. The [example](../examples/profile_history.rs) verifies both signed versions. Y wins even though its profile content is invalid JSON. The output labels X stale, lists only R3 for Y and keeps all three candidates. A view that needs to show unreadable content should watch the raw profile. A content-only watch skips unreadable updates.
+Run `cargo run --locked --example profile_history` offline. The [example](../examples/profile_history.rs) verifies both signed versions. Y wins even though its profile content is invalid JSON. The output labels X stale, lists only R3 for Y and keeps all three candidates.
+
+After eviction, a retained version can outrank the current slot. The example only labels a readable version stale if it ranks below the current one. It stops if the slot is empty. A view that needs to show unreadable content should watch the raw profile. A content-only watch skips unreadable updates.
 
 ```rust
 let candidates: std::collections::BTreeSet<_> = store

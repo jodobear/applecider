@@ -22,6 +22,7 @@ fn show(store: &EventStore, author: &str, mut out: impl Write) -> Result<()> {
   if !readable
     && let Some(previous) = store
       .profiles_of(author)
+      .filter(|v| applecider::candidate_wins(current, v.as_event()))
       .find(|v| ProfileContent::parse(&v.as_event().content).is_ok())
   {
     writeln!(out, "stale {}", previous.as_event().id)?;
@@ -88,4 +89,40 @@ fn stale_display_never_changes_the_winner_or_its_sources() {
       "seen on wss://one.example/\ncandidate wss://one.example/\n",
     )
   );
+}
+
+#[cfg(test)]
+use applecider::event;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../src/fixtures.rs"]
+mod fixtures;
+
+#[test]
+fn a_newer_retained_profile_is_not_an_older_fallback() {
+  use applecider::streams::Capacity;
+  use fixtures::signed;
+
+  let mut store = EventStore::new().with_event_capacity(Capacity::new(2).unwrap());
+  // Evict the first winner. Admitting the readable row then evicts another
+  // author and displaces the remembered cutoff, so the last row wins.
+  for (author, time) in [(1, 50), (2, 50), (3, 50), (4, 50), (1, 43)] {
+    store.insert(signed(author, 0, time, &[], "{}"), None, 1000);
+  }
+  let last = signed(1, 0, 41, &[], "{");
+  let author = last.as_event().pubkey.clone();
+  let expected = format!("current {} unreadable\n", last.as_event().id);
+  assert!(store.insert(last, None, 1000).profile_changed);
+  assert_eq!(
+    store
+      .profiles_of(&author)
+      .next()
+      .unwrap()
+      .as_event()
+      .created_at,
+    43
+  );
+  let mut out = Vec::new();
+  show(&store, &author, &mut out).unwrap();
+  assert_eq!(String::from_utf8(out).unwrap(), expected);
 }
