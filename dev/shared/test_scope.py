@@ -447,6 +447,48 @@ class Guidance(unittest.TestCase):
                 self.select()
                 check_references(self.base, self.merge, self.files, set())
 
+    def test_emphasis_after_dash_starts_a_new_span(self):
+        for dash in ("--build", "--CI/CD"):
+            for join in (" and ", " AND ", ", Or\n", ", "):
+                for other in ("_testing notes_", "_tests_", "__run tests__", "_tools/other_"):
+                    with self.subTest(dash=dash, join=join, other=other):
+                        text = f"_See dev/check_{dash}{join}{other}."
+                        expected = ["dev/check"]
+                        if "/" in other:
+                            expected.append("tools/other")
+                        self.assertEqual(list(referenced_paths(text, {"dev", "tools"}, set())), expected)
+        for other in ("tools/_example", "`_tools/example`", "`tools/_example_`"):
+            line = f"_See tools/_check_-name and {other} for details_."
+            self.assertEqual(list(referenced_paths(line, set(), set())),
+                             ["tools/_check_-name", other.strip("`")])
+        line = "_See tools/_check_--build and _run tests_."
+        self.assertEqual(list(referenced_paths(line, set(), set())), ["tools/_check"])
+        line = "_See tools/_dir/check_--build and _tools/other_."
+        self.assertEqual(list(referenced_paths(line, {"tools"}, set())), ["tools/_dir/check", "tools/other"])
+
+    def test_separate_emphasis_requires_original_path(self):
+        Path("dev").mkdir()
+        Path("dev/check_--build").touch()
+        self.base = self.commit()
+        target = Path("dev/check")
+        for end in ("--CI/CD and _testing notes_", "--build and _run tests_", "--build AND _tests_"):
+            with self.subTest(end=end):
+                self.guide.write_text(f"_See dev/check_{end}.\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+                target.touch()
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+                target.unlink()
+
+    def test_paired_underscores_before_an_underscored_directory(self):
+        for path in ("tools/_entry_--name/check", "tools/_check_-name", "tools/my-_file_-name"):
+            for tail in ("", " for details"):
+                with self.subTest(path=path, tail=tail):
+                    line = f"_See {path} and _tools/example{tail}_."
+                    self.assertEqual(list(referenced_paths(line, set(), set())), [path, "_tools/example"])
+
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")
         self.base = self.commit()

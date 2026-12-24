@@ -19,11 +19,11 @@ INTERNAL_UNDERSCORE = re.compile(
     r"(?<=[\w.-])(?<!_)_+(?!_)"
     rf"(?=(?:-[\w./-]*)?{EMPHASIS_END})"
 )
-# An emphasized sentence can include a list. Do not extend emphasis
-# to another path when the underscore opened on the path itself.
+# An emphasized sentence can include a list. Capture its continuation
+# without consuming it so each path can be checked independently.
 DASHED_LIST_PATH = re.compile(
     r"(?<!\S)([^\W_][\w./-]*?)(_+)"
-    rf"(?=-[\w./-]+(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+{EMPHASIS_END})",
+    rf"(?=-[\w./-]+(?P<items>(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+){EMPHASIS_END})",
     re.IGNORECASE,
 )
 EMPHASIS = re.compile(
@@ -385,11 +385,22 @@ def reference_blocks(text):
         yield "\n".join(lines)
 
 
+def mask_list_underscore(match):
+    # A new span like "and _run tests_" cannot close the previous one.
+    # Keep paired filename underscores in lists like "tools/_check_-name
+    # and _tools/example", where both items are paths.
+    component = match[1].rsplit("/", 1)[-1]
+    for word in match["items"].split():
+        if word.startswith("_") and not ("_" in component and "/" in word):
+            return match[0]
+    return match[1] + "x" * len(match[2])
+
+
 def unwrap_emphasis(text):
     # Find delimiters outside complete code spans and links. Keep offsets
     # identical so every filename comes from the original text.
     masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
-    masked = DASHED_LIST_PATH.sub(lambda m: m[1] + "x" * len(m[2]), masked)
+    masked = DASHED_LIST_PATH.sub(mask_list_underscore, masked)
     masked = INTERNAL_UNDERSCORE.sub(lambda m: "x" * len(m[0]), masked)
     parts = []
     start = 0
