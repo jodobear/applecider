@@ -9,7 +9,7 @@ Await `session.shutdown()` even on failure. Check `end.shutdown` separately from
 | Need | API | Behavior |
 |---|---|---|
 | Local page | `timeline`, `timeline_when_ready` | Return retained matches at one revision. The first reports a full queue immediately. The second waits for space |
-| Local event | `import` | Insert a `VerifiedEvent` without relay attribution. A later relay echo adds a sighting without a second insert |
+| Local event | `import` | Insert a `VerifiedEvent` without relay attribution. While the event stays in the store, a relay echo can add a sighting without another insert |
 | Current view | `observe` | Starts with a snapshot. Slow readers can skip revisions |
 | Author metadata | `watch_profile`, `watch_profile_content` | Use the raw watch to distinguish missing and unreadable profiles |
 | Ordered inserts | `watch_inserts` | Reports new IDs and lag. Sightings alone produce no row |
