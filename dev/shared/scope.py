@@ -8,7 +8,7 @@ import subprocess
 LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
-PLAIN_PATH = re.compile(r"(?<![\w./-])(?:(?:[\w.-]+/)+[\w.-]+|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
+PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 
 
 def git(*args):
@@ -92,7 +92,8 @@ def check_target(revision, files, source, target):
     path = path or source
     if not re.fullmatch(r"[\w./-]+", path) or ".." in path.split("/") or path.startswith("/"):
         raise ValueError(f"invalid local link in {source}")
-    path = posixpath.normpath(path)
+    # Strip only leading ./ components. A directory suffix must never resolve to a file.
+    path = re.sub(r"^(?:\./)+", "", path)
     if path not in files:
         raise ValueError(f"missing file in {source}")
     if separator and anchor not in headings(document(revision, path)):
@@ -146,5 +147,5 @@ def check_guidance(revision, changed, allowed, external):
                 raise ValueError(f"malformed link in {path}")
             for match in PLAIN_PATH.finditer(re.sub(r"`[^`]*`", "", text)):
                 name = match.group().rstrip(".")
-                if "." in name or name.split("/")[0] in roots:
+                if name.startswith("/") or "." in name or name.split("/")[0] in roots:
                     check_target(revision, files, path, name)

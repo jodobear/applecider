@@ -192,6 +192,19 @@ class Guidance(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     check_references(self.base, self.merge, self.files, set())
 
+    def test_file_and_directory_spellings_are_distinct(self):
+        for text in ("See [rules](CONTRIBUTING.md/).", "See [rules](CONTRIBUTING.md/.).",
+                     "See [rules](./CONTRIBUTING.md/#review).", "See CONTRIBUTING.md/.",
+                     "See /docs/missing.md.", "See /CONTRIBUTING.md.", "See /scripts/check."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                changed = self.select()
+                self.assertTrue(changed)
+                with self.assertRaisesRegex(ValueError, "missing file|invalid local link"):
+                    check_guidance(self.merge, changed, self.files, set())
+                with self.assertRaisesRegex(ValueError, "missing file|invalid local link"):
+                    check_references(self.base, self.merge, self.files, set())
+
     def test_wrapped_project_links(self):
         self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
 
