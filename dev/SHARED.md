@@ -9,6 +9,12 @@ word, including one in a link label, can send an ordinary edit through full
 checks. Keep the original wording. Review vocabulary changes alongside
 command examples, additions and removals before updating a pin.
 
+Use inline Markdown links for local files and anchors. Both CI routes check
+those destinations. Formatted paths in prose run full checks. Review the
+rendered paths flagged in the verdict, especially where underscores could
+mean emphasis or a literal filename. The scanner checks simple references
+and cannot resolve every Markdown ambiguity.
+
 ## Update or roll back
 
 Use a reviewed Applecider checkout containing the requested commit and the
