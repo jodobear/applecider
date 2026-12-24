@@ -27,6 +27,48 @@ HEADINGS = {
     "Checks", "Cross-project coordination", "Different title", "Issues", "New scope",
     "PR format", "PR scope", "Review",
 }
+# Only coordination and review prose is eligible. Check every visible word,
+# including link labels. Never learn vocabulary from a proposed document.
+GUIDANCE_WORDS = frozenset("""
+a acceptance across action actionable actions actual add affected after again agents all an
+and another any applecider applecider's apply approval approved attachments authorization
+authorized avoid before behavior belongs blocked blockers caller can changes check checks ci
+cleanup close code comments communication complete consumer consumers continue control coordinate
+coordination cover covers credentials cross-links cross-project current decisions delivery
+details distinct duplicate each either evidence exact existing expected facts failures file
+first fix fixing follow for fork four github go granted green guide head honor in include includes
+independent inspect is issue issues its keep kili komori library link linked links local
+matrix merge merged merges met metadata mirrors missing more necessary need needed network no
+normal nostr observed of on one only open operations or outcome outgoing overlapping owner
+ownership owning owns pass passing patches permission pipsqueak posting pr preserve privacy
+private process project project's prs public public-relay publication publish push read record
+redacted relay releases remain repeat repeated report reports repositories repository
+repository's reproducer reproducible reproduction reproductions requesting require required
+requirements resolve result results retain return reusable review revisions routine rules same
+scope scoped sdk search second see self-contained separate setup share shared skip small smallest
+source status still straight supply tags target task task-related team's technical text that the
+their then these third-party this three through to tool traffic tree trials two use verification
+verify when where within without words work write
+""".split())
+
+# Wrapped lines still need their own continuation evidence. These additional
+# openings apply only after a sentence ends on the same line.
+LATER_PHRASES = (
+    "Add a linked issue ", "Avoid a local ", "Continue ", "Coordinate through ",
+    "Either team's ", "Honor tool approval ", "Open a second linked issue ",
+    "Publish", "Report reproduction,", "Return consumer", "Search first.",
+    "Small self-contained ", "Supply the smallest ", "Task authorization ",
+    "Tool approval ", "Use each ", "Use the existing ", "Within an authorized ",
+)
+
+# A comma can introduce another instruction, even within a familiar sentence.
+CLAUSE_STARTS = {
+    "Kili", "Pipsqueak", "attachments", "blockers", "cleanup", "comments", "cross-links",
+    "exact", "expected", "fixing", "keep", "links", "patches", "permission", "private",
+    "public", "releases", "require", "revisions", "tags", "tags/releases", "technical",
+    "then", "use", "with",
+}
+
 PROSE_STARTS = {
     "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
     "the", "to", "with", "within",
@@ -80,6 +122,21 @@ def continuation(lines, index):
             and re.search(r"\b(?:to|the)\b", line))
 
 
+def continues_instruction(lines, index, text):
+    # A new instruction cannot supply punctuation for the last one.
+    if index + 1 == len(lines):
+        return False
+    if continuation(lines, index + 1):
+        return True
+    # A list of project names or links can wrap before a capitalized item.
+    if not text.endswith((",", " and")):
+        return False
+    following = lines[index + 1].strip()
+    visible = SIMPLE_LINK.sub(r"\1", following)
+    return (re.match(r"(?:Kili|Pipsqueak|Komori)\b", visible)
+            or SIMPLE_LINK.fullmatch(following.removesuffix(".")))
+
+
 def command_label(label):
     words = label.split()
     if len(words) < 2:
@@ -99,6 +156,50 @@ def sentence(text, line):
     return (not text or text.split()[0].rstrip(".,") in SENTENCE_STARTS
             or text.startswith(SENTENCE_PHRASES)
             or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
+
+
+def prose_words(text):
+    for word in text.split():
+        if word[-1] in ".,!":
+            word = word[:-1]
+        if not word.isascii() or word.lower() not in GUIDANCE_WORDS:
+            return False
+    return True
+
+
+def prose_context(text, line):
+    # An unfamiliar executable after a prompt looks like any other word.
+    # Check visible text, including link labels, before any project list rewrite.
+    for part in re.split(r"(?<=[.!])\s+", text)[1:]:
+        if not sentence(part, part) and not part.startswith(LATER_PHRASES):
+            return False
+    for clause in re.split(r",\s+", text)[1:]:
+        if not clause.startswith("verify the ") and clause.split()[0].rstrip(".,") not in CLAUSE_STARTS:
+            return False
+    # Sequence words may introduce arbitrary commands, including words that
+    # are also common nouns. Accept only their reviewed non-command uses.
+    if re.search(r"(?i)\b(?:first\b(?!\.)|then\b(?! verify the merged tree\.)|"
+                 r"second\b(?! linked issue\b))", text):
+        return False
+    if re.search(r"(?i)\buse\b(?! (?:one (?:GitHub issue|in the repository)|"
+                 r"the existing project owner|each (?:project|repository)'s existing)\b)", text):
+        return False
+    # Accept words with attached punctuation. Keep reviewed coordination
+    # clauses, but never treat arbitrary text after a shell separator as prose.
+    words = text.removesuffix(", with linked issues only for distinct actions.")
+    words = words.removesuffix("; skip routine mirrors.").replace("tags/releases,", "tags,")
+    if prose_words(words):
+        return True
+    # Paths can also be command arguments. Accept only explicit references.
+    source = line.strip()
+    if not source.startswith(("Read ", "See ")) or not source.endswith("."):
+        return False
+    references = source.split(" ", 1)[1][:-1].split(" and ")
+    for ref in references:
+        link = SIMPLE_LINK.fullmatch(ref)
+        if not (prose_words(link[1]) if link else PLAIN_PATH.fullmatch(ref)):
+            return False
+    return True
 
 
 def executable(text):
@@ -146,13 +247,11 @@ def plain(old, new):
                 return False
             # Leave titled links intact so their brackets require full checks.
             text = SIMPLE_LINK.sub(r"\1", line).strip()
-            # A familiar verb alone does not establish a sentence. Require
-            # punctuation at the end of each changed paragraph, except headings.
-            if (text and not text.endswith((".", "!"))
-                    and (index + 1 == len(lines) or not lines[index + 1].strip())):
+            if text and not text.endswith((".", "!")) and not continues_instruction(lines, index, text):
                 return False
             text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
             if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*_?=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
+                    or not prose_context(text, line)
                     or executable(text)
                     or (not sentence(text, line) and not continuation(lines, index))
                     or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):

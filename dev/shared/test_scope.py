@@ -229,6 +229,108 @@ class Guidance(unittest.TestCase):
                     self.assertFalse(self.select())
                 self.base = self.head
 
+    def test_command_prompts_in_committed_guides(self):
+        Path("README.md").write_text("Project.\n")
+        prose = self.guide.read_text()
+        self.base = self.commit()
+        for example in ("Check output with: wc README.md AGENTS.md\nKeep the result.",
+                        "Check output with ls .",
+                        "Check the source tree. Paste ls src tests docs into your terminal.",
+                        "Check the source tree. Paste [ls](README.md) src tests docs into your terminal.",
+                        "Check the source tree. Paste ls src tests docs\nin the terminal.",
+                        "Check the source tree and paste ls src tests docs.",
+                        "Check the source tree. First, tree acceptance relay\nRecord the results.",
+                        "Check the source tree. First, [tree](README.md) acceptance relay\nRecord the results."):
+            for content in (prose + "\n" + example + "\n", prose):
+                self.guide.write_text(content)
+                with self.subTest(example=example, adding=content != prose):
+                    self.assertFalse(self.select())
+                self.base = self.head
+
+    def test_introductions_cannot_turn_arguments_into_prose(self):
+        for intro in ("First,", "First", "Review,", "When authorized,", "Check the tree,",
+                      "Check the tree, then", "Check the tree then", "Check the results first,",
+                      "Check the results. First,", "Check the results. [First](README.md),"):
+            for command in ("tree acceptance relay", "[tree](README.md) acceptance relay", "file acceptance relay"):
+                for ending in (".", "\nRecord the results."):
+                    text = f"{intro} {command}{ending}"
+                    with self.subTest(text=text):
+                        self.assertFalse(plain("Check results.", text))
+                        self.assertFalse(plain(text, "Check results."))
+        for text in ("Check results, verify ON.", "Review the changes, verify ON\nRecord results.",
+                     "Check the tree. Check tree acceptance relay\nRecord the results.",
+                     "Check tree acceptance relay\nKeep evidence.",
+                     "Check results, keep tree acceptance relay\nKeep the results.",
+                     "Check results, comments, tree acceptance relay.",
+                     "Check results, tree acceptance relay, comments.",
+                     "Check results,\nRead the results.", "Check results and\nRecord the results.",
+                     "Check results\n[Two](README.md).", "Check the results\nKomori.",
+                     "Check the results second tree acceptance relay.",
+                     "Check results, [tree](README.md) acceptance relay.",
+                     "Check results, then verify the merged tree acceptance relay."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Check results.", text))
+                self.assertFalse(plain(text, "Check results."))
+        for text in ("Check results first. Record the results.",
+                     "Check results, then verify the merged tree.",
+                     "When authorized, require independent review.",
+                     "Record revisions, blockers, fixing PRs and verification."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Check results.", text))
+
+    def test_only_reviewed_words_and_sentence_openings(self):
+        for text in ("Check results. Paste file evidence.", "Check results and paste file evidence.",
+                     "Check results and [paste](README.md) file evidence.",
+                     "Read [unfamiliar](README.md) and docs/input.",
+                     "Read the unfamiliar rules.", "Read the rules. Unfamiliar task.",
+                     "Check the tree. file evidence\nKeep the result.",
+                     "Check results! file evidence.", "Check results. Read results. file evidence.",
+                     "Check results. [file](README.md) evidence.", "Check results. Open file evidence.",
+                     "Check results. go work.", "Check results and ls src tests.",
+                     "Read the rules. Check ls src tests.", "Check results and ls.",
+                     "Check the rules. Use file evidence.", "Read the rules and use file evidence.",
+                     "Check the chec\u212a results.", "Check results..", "Read the unfamiliar.",
+                     "Check results. Publication rules.", "Read the [unfamiliar](README.md) rules.",
+                     "Check results and unknown-tool input."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read results.", text))
+                self.assertFalse(plain(text, "Read results."))
+        for text in ("Check the source tree. Read the rules.", "Check results! Keep the evidence.",
+                     "Check the results. Open a second linked issue only for a distinct action.",
+                     "Read the rules. Follow the rules. Record the results."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Read results.", text))
+
+    def test_command_context_does_not_depend_on_the_executable_name(self):
+        for text in ("Check output with tool input.", "Read results using newtool input.",
+                     "Check results via [tool](README.md) input.", "Check results: tool input.",
+                     "Check results [with](README.md) tool input.", "Check output with\nall files.",
+                     "Check results WITH tool input.", "Read results. Example tool input.",
+                     "Check results. Try tool input.", "Check results like tool input.",
+                     "Check results; tool input.", "Check tool .", "Read tool 123.",
+                     "Read [Check ls .](README.md).", "Read [Check ls 123](README.md).",
+                     "Check output from wc src tests.", "Check results by running wc src tests.",
+                     "Check results such  as tool input.", "Check results. Use ls src tests.",
+                     "Read results from tool input.", "Read output tool input.",
+                     "Check results by tool input.", "Check results after running tool input.",
+                     "Check results after executing tool input.", "Check results invoking tool input.",
+                     "Check results. Use one tool input.", "Check results. Enter tool input.",
+                     "Check results. Type tool input.", "Check commands tool input.",
+                     "Check wc README.md AGENTS.md.", "Read tool README.md.",
+                     "Read [tool](README.md) AGENTS.md.", "Check tool docs/input.",
+                     "Read tool and docs/input.", "Read docs/input and tool args.",
+                     "Read results with linked issues tool input."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read results.", text))
+                self.assertFalse(plain(text, "Read results."))
+        for text in ("Keep any needed issue where the fix belongs, with linked issues only for distinct actions.",
+                     "Record reproductions, revisions, fixing PRs and verification; skip routine mirrors.",
+                     "Use one GitHub issue in the repository that owns the fix.",
+                     "Follow the review rules. Use the existing project owner.",
+                     "Read README.md and .github/workflows/ci.yml.", "Read [rules](README.md) and docs/input."):
+            with self.subTest(text=text):
+                self.assertTrue(plain("Read results.", text))
+
     def test_quotes_are_not_command_boundaries(self):
         for name in ('ki"li"', "k'i'li", "ki''li", 'ki""li', '"new-tool"', "'s'",
                      "'echo'", '"Pipsqueak"', "'komori'", "kili'", 'kili"', "ki'sli",
