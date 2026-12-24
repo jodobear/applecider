@@ -1,5 +1,6 @@
 """Classify committed guidance changes using the base checkout's rules."""
 
+from collections import Counter
 import difflib
 import posixpath
 import re
@@ -9,9 +10,26 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
-REFERENCE = re.compile(
-    rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
-    rf"|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)"
+INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
+REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
+# A slash after a dash can belong to prose such as "--CI/CD". Require
+# a later closing mark before treating the dash as part of a filename.
+EMPHASIS_END = r"(?:\s+[^\W_]+)*\**_+(?!\w)"
+INTERNAL_UNDERSCORE = re.compile(
+    r"(?<=[\w.-])(?<!_)_+(?!_)"
+    rf"(?=(?:-[\w./-]*)?{EMPHASIS_END})"
+)
+# An emphasized sentence can include a list. Capture its continuation
+# without consuming it so each path can be checked independently.
+DASHED_LIST_PATH = re.compile(
+    r"(?<!\S)([^\W_][\w./-]*?)(_+)"
+    rf"(?=-[\w./-]+(?P<items>(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+){EMPHASIS_END})",
+    re.IGNORECASE,
+)
+EMPHASIS = re.compile(
+    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
+    r"(?:(?<=[`*])(?P=mark)|(?P=mark)(?!/|\.\w))(?!\w)",
+    re.DOTALL,
 )
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
@@ -295,6 +313,7 @@ def markdown(text):
                 fence = None
         elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
             fence = match[1]
+            yield ""  # Do not join paragraphs on opposite sides of a fence.
         else:
             yield line
 
@@ -343,9 +362,69 @@ def check_references(base, revision, allowed, external):
     check_guidance(revision, changed, allowed, external)
 
 
+def reference_blocks(text):
+    """Keep soft wraps with their introducer, including unchanged context."""
+    lines = []
+    depth = 0
+    for line in markdown(text):
+        line = line.strip()
+        quote = re.match(r"(?:>\s*)*", line)
+        level = quote.group().count(">")
+        line = line[quote.end():]
+        heading = re.match(r"#{1,6}\s", line)
+        item = re.match(r"(?:[-+*]|\d+[.)])\s", line)
+        if lines and (not line or heading or item or level != depth):
+            yield "\n".join(lines)
+            lines.clear()
+        depth = level
+        if heading:
+            yield line
+        elif line:
+            lines.append(line)
+    if lines:
+        yield "\n".join(lines)
+
+
+def mask_list_underscore(match):
+    # A new span like "and _run tests_" cannot close the previous one.
+    # Keep paired filename underscores in lists like "tools/_check_-name
+    # and _tools/example", where both items are paths.
+    component = match[1].rsplit("/", 1)[-1]
+    for word in match["items"].split():
+        if word.startswith("_") and not ("_" in component and "/" in word):
+            return match[0]
+    return match[1] + "x" * len(match[2])
+
+
+def unwrap_emphasis(text):
+    # Find delimiters outside complete code spans and links. Keep offsets
+    # identical so every filename comes from the original text.
+    masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
+    masked = DASHED_LIST_PATH.sub(mask_list_underscore, masked)
+    masked = INTERNAL_UNDERSCORE.sub(lambda m: "x" * len(m[0]), masked)
+    parts = []
+    start = 0
+    for pair in EMPHASIS.finditer(masked):
+        body = pair["body"]
+        dash = text.startswith("-", pair.end())
+        # Keep leading underscores in filenames like _entry_--name.md.
+        # A dash after a complete emphasized path starts the next words.
+        if dash and pair["mark"].startswith("_") and not body.endswith(("`", "*")) and "/" not in body:
+            continue
+        parts.append(text[start:pair.start()])
+        parts.append(text[pair.start("body"):pair.end("body")])
+        if dash and "/" in body:
+            parts.append(" ")
+        start = pair.end()
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def referenced_paths(line, roots, files):
     # Keep links in the list so a following path stays explicit even if its
     # first directory is misspelled. Outside lists, allow prose like tags/releases.
+    for _ in range(2):  # Bold and italic can nest.
+        line = unwrap_emphasis(line)
     end = 0
     explicit = False
     for match in REFERENCE.finditer(line):
@@ -354,7 +433,7 @@ def referenced_paths(line, roots, files):
         name = match.group().rstrip(".")
         if match["root"] and (name not in files or name.lower() in {"read", "see", "also", "and", "or"}):
             continue
-        prefix = line[end:match.start()]
+        prefix = re.sub(r"\s+", " ", line[end:match.start()])
         # Leave sentence punctuation in the next prefix, before any "and".
         end = match.start() + len(name)
         explicit = (bool(re.search(r"(?i)\b(?:read|see)(?:\s+also)?\s+$", prefix))
@@ -391,5 +470,6 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-            for name in referenced_paths(line, roots, files):
+        for block in Counter(reference_blocks(new)) - Counter(reference_blocks(old)):
+            for name in referenced_paths(block, roots, files):
                 check_target(revision, files, path, name)

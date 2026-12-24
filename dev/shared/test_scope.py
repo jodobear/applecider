@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from shared import passed_pr
-from shared.scope import check_guidance, check_references, git, guidance, plain, referenced_paths
+from shared.scope import (check_guidance, check_references, git, guidance, plain, reference_blocks,
+                          referenced_paths, unwrap_emphasis)
 
 
 class Guidance(unittest.TestCase):
@@ -253,6 +254,284 @@ class Guidance(unittest.TestCase):
                 self.guide.write_text(text + "\n")
                 self.assertFalse(self.select())
                 check_references(self.base, self.merge, self.files, set())
+
+    def test_wrapped_and_emphasized_paths_reach_full_verdict(self):
+        Path("README.md").touch()
+        for text in ("Read README.md and\ntools/check-publish.", "See **deev/check-g4-suite**.",
+                     "Read\n  tools/check.", "See also\n*tools/check*.",
+                     "Read **README.md**\n  and __tools/check__.",
+                     "Read [guide](README.md),\n  and _tools/check_.",
+                     "See **`tools/check`**.", "See ***tools/check***.",
+                     "See **_tools/check_**.", "**Read README.md and\ntools/check**.",
+                     "See **tools/check\nand README.md**.",
+                     "> Read README.md and\n> tools/check.", "- Read README.md and\n  tools/check.",
+                     "See\n  also\n  tools/check.", "Read README.md,  and tools/check.",
+                     "Read README.md and\n  **tools/check**."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                env = dict(GITHUB_SHA=self.merge, BEFORE=self.base, PR_HEAD=self.head,
+                           GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="pull_request",
+                           GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", SCOPE="full", CHECK_RESULT="success")
+                with patch.dict(os.environ, env), patch.object(sys, "argv", ["passed-pr", "verdict"]), \
+                        patch.object(passed_pr, "verdict", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "missing file"):
+                        passed_pr.main("checks.yml", ["checks / native"], self.files, set())
+
+    def test_emphasis_preserves_inline_filenames(self):
+        Path("dev").mkdir()
+        Path("dev/check").touch()
+        Path("tools").mkdir()
+        Path("tools/__init__.py").touch()
+        self.base = self.commit()
+        for text in ("_Please see `dev/check_`_.", "__See ``dev/check_``__.",
+                     "See **`dev/check_`**--it runs tests.",
+                     "See *`deev/check-g4-suite`*--run it first.",
+                     "**_See `dev/check_`_**.", "_Read [guide](tools/__init__.py) and `dev/check_`_."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+        for text in ("_Please see `tools/__init__.py`_.", "_Read ``tools/__init__.py``_.",
+                     "_Read [guide](tools/__init__.py) and `dev/check`_.",
+                     "**_See `tools/__init__.py` and `dev/check`_**."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_emphasis_keeps_literal_spans_and_path_components(self):
+        for literal in ("`dev/check_`", "``tools/__init__.py``", "[file](tools/__init__.py)",
+                        '[file](dev/check_ "Title")', "[a_b](dev/check_)", "`_tools/check_`"):
+            with self.subTest(literal=literal):
+                self.assertEqual(unwrap_emphasis(f"_Read {literal}_."), f"Read {literal}.")
+        for path in ("tools/__init__.py", "tools/_entry_/check", "tools/my_file-name",
+                     "tools/_file_.md", "tools/check_", "tools/_check_", "_entry_/check",
+                     "_entry_--name/check", "_entry_--name.md", "tools/my-_file_-name"):
+            with self.subTest(path=path):
+                self.assertEqual(list(referenced_paths(f"See {path}.", set(), set())), [path])
+
+    def test_punctuation_after_emphasized_spans(self):
+        for mark in ("*", "**", "***", "_", "__", "___"):
+            for suffix in ("--run it first.", "-use it.", ".Next", "/other", ".", ", then stop."):
+                for literal in ("`dev/check_`", "``tools/__init__.py``", "[guide](dev/check_)"):
+                    with self.subTest(mark=mark, suffix=suffix, literal=literal):
+                        line = f"See {mark}{literal}{mark}{suffix}"
+                        self.assertEqual(unwrap_emphasis(line), f"See {literal}{suffix}")
+
+    def test_nested_emphasis_before_dashes(self):
+        Path("dev").mkdir()
+        Path("dev/check").touch()
+        Path("dev/check-g4-suite").touch()
+        self.base = self.commit()
+        for missing, tracked in (
+            ("See **_`dev/check_`_**--it runs tests.", "See **_`dev/check`_**--it runs tests."),
+            ("See _**`deev/check-g4-suite`**_--run it first.",
+             "See _**`dev/check-g4-suite`**_--run it first."),
+            ("See **deev/check-g4-suite**--run it first.", "See **dev/check-g4-suite**--run it first."),
+        ):
+            with self.subTest(missing=missing):
+                self.guide.write_text(missing + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+            with self.subTest(tracked=tracked):
+                self.guide.write_text(tracked + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_dash_stays_outside_emphasized_path(self):
+        for opener in ("*", "**", "***", "**_", "_**", "*__", "__*", "_", "__"):
+            for path in ("deev/check-g4-suite", "tools/__init__.py", "tools/my_file-name",
+                         "tools/my-_file_-name", "tools/_entry_--name/check", "dev/check_"):
+                for literal in (path, f"`{path}`", f"``{path}``"):
+                    with self.subTest(opener=opener, literal=literal):
+                        text = f"See {opener}{literal}{opener[::-1]}--run it first."
+                        self.assertEqual(list(referenced_paths(text, set(), set())), [path])
+
+    def test_emphasized_sentence_checks_the_complete_path(self):
+        Path("tools/_entry_--name").mkdir(parents=True)
+        target = Path("tools/_entry_--name/check")
+        target.touch()
+        self.base = self.commit()
+        self.guide.write_text("_See tools/_entry_--name/check_.\n")
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+
+        target.unlink()
+        Path("tools/_entry").touch()
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
+
+    def test_paths_inside_emphasized_sentences(self):
+        for mark in ("_", "__", "*", "**", "_**", "**_"):
+            for path in ("tools/_entry_--name/check", "tools/my-_file_-name", "tools/__init__.py",
+                         "tools/_check_-name", "_entry_--name/check", "tools/check_"):
+                for sentence in (f"See {path}", f"Read {path} for details", f"See also\n{path}"):
+                    with self.subTest(mark=mark, sentence=sentence):
+                        line = f"{mark}{sentence}{mark[::-1]}."
+                        self.assertEqual(list(referenced_paths(line, set(), set())), [path])
+
+    def test_separate_paths_keep_their_own_underscores(self):
+        sentence = "_See tools/_entry_--name/check and tools/example_."
+        self.assertEqual(list(referenced_paths(sentence, set(), set())),
+                         ["tools/_entry_--name/check", "tools/example"])
+        for path in ("tools/other_", "tools/other_file", "tools/_entry_--name/check"):
+            with self.subTest(path=path):
+                text = f"See _tools/check_ and {path}."
+                self.assertEqual(list(referenced_paths(text, set(), set())), ["tools/check", path])
+
+    def test_emphasized_path_before_slash_prose(self):
+        for mark in ("_", "__", "_**", "**_", "*", "**"):
+            for suffix in ("--CI/CD uses it.", "-input/output formats.", "--CI/CD and testing."):
+                with self.subTest(mark=mark, suffix=suffix):
+                    line = f"{mark}See deev/check{mark[::-1]}{suffix}"
+                    self.assertEqual(list(referenced_paths(line, set(), set())), ["deev/check"])
+
+    def test_dashed_filename_before_another_reference(self):
+        for other in ("tools/example.py", "`tools/example`", "tools/_example", "tools/example"):
+            for join in (" and ", ", ", " or\n", ", and "):
+                with self.subTest(other=other, join=join):
+                    line = f"_See tools/_entry_--name/check{join}{other}_."
+                    self.assertEqual(list(referenced_paths(line, set(), set())),
+                                     ["tools/_entry_--name/check", other.strip("`")])
+        line = "See _tools/check_--run and tools/other_."
+        self.assertEqual(list(referenced_paths(line, {"tools"}, set())), ["tools/check", "tools/other_"])
+
+    def test_emphasized_list_with_trailing_prose(self):
+        for path in ("tools/_entry_--name/check", "tools/_check_-name"):
+            for other in ("tools/example", "tools/file.py", "`tools/check`"):
+                for join in (" and ", " AND ", ", Or\n", " OR ", ", "):
+                    for tail in ("", " for details", " for\nmore details"):
+                        with self.subTest(path=path, other=other, join=join, tail=tail):
+                            line = f"_See {path}{join}{other}{tail}_."
+                            self.assertEqual(list(referenced_paths(line, set(), set())),
+                                             [path, other.strip("`")])
+
+    def test_emphasized_list_requires_full_target(self):
+        Path("tools/_entry_--name").mkdir(parents=True)
+        for name in ("tools/_entry", "tools/example", "tools/example_"):
+            Path(name).touch()
+        self.base = self.commit()
+        target = Path("tools/_entry_--name/check")
+        for end in ("and tools/example for details", "AND tools/example", "OR tools/example for details"):
+            with self.subTest(end=end):
+                self.guide.write_text(f"_See {target} {end}_.\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+                target.touch()
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+                target.unlink()
+
+    def test_dashes_in_emphasized_lists_and_after_sentences(self):
+        for name in ("dev/check", "tools/_check", "tools/_valid_-name", "tools/example", "tools/example_"):
+            target = Path(name)
+            target.parent.mkdir(exist_ok=True)
+            target.touch()
+        self.base = self.commit()
+        for missing, tracked in (
+            ("_See deev/check_--CI/CD uses it.", "_See dev/check_--CI/CD uses it."),
+            ("_See tools/_check_-name and tools/example_.", "_See tools/_valid_-name and tools/example_."),
+        ):
+            with self.subTest(missing=missing):
+                self.guide.write_text(missing + "\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+            with self.subTest(tracked=tracked):
+                self.guide.write_text(tracked + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_emphasis_after_dash_starts_a_new_span(self):
+        for dash in ("--build", "--CI/CD"):
+            for join in (" and ", " AND ", ", Or\n", ", "):
+                for other in ("_testing notes_", "_tests_", "__run tests__", "_tools/other_"):
+                    with self.subTest(dash=dash, join=join, other=other):
+                        text = f"_See dev/check_{dash}{join}{other}."
+                        expected = ["dev/check"]
+                        if "/" in other:
+                            expected.append("tools/other")
+                        self.assertEqual(list(referenced_paths(text, {"dev", "tools"}, set())), expected)
+        for other in ("tools/_example", "`_tools/example`", "`tools/_example_`"):
+            line = f"_See tools/_check_-name and {other} for details_."
+            self.assertEqual(list(referenced_paths(line, set(), set())),
+                             ["tools/_check_-name", other.strip("`")])
+        line = "_See tools/_check_--build and _run tests_."
+        self.assertEqual(list(referenced_paths(line, set(), set())), ["tools/_check"])
+        line = "_See tools/_dir/check_--build and _tools/other_."
+        self.assertEqual(list(referenced_paths(line, {"tools"}, set())), ["tools/_dir/check", "tools/other"])
+
+    def test_separate_emphasis_requires_original_path(self):
+        Path("dev").mkdir()
+        Path("dev/check_--build").touch()
+        self.base = self.commit()
+        target = Path("dev/check")
+        for end in ("--CI/CD and _testing notes_", "--build and _run tests_", "--build AND _tests_"):
+            with self.subTest(end=end):
+                self.guide.write_text(f"_See dev/check_{end}.\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+                target.touch()
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+                target.unlink()
+
+    def test_paired_underscores_before_an_underscored_directory(self):
+        for path in ("tools/_entry_--name/check", "tools/_check_-name", "tools/my-_file_-name"):
+            for tail in ("", " for details"):
+                with self.subTest(path=path, tail=tail):
+                    line = f"_See {path} and _tools/example{tail}_."
+                    self.assertEqual(list(referenced_paths(line, set(), set())), [path, "_tools/example"])
+
+    def test_wrapped_path_context_changes(self):
+        self.guide.write_text("Review results and\ntools/check.\n")
+        self.base = self.commit()
+        self.guide.write_text("Read CONTRIBUTING.md and\ntools/check.\n")
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
+
+    def test_reference_block_boundaries(self):
+        self.assertEqual(list(reference_blocks("Review results\n- item\n  continued\n1. next")),
+                         ["Review results", "- item\ncontinued", "1. next"])
+        Path("tools").mkdir()
+        Path("tools/check_file").touch()
+        Path("_tools").mkdir()
+        Path("_tools/check_").touch()
+        for text in ("Read CONTRIBUTING.md and\n**tools/check_file**.",
+                     "See _tools/check_file_.", "See __tools/check_file__.",
+                     "See **_tools/check_file_**.", "See ___tools/check_file___.",
+                     "See `_tools/check_`.", "See **[guide](_tools/check_)**.",
+                     "See **tools/check_file\nand CONTRIBUTING.md**.",
+                     "> Read CONTRIBUTING.md and\n> tools/check_file.",
+                     "Read CONTRIBUTING.md and\n> input/output formats.",
+                     "Read [guide](CONTRIBUTING.md) and\n  `tools/check_file`.",
+                     "See examples and\ninput/output formats.",
+                     "Read CONTRIBUTING.md and\n\ninput/output formats.",
+                     "Read CONTRIBUTING.md and\n```text\nexample\n```\ninput/output formats.",
+                     "Read CONTRIBUTING.md.\nAnd input/output formats.",
+                     "## Read\ninput/output formats.", "Read\n- input/output formats."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_only_new_reference_blocks_require_validation(self):
+        self.guide.write_text("See deev/check.\n")
+        self.base = self.commit()
+        self.guide.write_text("See deev/check.\n\nRead CONTRIBUTING.md.\n")
+        self.select()
+        check_references(self.base, self.merge, self.files, set())
+        self.guide.write_text("See deev/check.\n\nSee deev/check.\n")
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
 
     def test_directories_do_not_continue_file_lists(self):
         Path("examples").mkdir()
