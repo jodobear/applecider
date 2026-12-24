@@ -360,6 +360,48 @@ fn history_session(
 }
 
 #[tokio::test(start_paused = true)]
+async fn protected_local_import_interrupts_history_even_after_eose() {
+  let one = Capacity::new(1).unwrap();
+  let (session, relay) = ReadSession::open(
+    CountingFactory {
+      reply: page(|| vec![BOB_50.into()]),
+      commands: CommandLog::default(),
+    },
+    "wss://r0.test/",
+    EventStore::new().with_event_capacity(one),
+    one,
+    || NOW,
+  )
+  .unwrap();
+  let client = session.client();
+  let _watch = client.watch_profile(ALICE).await.unwrap();
+  assert!(client.import(verified(OLD_41)).await.unwrap().stored);
+  let filter = Filter {
+    ids: Some(vec![id(BOB_50)]),
+    ..Filter::default()
+  };
+  let mut pages = client.history(&relay, filter.clone(), one);
+  let pending = pages.pending().cloned();
+  let page = pages
+    .next_page_bounded(LIMIT, LIMITS)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(page.progress, PageProgress::Interrupted);
+  assert_eq!(pages.pending(), pending.as_ref());
+  assert_eq!(page.fetch.stop, None);
+  assert_eq!(page.fetch.candidates, 1);
+  assert!(page.fetch.report.is_complete());
+  assert_eq!(page.fetch.report.dropped, 1);
+  let snapshot = client.timeline_when_ready(&filter, one).await.unwrap();
+  assert_eq!(snapshot.revision, 1);
+  assert!(snapshot.events.is_empty());
+  let end = session.shutdown().await;
+  end.shutdown.unwrap();
+  assert_eq!(end.store.unwrap().revision(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn bounded_history_charges_before_verification_and_stops_before_excess() {
   for (candidates, stop) in [(5, Some(FetchStop::TotalCandidates)), (6, None)] {
     let (session, relay, commands) = history_session(Reply::Candidates {

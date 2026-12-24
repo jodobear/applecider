@@ -226,25 +226,6 @@ where
     rx.await.map_err(|_| ReadError::Ended)
   }
 
-  /// Like [`Self::call`], but waits for a queue slot instead of failing with
-  /// [`ReadError::Busy`]. Dropping the future gives up its place in line.
-  async fn call_when_ready<T>(
-    &self,
-    command: impl FnOnce(oneshot::Sender<T>) -> Command<FetchError<S>>,
-  ) -> Result<T, ReadError> {
-    let answered = async {
-      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
-      let (tx, rx) = oneshot::channel();
-      slot.send(command(tx));
-      rx.await.map_err(|_| ReadError::Ended)
-    };
-    tokio::select! {
-      biased;
-      _ = self.stop.cancelled() => Err(ReadError::Ended),
-      result = answered => result,
-    }
-  }
-
   /// Import a verified event into the local store without relay provenance.
   ///
   /// Uses the store's admission rules and the driver's clock. Successful
@@ -297,7 +278,7 @@ where
   ///
   /// After [`StreamError::Lagged`], keep polling this reader for surviving
   /// inserts. Replacing it discards that queue. The missed count includes
-  /// overwritten sightings. Rebuild the view with [`Self::timeline`], keeping
+  /// overwritten sightings. Rebuild the view with [`Self::timeline_when_ready`], keeping
   /// the history gap open. A snapshot cannot recover evicted events.
   ///
   /// Each record describes its commit. Query an exact ID for the current row.
@@ -321,6 +302,28 @@ where
       .await
   }
 
+  /// Read one local snapshot, waiting for queue space if the driver is busy.
+  /// Use [`Self::timeline`] for immediate admission or [`Self::observe`] for updates.
+  /// Dropping the future releases a pending reservation. Shutdown returns
+  /// [`ReadError::Ended`]. This leaves any ordered insert stream untouched.
+  pub async fn timeline_when_ready(
+    &self,
+    filter: &Filter,
+    size: Capacity,
+  ) -> Result<Timeline, ReadError> {
+    let answered = async {
+      let slot = self.tx.reserve().await.map_err(|_| ReadError::Ended)?;
+      let (tx, rx) = oneshot::channel();
+      slot.send(Command::Timeline(filter.clone(), size, tx));
+      rx.await.map_err(|_| ReadError::Ended)
+    };
+    tokio::select! {
+      biased;
+      _ = self.stop.cancelled() => Err(ReadError::Ended),
+      result = answered => result,
+    }
+  }
+
   /// First snapshot on first poll, then a fresh snapshot when the store
   /// revision advances. A slow reader skips intermediate states. Unrelated
   /// changes can yield the same rows at a newer revision. No network demand.
@@ -331,9 +334,7 @@ where
     let mut revisions = self.revision.clone();
     Box::pin(async_stream::try_stream! {
       loop {
-        let page = client
-          .call_when_ready(|reply| Command::Timeline(filter.clone(), size, reply))
-          .await?;
+        let page = client.timeline_when_ready(&filter, size).await?;
         let position = page.revision;
         yield page;
         // Recheck the current revision even if a write raced snapshot delivery.

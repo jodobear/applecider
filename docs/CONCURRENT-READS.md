@@ -8,14 +8,15 @@ Await `session.shutdown()` even on failure. Check `end.shutdown` separately from
 
 | Need | API | Behavior |
 |---|---|---|
-| Local page | `timeline` | Returns retained matches at one revision |
+| Local page | `timeline`, `timeline_when_ready` | Return retained matches at one revision. The first reports a full queue immediately. The second waits for space |
+| Local event | `import` | Insert a `VerifiedEvent` without relay attribution. A later relay echo adds a sighting without a second insert |
 | Current view | `observe` | Starts with a snapshot. Slow readers can skip revisions |
 | Author metadata | `watch_profile`, `watch_profile_content` | Use the raw watch to distinguish missing and unreadable profiles |
 | Ordered inserts | `watch_inserts` | Reports new IDs and lag. Sightings alone produce no row |
 | Live request | `follow`, `live.initial()` | Wait for EOSE or failure with a caller deadline. EOSE leaves the subscription open. Clone the lease to share it |
 | Profile refresh | `refresh_profile` | Requests kind 0 for one author. Shares the public key with the relay. Local watches update independently |
 | Finite request | `refresh` | One relay per call. Poll calls together and inspect each report |
-| Older pages | `history` | One cursor per relay, at most one request per `next_page` |
+| Older pages | `history` | One cursor per relay. Both `next_page` and `next_page_bounded` send at most one request |
 
 Local reads create no network demand. Dropping a refresh or the last live lease cancels that request. Already committed events remain. The SDK does not reconnect automatically. For single-owner reconnects, see [`follow_into`](../src/client.rs).
 
@@ -25,13 +26,13 @@ With direct access to an `EventStore`, use [`fetch_bounded_into`](../src/client.
 
 For a UI, replace the page on each snapshot. If you also need an ordered log, register `watch_inserts` **before** reading the initial page. Track the page revision separately. Earlier queued inserts still belong in the log.
 
-On `StreamError::Lagged`, keep polling the same reader and rebuild the page with the same filter and size. On `ReadError::Busy`, keep the old page until a fresh snapshot succeeds. The [recovery example](../examples/recovery.rs) waits for the first `observe` result within a deadline.
+On `StreamError::Lagged`, keep the same reader. Rebuild the page with `timeline_when_ready` using the same filter and size. Keep the old page until the [snapshot succeeds](../examples/recovery.rs).
 
 A snapshot repairs the view only. Sightings also advance revisions, so neither a revision jump nor the lag count tells you how many notes were lost. Drop the insert stream when the view closes. It can outlive the client.
 
 ## Loading older notes
 
-Give history its own time range, page budget and deadline. A relay can ignore `limit`. Keep live demand separate.
+Give history its own time range, page budget and deadline. A relay can ignore `limit`. Use `next_page_bounded` to cap verification work per page. Check `fetch.stop` for local limits and `fetch.report` for relay outcomes. Interrupted pages keep their pending filter until you retry.
 
 | [Page progress](../src/sdk/history.rs) | Next step |
 |---|---|

@@ -2,6 +2,25 @@ use super::*;
 use applecider::store::InsertOutcome;
 
 #[tokio::test(start_paused = true)]
+async fn import_checks_future_drift_against_the_driver_clock() {
+  bounded_trace(async {
+    let size = Capacity::new(1).unwrap();
+    let event = verified(fixtures::CAROL_2100);
+    let cutoff = event.as_event().created_at - 900;
+    for now in [cutoff - 1, cutoff] {
+      let (client, driver) = Client::<ManualSocket>::open(EventStore::new(), size, move || now);
+      let owner = tokio::spawn(driver);
+      let outcome = client.import(event.clone()).await.unwrap();
+      assert_eq!(outcome.stored, now == cutoff);
+      assert_eq!(outcome.future_dated, now < cutoff);
+      client.shutdown();
+      assert_eq!(owner.await.unwrap().revision(), u64::from(now == cutoff));
+    }
+  })
+  .await
+}
+
+#[tokio::test(start_paused = true)]
 async fn local_import_notifies_once_and_relay_echo_only_adds_source() {
   bounded_trace(async {
     let (pool, mut peers, _driver) = relays(&[R1]);
