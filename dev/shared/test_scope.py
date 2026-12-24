@@ -320,6 +320,36 @@ class Guidance(unittest.TestCase):
                         line = f"See {mark}{literal}{mark}{suffix}"
                         self.assertEqual(unwrap_emphasis(line), f"See {literal}{suffix}")
 
+    def test_nested_emphasis_before_dashes(self):
+        Path("dev").mkdir()
+        Path("dev/check").touch()
+        Path("dev/check-g4-suite").touch()
+        self.base = self.commit()
+        for missing, tracked in (
+            ("See **_`dev/check_`_**--it runs tests.", "See **_`dev/check`_**--it runs tests."),
+            ("See _**`deev/check-g4-suite`**_--run it first.",
+             "See _**`dev/check-g4-suite`**_--run it first."),
+            ("See **deev/check-g4-suite**--run it first.", "See **dev/check-g4-suite**--run it first."),
+        ):
+            with self.subTest(missing=missing):
+                self.guide.write_text(missing + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+            with self.subTest(tracked=tracked):
+                self.guide.write_text(tracked + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_dash_stays_outside_emphasized_path(self):
+        for opener in ("*", "**", "***", "**_", "_**", "*__", "__*", "_", "__"):
+            for path in ("deev/check-g4-suite", "tools/__init__.py", "tools/my_file-name",
+                         "tools/my-_file_-name", "tools/_entry_--name/check", "dev/check_"):
+                for literal in (path, f"`{path}`", f"``{path}``"):
+                    with self.subTest(opener=opener, literal=literal):
+                        text = f"See {opener}{literal}{opener[::-1]}--run it first."
+                        self.assertEqual(list(referenced_paths(text, set(), set())), [path])
+
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")
         self.base = self.commit()

@@ -12,11 +12,12 @@ LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
-# A complete inline span ends before any following punctuation. For plain
-# paths, keep underscores adjoining separators in names like tools/__init__.py.
+# Match a whole path before looking for closing emphasis in general prose.
+# Otherwise an underscore in tools/_entry_--name/check can end the span early.
 EMPHASIS = re.compile(
-    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
-    r"(?:(?<=`)(?P=mark)|(?P=mark)(?![/-]|\.\w))(?!\w)",
+    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})"
+    r"(?P<body>\*{0,3}[\w.-]+/[\w./-]+\*{0,3}|\S(?:.*?\S)?)"
+    r"(?:(?<=[`*])(?P=mark)|(?P=mark)(?!/|\.\w))(?!\w)",
     re.DOTALL,
 )
 
@@ -380,8 +381,16 @@ def unwrap_emphasis(text):
     parts = []
     start = 0
     for pair in EMPHASIS.finditer(masked):
+        body = pair["body"]
+        dash = text.startswith("-", pair.end())
+        # A leading directory like _entry_--name is part of a plain path.
+        # A dash after a complete emphasized path starts the next words.
+        if dash and pair["mark"].startswith("_") and not body.endswith(("`", "*")) and "/" not in body:
+            continue
         parts.append(text[start:pair.start()])
         parts.append(text[pair.start("body"):pair.end("body")])
+        if dash and "/" in body:
+            parts.append(" ")
         start = pair.end()
     parts.append(text[start:])
     return "".join(parts)
