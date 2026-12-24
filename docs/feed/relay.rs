@@ -8,20 +8,71 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+  let notes: Vec<Value> = serde_json::from_str(include_str!("history.json"))?;
+  let mode = std::env::args().nth(1);
+  if mode.as_deref() == Some("cache") {
+    println!("{}", notes[2]);
+    return Ok(());
+  }
   let listener = TcpListener::bind("127.0.0.1:0").await?;
   println!("ws://{}/", listener.local_addr()?);
-  tokio::time::timeout(Duration::from_secs(60), serve(listener)).await?
+  tokio::time::timeout(
+    Duration::from_secs(60),
+    serve(listener, &notes, mode.as_deref()),
+  )
+  .await?
 }
 
-async fn serve(listener: TcpListener) -> Result<()> {
+async fn serve(listener: TcpListener, notes: &[Value], mode: Option<&str>) -> Result<()> {
   let mut socket = accept_async(listener.accept().await?.0).await?;
   let request = socket.next().await.ok_or("missing REQ")??;
   let req: Value = serde_json::from_str(request.to_text()?)?;
   if req != json!(["REQ", req[1], {"kinds":[1],"limit":3}]) || !req[1].is_string() {
     return Err("expected a three-note REQ".into());
   }
-  let notes: Vec<Value> = serde_json::from_str(include_str!("history.json"))?;
-  if std::env::args().nth(1).as_deref() == Some("forged") {
+  if mode == Some("silent") {
+    let frame = socket.next().await.ok_or("missing notes CLOSE")??;
+    let close: Value = serde_json::from_str(frame.to_text()?)?;
+    if close != json!(["CLOSE", req[1]]) {
+      return Err("expected only the notes CLOSE before EOSE".into());
+    }
+    if let Some(frame) = socket.next().await
+      && !frame?.is_close()
+    {
+      return Err("unexpected request after notes CLOSE".into());
+    }
+    return Ok(());
+  }
+  if matches!(mode, Some("live" | "initial")) {
+    if mode == Some("initial") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", req[1], notes[1]]).to_string(),
+        ))
+        .await?;
+    }
+    socket
+      .send(Message::text(json!(["EOSE", req[1]]).to_string()))
+      .await?;
+    let request = socket.next().await.ok_or("missing profile REQ")??;
+    let profile: Value = serde_json::from_str(request.to_text()?)?;
+    let expected = json!({"kinds":[0],"authors":[notes[2]["pubkey"]],"limit":1});
+    if profile != json!(["REQ", profile[1], expected])
+      || !profile[1].is_string()
+      || profile[1] == req[1]
+    {
+      return Err("expected a separate profile REQ".into());
+    }
+    socket
+      .send(Message::text(
+        json!(["EVENT", req[1], notes[0]]).to_string(),
+      ))
+      .await?;
+    // Leave the refresh pending until the caller's own deadline.
+    socket.next().await.transpose()?;
+    return Ok(());
+  }
+  if mode == Some("forged") {
     let mut changed = notes[0].clone();
     changed["content"] = json!("edited");
     socket

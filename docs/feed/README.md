@@ -2,26 +2,27 @@
 
 Build a standalone Cargo project. One local WebSocket peer sends signed notes out of order. The caller asks for kind 1 once and prints the retained IDs newest first. No account or public relay required.
 
-Use Rust 1.100.1, Git and a C compiler for aws-lc-rs. The [manifest](Cargo.toml.example) pins a Git revision. The [caller](first.rs) uses only Applecider and Tokio. The other dependencies serve the [fixture](relay.rs).
+Use Rust 1.100.1, Git and a C compiler for aws-lc-rs. The [manifest](Cargo.toml.example) pins a Git revision. The [caller](first.rs) uses only Applecider and Tokio. The [live caller](live.rs) adds futures-util and serde_json. The [fixture](relay.rs) also needs tokio-tungstenite.
 
 From the SDK source directory, copy the files into a new directory. This works with the unpacked crate too.
 
 ```sh
 project=$(mktemp -d)
-mkdir "$project/src" "$project/examples"
+mkdir -p "$project/src/bin" "$project/examples"
 cp docs/feed/Cargo.toml.example "$project/Cargo.toml"
 cp rust-toolchain.toml docs/feed/check.py "$project/"
 cp docs/feed/first.rs "$project/src/main.rs"
+cp docs/feed/live.rs "$project/src/bin/"
 cp docs/feed/relay.rs tests/profile_trace/sdk/history.json "$project/examples/"
 cd "$project"
-cargo build --bin feed --example relay
+cargo build --bins --example relay
 ```
 
-The first build downloads dependencies and creates Cargo.lock. With the pinned Git revision and locked crates cached, rebuild with `cargo build --locked --offline --bin feed --example relay`.
+The first build downloads dependencies and creates Cargo.lock. With the pinned Git revision and locked crates cached, rebuild with `cargo build --locked --offline --bins --example relay`.
 
 The commands below use Cargo's default `target/debug` directory. If your configuration sends builds elsewhere, add `--target-dir target` to the build command.
 
-On Linux, run `python3 check.py` to check both responses automatically. To inspect them manually, start the fixture. It prints a loopback URL with a free port, accepts one connection and exits. Its deadline is 60 seconds.
+On Linux, run `python3 check.py` to check the feed, live update, silent relay and cache refusals. To inspect them manually, start the fixture. It prints a loopback URL with a free port, accepts one connection and exits. Its deadline is 60 seconds.
 
 ```sh
 pwd
@@ -53,3 +54,36 @@ If a driver fails during shutdown, the caller names it on stderr and exits nonze
 `is_complete()` reports end of stored events (EOSE). Check rejected, unmatched, undecodable and dropped events separately. Those counts cover this request. Malformed frames that cannot be attributed to it need separate relay diagnostics. EOSE proves neither complete history nor retention of every event.
 
 The fixture clock of 1000 seconds only suits this note example. Supply current Unix seconds when admitting profiles. For ongoing reads see [concurrent reads](../CONCURRENT-READS.md). The [recovery example](../../examples/recovery.rs) shows what survives a lagging reader.
+
+## Keep reading during a profile refresh
+
+In the same project, write one signed fixture note to a file. Start the live peer.
+
+```sh
+./target/debug/examples/relay cache > note.json
+./target/debug/examples/relay live
+```
+
+In the other terminal, use the new URL.
+
+```sh
+./target/debug/live ws://127.0.0.1:12345/ < note.json
+```
+
+Supply one JSON line on stdin, up to 64 KiB including the newline. The caller starts as soon as the line ends, even if the pipe stays open. It verifies the note and prints the cached ID before contacting the relay. After the live subscription reaches EOSE, the caller asks the same peer for that author's profile. This reveals the author key to the peer. The fixture sends a newer note on the live subscription and withholds the profile response.
+
+```text
+cached cd43ecf7b85195c1478a1d9ac2bc9e969654331c796ab15aa2394daef4e79781
+live e873c0c18af7cd56ea046516f3b299c265fc23d3e493999def36f37a1f6afb47
+history unresolved
+```
+
+Expect a profile timeout on stderr and exit 1. The refresh budget is one second. The caller allows three seconds for the network reads together, then stops and joins both drivers. No manual stop required.
+
+To try a silent relay, run `./target/debug/examples/relay silent` and repeat the live command with its new URL. Without EOSE the caller never requests a profile. Only the cached ID appears on stdout. After three seconds the caller reports the feed deadline and unresolved history on stderr and exits with status 1. The separate `history unresolved` line on stdout appears only when a profile request returns a report.
+
+If verification fails, restore the original signed note. Editing even one content byte can change its ID. The caller refuses invalid cache input before connecting and keeps the rejected note out of diagnostics.
+
+After EOSE the caller reads the newest retained note before starting the refresh. It prints the first change to that row observed during refresh. The `initial` fixture sends a newer note before EOSE and another during refresh. Only the second one should appear as `live`. Run `python3 check.py` to exercise both initial batches.
+
+Snapshots can skip intermediate changes. Even a successful profile response says nothing about missing note history. Use [ordered inserts](../CONCURRENT-READS.md#available-now) when each surviving change matters.
