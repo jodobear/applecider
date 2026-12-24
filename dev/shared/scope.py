@@ -1,5 +1,6 @@
 """Classify committed guidance changes using the base checkout's rules."""
 
+from collections import Counter
 import difflib
 import posixpath
 import re
@@ -9,9 +10,11 @@ LINK_START = r"\[([^\[\]\n]+)\]\(([^()\s]+)"
 SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
-REFERENCE = re.compile(
-    rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`]+)(?P=ticks)(?!`)"
-    rf"|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)"
+INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
+REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
+EMPHASIS = re.compile(
+    rf"{INLINE}|"
+    r"(?<!\w)(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)(?P=mark)(?!\w)", re.DOTALL
 )
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
@@ -295,6 +298,7 @@ def markdown(text):
                 fence = None
         elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
             fence = match[1]
+            yield ""  # Do not join paragraphs on opposite sides of a fence.
         else:
             yield line
 
@@ -343,9 +347,35 @@ def check_references(base, revision, allowed, external):
     check_guidance(revision, changed, allowed, external)
 
 
+def reference_blocks(text):
+    """Keep soft wraps with their introducer, including unchanged context."""
+    lines = []
+    depth = 0
+    for line in markdown(text):
+        line = line.strip()
+        quote = re.match(r"(?:>\s*)*", line)
+        level = quote.group().count(">")
+        line = line[quote.end():]
+        heading = re.match(r"#{1,6}\s", line)
+        item = re.match(r"(?:[-+*]|\d+[.)])\s", line)
+        if lines and (not line or heading or item or level != depth):
+            yield "\n".join(lines)
+            lines.clear()
+        depth = level
+        if heading:
+            yield line
+        elif line:
+            lines.append(line)
+    if lines:
+        yield "\n".join(lines)
+
+
 def referenced_paths(line, roots, files):
     # Keep links in the list so a following path stays explicit even if its
     # first directory is misspelled. Outside lists, allow prose like tags/releases.
+    # Preserve literal code spans and link targets when unwrapping emphasis.
+    for _ in range(2):  # Bold and italic can nest.
+        line = EMPHASIS.sub(lambda m: m["body"] or m.group(), line)
     end = 0
     explicit = False
     for match in REFERENCE.finditer(line):
@@ -354,7 +384,7 @@ def referenced_paths(line, roots, files):
         name = match.group().rstrip(".")
         if match["root"] and (name not in files or name.lower() in {"read", "see", "also", "and", "or"}):
             continue
-        prefix = line[end:match.start()]
+        prefix = re.sub(r"\s+", " ", line[end:match.start()])
         # Leave sentence punctuation in the next prefix, before any "and".
         end = match.start() + len(name)
         explicit = (bool(re.search(r"(?i)\b(?:read|see)(?:\s+also)?\s+$", prefix))
@@ -391,5 +421,6 @@ def check_guidance(revision, changed, allowed, external):
             text = LINK.sub(" ", line)
             if "](" in text:
                 raise ValueError(f"malformed link in {path}")
-            for name in referenced_paths(line, roots, files):
+        for block in Counter(reference_blocks(new)) - Counter(reference_blocks(old)):
+            for name in referenced_paths(block, roots, files):
                 check_target(revision, files, path, name)

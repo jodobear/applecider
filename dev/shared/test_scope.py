@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from shared import passed_pr
-from shared.scope import check_guidance, check_references, git, guidance, plain, referenced_paths
+from shared.scope import check_guidance, check_references, git, guidance, plain, reference_blocks, referenced_paths
 
 
 class Guidance(unittest.TestCase):
@@ -253,6 +253,73 @@ class Guidance(unittest.TestCase):
                 self.guide.write_text(text + "\n")
                 self.assertFalse(self.select())
                 check_references(self.base, self.merge, self.files, set())
+
+    def test_wrapped_and_emphasized_paths_reach_full_verdict(self):
+        Path("README.md").touch()
+        for text in ("Read README.md and\ntools/check-publish.", "See **deev/check-g4-suite**.",
+                     "Read\n  tools/check.", "See also\n*tools/check*.",
+                     "Read **README.md**\n  and __tools/check__.",
+                     "Read [guide](README.md),\n  and _tools/check_.",
+                     "See **`tools/check`**.", "See ***tools/check***.",
+                     "See **_tools/check_**.", "**Read README.md and\ntools/check**.",
+                     "See **tools/check\nand README.md**.",
+                     "> Read README.md and\n> tools/check.", "- Read README.md and\n  tools/check.",
+                     "See\n  also\n  tools/check.", "Read README.md,  and tools/check.",
+                     "Read README.md and\n  **tools/check**."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                env = dict(GITHUB_SHA=self.merge, BEFORE=self.base, PR_HEAD=self.head,
+                           GITHUB_REPOSITORY="o/r", GITHUB_EVENT_NAME="pull_request",
+                           GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", SCOPE="full", CHECK_RESULT="success")
+                with patch.dict(os.environ, env), patch.object(sys, "argv", ["passed-pr", "verdict"]), \
+                        patch.object(passed_pr, "verdict", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "missing file"):
+                        passed_pr.main("checks.yml", ["checks / native"], self.files, set())
+
+    def test_wrapped_path_context_changes(self):
+        self.guide.write_text("Review results and\ntools/check.\n")
+        self.base = self.commit()
+        self.guide.write_text("Read CONTRIBUTING.md and\ntools/check.\n")
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
+
+    def test_reference_block_boundaries(self):
+        self.assertEqual(list(reference_blocks("Review results\n- item\n  continued\n1. next")),
+                         ["Review results", "- item\ncontinued", "1. next"])
+        Path("tools").mkdir()
+        Path("tools/check_file").touch()
+        Path("_tools").mkdir()
+        Path("_tools/check_").touch()
+        for text in ("Read CONTRIBUTING.md and\n**tools/check_file**.",
+                     "See _tools/check_file_.", "See __tools/check_file__.",
+                     "See **_tools/check_file_**.", "See ___tools/check_file___.",
+                     "See `_tools/check_`.", "See **[guide](_tools/check_)**.",
+                     "See **tools/check_file\nand CONTRIBUTING.md**.",
+                     "> Read CONTRIBUTING.md and\n> tools/check_file.",
+                     "Read CONTRIBUTING.md and\n> input/output formats.",
+                     "Read [guide](CONTRIBUTING.md) and\n  `tools/check_file`.",
+                     "See examples and\ninput/output formats.",
+                     "Read CONTRIBUTING.md and\n\ninput/output formats.",
+                     "Read CONTRIBUTING.md and\n```text\nexample\n```\ninput/output formats.",
+                     "Read CONTRIBUTING.md.\nAnd input/output formats.",
+                     "## Read\ninput/output formats.", "Read\n- input/output formats."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_only_new_reference_blocks_require_validation(self):
+        self.guide.write_text("See deev/check.\n")
+        self.base = self.commit()
+        self.guide.write_text("See deev/check.\n\nRead CONTRIBUTING.md.\n")
+        self.select()
+        check_references(self.base, self.merge, self.files, set())
+        self.guide.write_text("See deev/check.\n\nSee deev/check.\n")
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
 
     def test_directories_do_not_continue_file_lists(self):
         Path("examples").mkdir()
