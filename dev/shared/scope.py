@@ -122,8 +122,9 @@ def plain(old, new):
     # cannot see. Only LF and CRLF are safe for line-by-line classification.
     # A tab can reach column four after spaces. List markers can also
     # introduce indented code. Check before stripping either kind of indent.
-    # Fences can follow list or quote markers outside the changed lines.
+    # Fences and HTML code elements can start outside the changed lines.
     if any(re.search(r"(?m)^(?: {4}| *(?:[-*+]|\d+[.)]) {5})|```|~~~"
+                     r"|<(?i:pre|code|kbd|samp|textarea|script|style|listing|xmp|plaintext)\b"
                      r"|\r(?!\n)|[\x00\t\v\f\x1c-\x1e\x85\u2028\u2029]", text)
            for text in (old, new)):
         return False

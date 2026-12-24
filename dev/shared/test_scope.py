@@ -271,6 +271,18 @@ class Guidance(unittest.TestCase):
                     self.assertFalse(plain(old, isolated))
                     self.assertFalse(plain(isolated, old))
 
+    def test_unchanged_html_code_blocks_require_full_checks(self):
+        for tag in ("pre", "code", "kbd", "samp", "textarea", "script", "style", "listing", "xmp", "plaintext"):
+            for opening in (f"<{tag}>", f'<{tag.upper()} class="example">'):
+                old = f"{opening}\n\nRead results.\n\n</{tag}>"
+                new = old.replace("Read results.", "Check results.")
+                with self.subTest(opening=opening):
+                    self.assertFalse(plain(old, new))
+                    self.assertFalse(plain(new, old))
+        self.assertFalse(plain("<Pre>\n\nRead results.", "<Pre>\n\nKeep results."))
+        self.assertTrue(plain("Read results.", "Read [code](README.md)."))
+        self.assertTrue(plain("Use `<prefix>`.\n\nRead results.", "Use `<prefix>`.\n\nCheck results."))
+
     def test_unchanged_command_before_edited_arguments(self):
         Path("README.md").write_text("Guide.\n")
         for label in ("kili", "_kili_", "echo"):
