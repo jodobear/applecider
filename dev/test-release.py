@@ -110,7 +110,7 @@ class PreparationTests(unittest.TestCase):
         self.runner.start()
         self.addCleanup(self.runner.stop)
 
-    def command(self, *args):
+    def command(self, *args, **kwargs):
         self.commands.append(args)
         if args[:2] == ('git', 'status'):
             return ''
@@ -119,7 +119,10 @@ class PreparationTests(unittest.TestCase):
         if args == ('rustc', '-Vv'):
             return f'rustc fixture\nhost: {self.host}\n'
         if args[:2] == ('cargo', 'metadata'):
-            return json.dumps({'packages': [{'name': self.package, 'targets': [{'name': self.package, 'kind': ['bin']}]}]})
+            manifest = Path(args[args.index('--manifest-path') + 1])
+            dep = tomllib.loads(manifest.read_text())['dependencies']['applecider']
+            return json.dumps({'packages': [{'name': 'applecider', 'source': None,
+                'manifest_path': str(Path(dep['path']) / 'Cargo.toml')}]})
         if args[:2] == ('cargo', 'package'):
             target = Path(args[args.index('--target-dir') + 1])
             fixture = target / 'fixture'
@@ -130,12 +133,18 @@ class PreparationTests(unittest.TestCase):
             archive.parent.mkdir()
             (fixture / 'dev/behavior/reference').mkdir(parents=True)
             shutil.copy(Path(spec.origin).parent / 'behavior/reference/events.json', fixture / 'dev/behavior/reference/events.json')
+            shutil.copytree(Path(spec.origin).parent.parent / 'docs/feed', fixture / 'docs/feed')
+            (fixture / 'tests/profile_trace/sdk').mkdir(parents=True)
+            (fixture / 'tests/profile_trace/sdk/history.json').write_text('[]')
+            (fixture / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
             with tarfile.open(archive, 'w:gz') as stream:
                 stream.add(fixture, arcname='applecider-0.1.0')
             return ''
-        if args[:2] in [('cargo', 'test'), ('cargo', 'check'), ('cargo', 'run')]:
+        if args[:2] in [('cargo', 'test'), ('cargo', 'check'), ('cargo', 'run'), ('cargo', 'doc')]:
             manifest = Path(args[args.index('--manifest-path') + 1])
             self.assertTrue(manifest.is_file())
+            if args[1] == 'doc':
+                self.assertTrue(kwargs['env']['RUSTDOCFLAGS'].endswith(' -D warnings'))
             if args[1] == 'run':
                 consumer = tomllib.loads(manifest.read_text())
                 dependency = consumer['dependencies']['applecider']
@@ -146,7 +155,14 @@ class PreparationTests(unittest.TestCase):
                 self.assertIn('pointer.target.matches(&candidate)', source)
                 self.assertIn('assert!(decode(', source)
             return 'test result: ok. 1 passed\n'
+        if args[0] == sys.executable:
+            self.assertEqual(args[1:], ('-B', 'check.py'))
+            self.assertTrue((kwargs['cwd'] / 'check.py').is_file())
+            return ''
         if args[:2] == ('cargo', 'build'):
+            if '--bins' in args:
+                self.assertIn('--locked', args)
+                return ''
             target = Path(args[args.index('--target-dir') + 1])
             # Model Cargo's actual output layout, both before and after explicit --target.
             if '--target' in args:
@@ -178,16 +194,24 @@ class PreparationTests(unittest.TestCase):
         if self.package == 'applecider':
             with tarfile.open(output / 'applecider-0.1.0.crate') as stream:
                 self.assertIn('applecider-0.1.0/src/lib.rs', stream.getnames())
-            self.assertEqual(sum(c[:2] == ('cargo', 'test') for c in self.commands), 2)
+            self.assertEqual(sum(c[:2] == ('cargo', 'test') for c in self.commands), 4)
             self.assertTrue(any(c[:2] == ('cargo', 'check') for c in self.commands))
+            docs = [c for c in self.commands if c[:2] == ('cargo', 'doc')]
+            self.assertEqual(len(docs), 2)
+            for feature in [False, True]:
+                tests = [c for c in self.commands if c[:2] == ('cargo', 'test') and ('--features' in c) == feature]
+                self.assertEqual(len(tests), 2)
+                self.assertTrue(any('--all-targets' in c for c in tests))
+                self.assertTrue(any('--doc' in c for c in tests))
+
             enabled = [c for c in self.commands if c[:2] == ('cargo', 'run')]
             self.assertEqual(len(enabled), 1)
             self.assertNotIn('--offline', enabled[0])
             self.assertIn('nip19-consumer/Cargo.toml', enabled[0][enabled[0].index('--manifest-path') + 1])
-            def fail_optional(*args):
+            def fail_optional(*args, **kwargs):
                 if args[:2] == ('cargo', 'run'):
                     raise subprocess.CalledProcessError(1, args, 'optional consumer failed')
-                return self.command(*args)
+                return self.command(*args, **kwargs)
             with patch.object(release, 'run', side_effect=fail_optional):
                 with self.assertRaises(subprocess.CalledProcessError):
                     release.prepare('0.1.0', self.root / 'failed-optional')
@@ -199,6 +223,34 @@ class PreparationTests(unittest.TestCase):
             build = next(c for c in self.commands if c[:2] == ('cargo', 'build'))
             self.assertIn('--target', build)
             self.assertEqual(identity['target'], self.host)
+
+    def test_source_identity_refuses_alternate_sources(self):
+        crate = self.root / 'unpacked/applecider-0.1.0'
+        good = dict(name='applecider', source=None, manifest_path=str(crate / 'Cargo.toml'))
+        for packages in [[], [good, good], [dict(good, source='git+file:///other')],
+                         [dict(good, source='registry+https://example.invalid')],
+                         [dict(good, manifest_path=str(self.root / 'other/Cargo.toml'))]]:
+            with self.subTest(packages=packages), patch.object(release, 'run', return_value=json.dumps({'packages': packages})):
+                with self.assertRaisesRegex(ValueError, 'extracted Applecider'):
+                    release.verify_consumer_source(self.root, crate)
+        with patch.object(release, 'run', return_value=json.dumps({'packages': [good]})):
+            release.verify_consumer_source(self.root, crate)
+
+    def test_each_qualification_failure_stops_candidate(self):
+        for boundary in [('cargo', 'doc'), ('cargo', 'build'), (sys.executable, '-B')]:
+            with self.subTest(boundary=boundary):
+                output = self.root / ('failed-' + boundary[1].lstrip('-'))
+                def fail(*args, **kwargs):
+                    if args[:2] == boundary:
+                        raise subprocess.CalledProcessError(1, args, 'qualification failed')
+                    return self.command(*args, **kwargs)
+                with patch.object(release, 'run', side_effect=fail):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        release.prepare('0.1.0', output)
+                self.assertFalse((output / 'SHA256SUMS').exists())
+                package = next(c for c in reversed(self.commands) if c[:2] == ('cargo', 'package'))
+                self.assertFalse(Path(package[package.index('--target-dir') + 1]).parent.exists())
+
 
     def test_unsupported_client_host_rejected_before_artifacts_or_build(self):
         if self.package == 'applecider':
@@ -253,16 +305,30 @@ impl TryFrom<Event> for VerifiedEvent { type Error = (); fn try_from(e: Event) -
 pub mod pointer {
     use super::VerifiedEvent;
     pub struct Pointer { pub target: Target, pub relay_hints: Vec<String> }
-    pub enum Target { Event {} }
-    pub struct Filter { pub ids: Option<Vec<String>> }
+    #[derive(Clone, Copy)] pub struct Key(u8);
+    impl std::str::FromStr for Key { type Err = (); fn from_str(s: &str) -> Result<Self, ()> { Ok(Self(if s.starts_with("17162") { 2 } else { 1 })) } }
+    pub enum Target { Event {}, Address { identifier: String, author: Key, kind: u32 } }
+    pub struct Filter { pub ids: Option<Vec<String>>, pub authors: Option<Vec<String>>, pub kinds: Option<Vec<u64>>, pub tags: std::collections::HashMap<String, Vec<String>> }
     pub fn decode(s: &str) -> Result<Pointer, ()> {
         if s == "nevent1qqs0pnxur8lzawhpw09yr6myhqdwhxdhkc286w35fmk6pmn25nalkns32202q" {
             Ok(Pointer {target: Target::Event {}, relay_hints: vec![]})
+        } else if s.starts_with("naddr1") {
+            Ok(Pointer { target: Target::Address {identifier: "stray".into(), author: Key(1), kind: 0}, relay_hints: vec![] })
         } else { Err(()) }
     }
     impl Target {
-        pub fn filter(&self) -> Filter { Filter { ids: Some(vec!["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".into()]) } }
-        pub fn matches(&self, e: &VerifiedEvent) -> bool { self.filter().ids.unwrap()[0] == e.0.id }
+        pub fn filter(&self) -> Filter {
+            match self {
+                Self::Event {} => Filter { ids: Some(vec!["f0ccdc19fe2ebae173ca41eb64b81aeb99b7b6147d3a344eeda0ee6aa4fbfb4e".into()]), authors: None, kinds: None, tags: Default::default() },
+                Self::Address { identifier, kind, .. } => Filter {ids: None, authors: Some(vec!["385c3a6ec0b9d57a4330dbd6284989be5bd00e41c535f9ca39b6ae7c521b81cd".into()]), kinds: Some(vec![u64::from(*kind)]), tags: [("#d".into(), vec![identifier.clone()])].into() }
+            }
+        }
+        pub fn matches(&self, e: &VerifiedEvent) -> bool {
+            match self {
+                Self::Event {} => self.filter().ids.unwrap()[0] == e.0.id,
+                Self::Address { identifier, author, kind } => author.0 == 1 && u64::from(*kind) == e.0.kind && e.0.tags == vec![vec!["d".to_owned(), identifier.clone()]],
+            }
+        }
     }
 }
 ''')
@@ -276,6 +342,15 @@ pub mod pointer {
                 with (sdk / 'Cargo.toml').open('a') as manifest:
                     manifest.write(f'include = {json.dumps(include)}\n[features]\nnip19=[]\n')
                 (sdk / 'docs').mkdir()
+                feed = sdk / 'docs/feed'
+                feed.mkdir()
+                (feed / 'Cargo.toml.example').write_text('[package]\nname="feed"\nversion="0.1.0"\nedition="2024"\n[dependencies]\napplecider={git="https://example.invalid/sdk",rev="unused"}\n')
+                for name in ['first.rs', 'live.rs', 'relay.rs']:
+                    (feed / name).write_text('fn main() {}\n')
+                (feed / 'check.py').write_text('from pathlib import Path\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\n')
+                (sdk / 'tests/profile_trace/sdk').mkdir(parents=True)
+                (sdk / 'tests/profile_trace/sdk/history.json').write_text('[]')
+                (sdk / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
                 (sdk / 'docs/README.md').write_text('Reader guide.\n')
                 (sdk / 'docs/UPSTREAM.md').write_text('Contributor scratch directory.\n')
             env = dict(os.environ, RUSTUP_TOOLCHAIN='1.100.1', CARGO_HOME=str(root / 'cargo-cache'))
