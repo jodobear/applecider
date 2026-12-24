@@ -254,7 +254,8 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   reports
 }
 
-/// Inclusive work limits for [`fetch_bounded_into`]. Zero allows no work.
+/// Inclusive work limits for [`fetch_bounded_into`] or one
+/// [history page](crate::sdk::History::next_page_bounded). Zero allows no work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FetchLimits {
   /// Maximum candidates from any one relay.
@@ -279,7 +280,7 @@ pub enum FetchStop {
   MissingEventBytes,
   /// An earlier handle already requested this relay identity.
   DuplicateRelay,
-  /// The caller's stop completed while this request was outstanding.
+  /// The caller stopped the fetch or the SDK driver stopped during the request.
   Cancelled,
 }
 
@@ -322,7 +323,16 @@ impl FetchLimits {
 }
 
 impl<E> BoundedRelayFetch<E> {
-  fn exhausted(&self, limits: FetchLimits) -> Option<FetchStop> {
+  pub(crate) fn new(relay: RelayIdentity) -> Self {
+    Self {
+      report: RelayFetch::new(relay),
+      candidates: 0,
+      event_bytes: 0,
+      stop: None,
+    }
+  }
+
+  pub(crate) fn exhausted(&self, limits: FetchLimits) -> Option<FetchStop> {
     if self.candidates >= limits.candidates_per_relay {
       Some(FetchStop::RelayCandidates)
     } else if self.candidates >= limits.total_candidates {
@@ -332,6 +342,23 @@ impl<E> BoundedRelayFetch<E> {
     } else {
       None
     }
+  }
+
+  pub(crate) fn admit(
+    &mut self,
+    limits: FetchLimits,
+    reply: &RequestEvent,
+    bytes: Option<usize>,
+  ) -> bool {
+    if matches!(
+      reply,
+      RequestEvent::Event(_) | RequestEvent::UndecodableEvent(_)
+    ) && let Err(reason) = self.charge(limits, bytes)
+    {
+      self.stop = Some(reason);
+      return false;
+    }
+    true
   }
 
   fn charge(&mut self, limits: FetchLimits, bytes: Option<usize>) -> Result<(), FetchStop> {
@@ -383,10 +410,8 @@ pub async fn fetch_bounded_into<S: TypedRelaySocket>(
   let mut reports: Vec<_> = relays
     .iter()
     .map(|relay| BoundedRelayFetch {
-      report: RelayFetch::new(relay.identity().clone()),
-      candidates: 0,
-      event_bytes: 0,
       stop: (!identities.insert(relay.identity())).then_some(FetchStop::DuplicateRelay),
+      ..BoundedRelayFetch::new(relay.identity().clone())
     })
     .collect();
   let mut replies = stream::FuturesUnordered::new();
@@ -411,11 +436,10 @@ pub async fn fetch_bounded_into<S: TypedRelaySocket>(
       continue;
     };
     let source = &mut reports[index];
-    if let Ok((RequestEvent::Event(_) | RequestEvent::UndecodableEvent(_), bytes)) = &item
-      && let Err(reason) = source.charge(share, *bytes)
+    if let Ok((reply, bytes)) = &item
+      && !source.admit(share, reply, *bytes)
     {
       // Drop this stream now, even when other relays remain silent.
-      source.stop = Some(reason);
       continue;
     }
     source

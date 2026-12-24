@@ -69,12 +69,12 @@ pub use gap::HistoryGap;
 mod history;
 mod routes;
 mod session;
-pub use history::{History, HistoryPage, PageProgress};
+pub use history::{BoundedHistoryPage, History, HistoryPage, PageProgress};
 pub use routes::{RelayPurpose, RelayRoutes, RouteError, relay_list_filter};
 pub use session::{OpenError, ReadSession, SessionEnd, ShutdownError};
 
 use crate::Filter;
-use crate::client::{FetchEnd, FetchError, RelayFetch};
+use crate::client::{BoundedRelayFetch, FetchEnd, FetchError, FetchLimits, FetchStop, RelayFetch};
 use crate::profile::{ProfileContent, PubkeyError};
 use crate::relay::{PooledRelay, ReqMode, RequestEvent, SubscriptionEvent, TypedRelaySocket};
 use crate::store::{EventStore, ProfileView, StoreChange, Timeline};
@@ -129,14 +129,14 @@ pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
 
 #[derive(Clone)]
 struct ReadStatus<E> {
-  report: RelayFetch<E>,
+  fetch: BoundedRelayFetch<E>,
   oldest: Option<u64>,
 }
 
 impl<E: Clone> Live<E> {
   /// Latest counts and relay outcome. EOSE leaves a live request open.
   pub fn report(&self) -> RelayFetch<E> {
-    self.0.borrow().report.clone()
+    self.0.borrow().fetch.report.clone()
   }
 
   /// Wait for EOSE or a terminal failure, keeping the live subscription.
@@ -146,9 +146,9 @@ impl<E: Clone> Live<E> {
   pub async fn initial(&mut self) -> Result<RelayFetch<E>, ReadError> {
     self
       .0
-      .wait_for(|s| s.report.end.is_some())
+      .wait_for(|s| s.fetch.report.end.is_some())
       .await
-      .map(|s| s.report.clone())
+      .map(|s| s.fetch.report.clone())
       .map_err(|_| ReadError::Ended)
   }
 
@@ -396,8 +396,14 @@ where
       .clone()
       .with_retry_attempts(0)
       .subscribe(vec![filter.clone()]);
+    let replies = op.activate().map(|item| item.map(ReadReply::Unmeasured));
     self
-      .start(relay, filter, Box::pin(op.activate()), ReqMode::Subscribe)
+      .start(
+        BoundedRelayFetch::new(relay.identity().clone()),
+        filter,
+        Box::pin(replies),
+        ReqMode::Subscribe,
+      )
       .await
   }
 
@@ -434,7 +440,8 @@ where
     filter: Filter,
     timeout: Duration,
   ) -> Result<RelayFetch<FetchError<S>>, ReadError> {
-    Ok(self.request_page(relay, filter, timeout).await?.report)
+    let status = self.request_page(relay, filter, timeout, None).await?;
+    Ok(status.fetch.report)
   }
 
   async fn request_page(
@@ -442,39 +449,61 @@ where
     relay: &PooledRelay<S>,
     filter: Filter,
     timeout: Duration,
+    limits: Option<FetchLimits>,
   ) -> Result<ReadStatus<FetchError<S>>, ReadError> {
     if timeout.is_zero() {
       return Err(ReadError::ZeroTimeout);
     }
-    let op = relay
-      .clone()
-      .with_retry_attempts(0)
-      .request_with_timeout(vec![filter.clone()], timeout);
-    let replies = op
-      .activate()
-      .map(|item| item.map(RequestEvent::into_subscription));
-    let mut lease = self
-      .start(relay, filter, Box::pin(replies), ReqMode::Request)
-      .await?;
+    let mut fetch = BoundedRelayFetch::new(relay.identity().clone());
+    let filters = vec![filter.clone()];
+    let replies: BoxStream<_> = if let Some(limits) = limits {
+      fetch.stop = fetch.exhausted(limits);
+      if fetch.stop.is_some() {
+        return Ok(ReadStatus {
+          fetch,
+          oldest: None,
+        });
+      }
+      let op = relay.measured_request(filters, timeout);
+      Box::pin(
+        op.activate()
+          .map(move |item| item.map(|(reply, bytes)| ReadReply::Measured(reply, bytes, limits))),
+      )
+    } else {
+      let op = relay
+        .clone()
+        .with_retry_attempts(0)
+        .request_with_timeout(filters, timeout);
+      Box::pin(
+        op.activate()
+          .map(|item| item.map(|reply| ReadReply::Unmeasured(reply.into_subscription()))),
+      )
+    };
+    let mut lease = self.start(fetch, filter, replies, ReqMode::Request).await?;
     loop {
       // After admission, keep partial counts even if the driver stops.
       let stopped = lease.changed().await.is_err();
       let status = lease.0.borrow();
-      if stopped || status.report.end.is_some() {
+      if status.fetch.stop.is_some() || status.fetch.report.end.is_some() {
         return Ok(status.clone());
+      }
+      if stopped {
+        let mut partial = status.clone();
+        partial.fetch.stop = Some(FetchStop::Cancelled);
+        return Ok(partial);
       }
     }
   }
 
   async fn start(
     &self,
-    relay: &PooledRelay<S>,
+    fetch: BoundedRelayFetch<FetchError<S>>,
     filter: Filter,
-    replies: BoxStream<Result<SubscriptionEvent, FetchError<S>>>,
+    replies: BoxStream<Result<ReadReply, FetchError<S>>>,
     mode: ReqMode,
   ) -> Result<Live<FetchError<S>>, ReadError> {
     let (status, rx) = watch::channel(ReadStatus {
-      report: RelayFetch::new(relay.identity().clone()),
+      fetch,
       oldest: None,
     });
     let read = Active {
@@ -488,15 +517,20 @@ where
   }
 }
 
+enum ReadReply {
+  Unmeasured(SubscriptionEvent),
+  Measured(RequestEvent, Option<usize>, FetchLimits),
+}
+
 struct Active<E> {
   status: Arc<watch::Sender<ReadStatus<E>>>,
-  replies: BoxStream<Result<SubscriptionEvent, E>>,
+  replies: BoxStream<Result<ReadReply, E>>,
   filter: Filter,
   mode: ReqMode,
 }
 
 impl<E> Active<E> {
-  async fn next(mut self) -> Option<(Self, Result<SubscriptionEvent, E>)> {
+  async fn next(mut self) -> Option<(Self, Result<ReadReply, E>)> {
     let item = tokio::select! {
       biased;
       _ = self.status.closed() => return None,
@@ -507,7 +541,7 @@ impl<E> Active<E> {
 
   fn apply(
     &self,
-    item: Result<SubscriptionEvent, E>,
+    item: Result<ReadReply, E>,
     store: &mut EventStore,
     now: &impl Fn() -> u64,
   ) -> bool
@@ -518,7 +552,18 @@ impl<E> Active<E> {
       return false;
     }
     let mut status = self.status.borrow().clone();
-    let report = &mut status.report;
+    let item = match item {
+      Ok(ReadReply::Measured(reply, bytes, limits)) => {
+        if !status.fetch.admit(limits, &reply, bytes) {
+          self.status.send_replace(status);
+          return false;
+        }
+        Ok(reply.into_subscription())
+      }
+      Ok(ReadReply::Unmeasured(reply)) => Ok(reply),
+      Err(error) => Err(error),
+    };
+    let report = &mut status.fetch.report;
     let mut keep = true;
     match item {
       Ok(SubscriptionEvent::Event(event)) => {
@@ -625,7 +670,7 @@ async fn drive<E: Clone>(
 /// Apply one reply and return the read if it stays open. `None` means the
 /// last lease was dropped.
 fn step<E: Clone>(
-  result: Option<(Active<E>, Result<SubscriptionEvent, E>)>,
+  result: Option<(Active<E>, Result<ReadReply, E>)>,
   store: &mut EventStore,
   now: &impl Fn() -> u64,
   revision: &watch::Sender<u64>,

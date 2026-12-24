@@ -2,6 +2,7 @@
 use super::*;
 use applecider::{
   client::{BoundedFetch, FetchError, FetchLimits, FetchStop, fetch_bounded_into},
+  sdk::{PageProgress, ReadSession},
   store::EventStore,
   streams::Capacity,
 };
@@ -334,4 +335,214 @@ async fn empty_allowances_and_immediate_cancellation_never_send() {
   pool.shutdown();
   driver.await.unwrap().unwrap();
   assert!(commands.lock().unwrap().is_empty());
+}
+
+fn history_session(
+  reply: Reply,
+) -> (
+  ReadSession<CountingFactory>,
+  applecider::relay::PooledRelay<Nip01Codec<ManagedSocket>>,
+  CommandLog,
+) {
+  let commands = CommandLog::default();
+  let (session, relay) = ReadSession::open(
+    CountingFactory {
+      reply,
+      commands: commands.clone(),
+    },
+    "wss://r0.test/",
+    EventStore::new(),
+    Capacity::new(1).unwrap(),
+    || NOW,
+  )
+  .unwrap();
+  (session, relay.with_retry_attempts(2), commands)
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_history_charges_before_verification_and_stops_before_excess() {
+  for (candidates, stop) in [(5, Some(FetchStop::TotalCandidates)), (6, None)] {
+    let (session, relay, commands) = history_session(Reply::Candidates {
+      objects: noisy,
+      eose: stop.is_none(),
+    });
+    let filter = Filter {
+      kinds: Some(vec![0]),
+      ..Filter::default()
+    };
+    let mut pages = session
+      .client()
+      .history(&relay, filter, Capacity::new(1).unwrap());
+    let original = pages.pending().cloned();
+    let limits = FetchLimits {
+      total_candidates: candidates,
+      ..LIMITS
+    };
+    let started = tokio::time::Instant::now();
+    let page = pages
+      .next_page_bounded(LIMIT, limits)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(pages.pending(), original.as_ref());
+    let fetch = page.fetch;
+    assert_eq!(fetch.stop, stop);
+    assert_eq!(fetch.candidates, candidates);
+    let bytes: usize = noisy().iter().take(candidates).map(String::len).sum();
+    assert_eq!(fetch.event_bytes, bytes);
+    let report = fetch.report;
+    assert_eq!(report.is_complete(), stop.is_none());
+    assert_eq!(report.end.is_none(), stop.is_some());
+    assert_eq!(
+      (report.invalid, report.unmatched, report.undecodable),
+      (1, 1, 1)
+    );
+    assert_eq!(report.accepted, candidates - 3);
+    let end = session.shutdown().await;
+    end.shutdown.unwrap();
+    let store = end.store.unwrap();
+    assert_eq!(store.len(), candidates - 4);
+    assert!(store.get(&id(OLD_41)).is_some());
+    assert_eq!(store.get(&id(HIGH_42)).is_some(), stop.is_none());
+    let sent = commands.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_history_retries_same_overlap_only_on_request_and_reports_gap() {
+  fn ties() -> Vec<String> {
+    let rows: Vec<Event> =
+      serde_json::from_str(include_str!("../profile_trace/sdk/history.json")).unwrap();
+    rows
+      .iter()
+      .filter(|row| row.created_at == 100)
+      .map(|row| serde_json::to_string_pretty(row).unwrap())
+      .collect()
+  }
+  let (session, relay, commands) = history_session(page(|| ties()[..2].to_vec()));
+  let size = Capacity::new(2).unwrap();
+  let filter = Filter {
+    since: Some(99),
+    until: Some(105),
+    ..Filter::default()
+  };
+  let mut pages = session.client().history(&relay, filter, size);
+  let objects = ties();
+  assert_eq!(objects.len(), 3);
+  let bytes = objects[0].len() + objects[1].len();
+  let exact = FetchLimits {
+    candidates_per_relay: 2,
+    total_candidates: 2,
+    total_event_bytes: bytes,
+  };
+  let first = pages
+    .next_page_bounded(LIMIT, exact)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(first.progress, PageProgress::Overlap(100));
+  assert!(first.fetch.report.is_clean());
+  assert_eq!(
+    (first.fetch.candidates, first.fetch.event_bytes),
+    (2, bytes)
+  );
+  let overlap = pages.pending().unwrap().clone();
+  assert_eq!(overlap.until, Some(100));
+  for (limits, stop) in [
+    (
+      FetchLimits {
+        total_event_bytes: bytes - 1,
+        ..exact
+      },
+      FetchStop::TotalEventBytes,
+    ),
+    (
+      FetchLimits {
+        candidates_per_relay: 1,
+        ..exact
+      },
+      FetchStop::RelayCandidates,
+    ),
+  ] {
+    let page = pages
+      .next_page_bounded(LIMIT, limits)
+      .await
+      .unwrap()
+      .unwrap();
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(page.fetch.stop, Some(stop));
+    assert_eq!(
+      (page.fetch.candidates, page.fetch.event_bytes),
+      (1, objects[0].len())
+    );
+    assert_eq!(page.fetch.report.accepted, 1);
+    assert!(page.fetch.report.end.is_none());
+    assert_eq!(pages.pending(), Some(&overlap));
+  }
+  let retry = pages
+    .next_page_bounded(LIMIT, exact)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(retry.progress, PageProgress::Gap(100));
+  assert_eq!(retry.fetch.report.relay, *relay.identity());
+  assert_eq!(pages.pending().unwrap().until, Some(99));
+  let end = session.shutdown().await;
+  end.shutdown.unwrap();
+  let store = end.store.unwrap();
+  assert_eq!(store.len(), 2);
+  assert!(store.seen_on(&id(&objects[2])).is_none());
+  let sent = commands.lock().unwrap();
+  assert_eq!(sent.len(), 8);
+  for [req, close] in sent[2..].as_chunks::<2>().0 {
+    assert_eq!(*req, json!(["REQ", req[1], overlap]));
+    assert_eq!(*close, json!(["CLOSE", req[1]]));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_history_keeps_exact_fit_on_timeout_or_driver_shutdown_without_retry() {
+  for shutdown in [false, true] {
+    let (session, relay, commands) = history_session(Reply::Candidates {
+      objects: || vec![OLD_41.into()],
+      eose: false,
+    });
+    let client = session.client();
+    let mut inserts = client.watch_inserts().await.unwrap();
+    let mut pages = client.history(&relay, Filter::default(), Capacity::new(1).unwrap());
+    let original = pages.pending().cloned();
+    let limits = FetchLimits {
+      candidates_per_relay: 1,
+      total_candidates: 1,
+      total_event_bytes: 358,
+    };
+    let (page, ()) = timeout(LIMIT * 2, async {
+      tokio::join!(pages.next_page_bounded(LIMIT, limits), async {
+        inserts.next().await.unwrap().unwrap();
+        if shutdown {
+          client.shutdown();
+        }
+      })
+    })
+    .await
+    .unwrap();
+    let page = page.unwrap().unwrap();
+    assert_eq!(page.progress, PageProgress::Interrupted);
+    assert_eq!(pages.pending(), original.as_ref());
+    assert_eq!(page.fetch.stop, shutdown.then_some(FetchStop::Cancelled));
+    assert_eq!(page.fetch.report.is_timeout(), !shutdown);
+    assert_eq!(page.fetch.report.end.is_none(), shutdown);
+    assert_eq!(page.fetch.report.accepted, 1);
+    assert_eq!((page.fetch.candidates, page.fetch.event_bytes), (1, 358));
+    let end = session.shutdown().await;
+    end.shutdown.unwrap();
+    assert!(end.store.unwrap().get(&id(OLD_41)).is_some());
+    let sent = commands.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+  }
 }
