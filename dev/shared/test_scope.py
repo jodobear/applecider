@@ -308,7 +308,7 @@ class Guidance(unittest.TestCase):
                 self.assertEqual(unwrap_emphasis(f"_Read {literal}_."), f"Read {literal}.")
         for path in ("tools/__init__.py", "tools/_entry_/check", "tools/my_file-name",
                      "tools/_file_.md", "tools/check_", "tools/_check_", "_entry_/check",
-                     "_entry_--name/check", "tools/my-_file_-name"):
+                     "_entry_--name/check", "_entry_--name.md", "tools/my-_file_-name"):
             with self.subTest(path=path):
                 self.assertEqual(list(referenced_paths(f"See {path}.", set(), set())), [path])
 
@@ -349,6 +349,39 @@ class Guidance(unittest.TestCase):
                     with self.subTest(opener=opener, literal=literal):
                         text = f"See {opener}{literal}{opener[::-1]}--run it first."
                         self.assertEqual(list(referenced_paths(text, set(), set())), [path])
+
+    def test_emphasized_sentence_checks_the_complete_path(self):
+        Path("tools/_entry_--name").mkdir(parents=True)
+        target = Path("tools/_entry_--name/check")
+        target.touch()
+        self.base = self.commit()
+        self.guide.write_text("_See tools/_entry_--name/check_.\n")
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+
+        target.unlink()
+        Path("tools/_entry").touch()
+        self.select()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            check_references(self.base, self.merge, self.files, set())
+
+    def test_paths_inside_emphasized_sentences(self):
+        for mark in ("_", "__", "*", "**", "_**", "**_"):
+            for path in ("tools/_entry_--name/check", "tools/my-_file_-name", "tools/__init__.py",
+                         "tools/_check_-name", "_entry_--name/check", "tools/check_"):
+                for sentence in (f"See {path}", f"Read {path} for details", f"See also\n{path}"):
+                    with self.subTest(mark=mark, sentence=sentence):
+                        line = f"{mark}{sentence}{mark[::-1]}."
+                        self.assertEqual(list(referenced_paths(line, set(), set())), [path])
+
+    def test_separate_paths_keep_their_own_underscores(self):
+        sentence = "_See tools/_entry_--name/check and tools/example_."
+        self.assertEqual(list(referenced_paths(sentence, set(), set())),
+                         ["tools/_entry_--name/check", "tools/example"])
+        for path in ("tools/other_", "tools/other_file", "tools/_entry_--name/check"):
+            with self.subTest(path=path):
+                text = f"See _tools/check_ and {path}."
+                self.assertEqual(list(referenced_paths(text, set(), set())), ["tools/check", path])
 
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")

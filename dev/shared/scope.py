@@ -12,11 +12,14 @@ LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
-# Match a whole path before looking for closing emphasis in general prose.
-# Otherwise an underscore in tools/_entry_--name/check can end the span early.
+# Keep internal underscores when a directory continues after a dash or
+# the emphasis closes later in the same clause. Stop before the next path.
+INTERNAL_UNDERSCORE = re.compile(
+    r"(?<=[\w.-])(?<!_)_+(?!_)"
+    r"(?=-[\w.-]*/|(?:-[\w./-]*)?(?:\s+[^\W_]+)*\**_+(?!\w))"
+)
 EMPHASIS = re.compile(
-    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})"
-    r"(?P<body>\*{0,3}[\w.-]+/[\w./-]+\*{0,3}|\S(?:.*?\S)?)"
+    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"
     r"(?:(?<=[`*])(?P=mark)|(?P=mark)(?!/|\.\w))(?!\w)",
     re.DOTALL,
 )
@@ -378,12 +381,13 @@ def unwrap_emphasis(text):
     # Find delimiters outside complete code spans and links. Keep offsets
     # identical so every filename comes from the original text.
     masked = re.sub(INLINE, lambda m: "`" * len(m[0]), text)
+    masked = INTERNAL_UNDERSCORE.sub(lambda m: "x" * len(m[0]), masked)
     parts = []
     start = 0
     for pair in EMPHASIS.finditer(masked):
         body = pair["body"]
         dash = text.startswith("-", pair.end())
-        # A leading directory like _entry_--name is part of a plain path.
+        # Keep leading underscores in filenames like _entry_--name.md.
         # A dash after a complete emphasized path starts the next words.
         if dash and pair["mark"].startswith("_") and not body.endswith(("`", "*")) and "/" not in body:
             continue
