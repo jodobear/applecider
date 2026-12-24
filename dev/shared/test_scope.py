@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from shared import passed_pr
-from shared.scope import check_guidance, check_references, git, guidance, plain, reference_blocks, referenced_paths
+from shared.scope import (check_guidance, check_references, git, guidance, plain, reference_blocks,
+                          referenced_paths, unwrap_emphasis)
 
 
 class Guidance(unittest.TestCase):
@@ -276,6 +277,37 @@ class Guidance(unittest.TestCase):
                         patch.object(passed_pr, "verdict", return_value=True):
                     with self.assertRaisesRegex(ValueError, "missing file"):
                         passed_pr.main("checks.yml", ["checks / native"], self.files, set())
+
+    def test_emphasis_preserves_inline_filenames(self):
+        Path("dev").mkdir()
+        Path("dev/check").touch()
+        Path("tools").mkdir()
+        Path("tools/__init__.py").touch()
+        self.base = self.commit()
+        for text in ("_Please see `dev/check_`_.", "__See ``dev/check_``__.",
+                     "**_See `dev/check_`_**.", "_Read [guide](tools/__init__.py) and `dev/check_`_."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.assertFalse(self.select())
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+        for text in ("_Please see `tools/__init__.py`_.", "_Read ``tools/__init__.py``_.",
+                     "_Read [guide](tools/__init__.py) and `dev/check`_.",
+                     "**_See `tools/__init__.py` and `dev/check`_**."):
+            with self.subTest(text=text):
+                self.guide.write_text(text + "\n")
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+
+    def test_emphasis_keeps_literal_spans_and_path_components(self):
+        for literal in ("`dev/check_`", "``tools/__init__.py``", "[file](tools/__init__.py)",
+                        '[file](dev/check_ "Title")', "[a_b](dev/check_)", "`_tools/check_`"):
+            with self.subTest(literal=literal):
+                self.assertEqual(unwrap_emphasis(f"_Read {literal}_."), f"Read {literal}.")
+        for path in ("tools/__init__.py", "tools/_entry_/check", "tools/my_file-name",
+                     "tools/_file_.md", "tools/check_", "tools/_check_", "_entry_/check"):
+            with self.subTest(path=path):
+                self.assertEqual(list(referenced_paths(f"See {path}.", set(), set())), [path])
 
     def test_wrapped_path_context_changes(self):
         self.guide.write_text("Review results and\ntools/check.\n")

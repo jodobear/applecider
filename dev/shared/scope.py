@@ -12,9 +12,10 @@ LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=ticks)(?!`)"
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
+# Keep underscores inside filenames and directory components such as tools/__init__.py.
 EMPHASIS = re.compile(
-    rf"{INLINE}|"
-    r"(?<!\w)(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)(?P=mark)(?!\w)", re.DOTALL
+    r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)(?P=mark)(?![\w/-]|\.\w)",
+    re.DOTALL,
 )
 
 # Reviewed openings for guidance. Neither capitalization nor punctuation
@@ -370,12 +371,25 @@ def reference_blocks(text):
         yield "\n".join(lines)
 
 
+def unwrap_emphasis(text):
+    # Find delimiters outside complete code spans and links. Keep offsets
+    # identical so every filename comes from the original text.
+    masked = re.sub(INLINE, lambda m: "." * len(m[0]), text)
+    parts = []
+    start = 0
+    for pair in EMPHASIS.finditer(masked):
+        parts.append(text[start:pair.start()])
+        parts.append(text[pair.start("body"):pair.end("body")])
+        start = pair.end()
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def referenced_paths(line, roots, files):
     # Keep links in the list so a following path stays explicit even if its
     # first directory is misspelled. Outside lists, allow prose like tags/releases.
-    # Preserve literal code spans and link targets when unwrapping emphasis.
     for _ in range(2):  # Bold and italic can nest.
-        line = EMPHASIS.sub(lambda m: m["body"] or m.group(), line)
+        line = unwrap_emphasis(line)
     end = 0
     explicit = False
     for match in REFERENCE.finditer(line):
