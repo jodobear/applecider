@@ -27,10 +27,23 @@ async fn fetch(
   limits: FetchLimits,
   stop: impl Future<Output = ()>,
 ) -> BoundedFetch<FetchError<Nip01Codec<ManagedSocket>>> {
+  let logs: Vec<_> = scripts.iter().map(|_| CommandLog::default()).collect();
+  fetch_logged(store, scripts, &logs, limits, stop).await
+}
+
+type CommandLog = Arc<Mutex<Vec<Value>>>;
+
+async fn fetch_logged(
+  store: &mut EventStore,
+  scripts: &[Reply],
+  logs: &[CommandLog],
+  limits: FetchLimits,
+  stop: impl Future<Output = ()>,
+) -> BoundedFetch<FetchError<Nip01Codec<ManagedSocket>>> {
   let mut pools = Vec::new();
   let mut relays = Vec::new();
   for (index, &reply) in scripts.iter().enumerate() {
-    let commands = Arc::new(Mutex::new(Vec::new()));
+    let commands = &logs[index];
     let (pool, driver) = RelayPool::new(
       CountingFactory {
         reply,
@@ -239,6 +252,32 @@ async fn first_excess_closes_without_eose_or_waiting_for_timeout() {
   assert_eq!((result.candidates, result.event_bytes), (1, 358));
   assert_eq!(store.len(), 1);
   assert!(store.get(&id(OLD_41)).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhaustion_closes_only_the_noisy_request_before_sibling_timeout() {
+  let scripts = [noisy as fn() -> Vec<String>, Vec::new].map(|objects| Reply::Candidates {
+    objects,
+    eose: false,
+  });
+  let logs = [CommandLog::default(), CommandLog::default()];
+  let limits = FetchLimits {
+    candidates_per_relay: 1,
+    ..LIMITS
+  };
+  let mut store = EventStore::new();
+  let (result, ()) = tokio::join!(
+    fetch_logged(&mut store, &scripts, &logs, limits, pending()),
+    async {
+      tokio::time::sleep(LIMIT / 2).await;
+      let sent = logs[0].lock().unwrap();
+      assert_eq!(sent.len(), 2);
+      assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+      assert_eq!(logs[1].lock().unwrap().len(), 1);
+    }
+  );
+  assert_eq!(result.reports[0].stop, Some(FetchStop::RelayCandidates));
+  assert!(result.reports[1].report.is_timeout());
 }
 
 #[tokio::test(start_paused = true)]

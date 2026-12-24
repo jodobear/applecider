@@ -19,6 +19,8 @@ Await `session.shutdown()` even on failure. Check `end.shutdown` separately from
 
 Local reads create no network demand. Dropping a refresh or the last live lease cancels that request. Already committed events remain. The SDK does not reconnect automatically. For single-owner reconnects, see [`follow_into`](../src/client.rs).
 
+With direct access to an `EventStore`, use [`fetch_bounded_into`](../src/client.rs) for a finite multi-relay read. It divides candidate and EVENT byte limits among distinct relays before sending. Duplicates and invalid candidates count. Unused shares stay reserved. Check each relay's `stop` and `report` for partial results. These limits bound verification work, separate from WebSocket and store limits.
+
 ## Recovering from lag
 
 For a UI, replace the page on each snapshot. If you also need an ordered log, register `watch_inserts` **before** reading the initial page. Track the page revision separately. Earlier queued inserts still belong in the log.
