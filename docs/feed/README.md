@@ -19,6 +19,8 @@ cargo build --bin feed --example relay
 
 The first build downloads dependencies and creates Cargo.lock. With the pinned Git revision and locked crates cached, rebuild with `cargo build --locked --offline --bin feed --example relay`.
 
+The commands below use Cargo's default `target/debug` directory. If your configuration sends builds elsewhere, add `--target-dir target` to the build command.
+
 On Linux, run `python3 check.py` to check both responses automatically. To inspect them manually, start the fixture. It prints a loopback URL with a free port, accepts one connection and exits. Its deadline is 60 seconds.
 
 ```sh
@@ -46,7 +48,7 @@ Restart the fixture with `./target/debug/examples/relay forged`. Run the caller 
 
 The loopback factory restricts destinations. The request has a one-second timeout. The limit asks for three notes. The local page bounds output even if the peer sends more. Both drivers stop and join before the caller reads the returned store. A timeout can leave verified rows there.
 
-If a driver fails during shutdown, the caller reports which one on stderr. It still reports an incomplete read and prints any verified rows available from the returned store. A shutdown failure alone also gives a nonzero exit.
+If a driver fails during shutdown, the caller names it on stderr and exits nonzero. If the read was also incomplete, the caller reports both problems. If the store driver returns the store, the caller still tries to print its verified rows.
 
 `is_complete()` reports end of stored events (EOSE). Check rejected, unmatched, undecodable and dropped events separately. Those counts cover this request. Malformed frames that cannot be attributed to it need separate relay diagnostics. EOSE proves neither complete history nor retention of every event.
 
