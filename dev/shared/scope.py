@@ -14,15 +14,17 @@ INLINE = rf"(?P<link>{LINK.pattern})|(?<!`)(?P<ticks>`+)(?P<code>[^`\n]+)(?P=tic
 REFERENCE = re.compile(rf"{INLINE}|{PLAIN_PATH.pattern}(?:\.[\w.-]+)?|(?P<root>[\w.-]+)")
 # A slash after a dash can belong to prose such as "--CI/CD". Require
 # a later closing mark before treating the dash as part of a filename.
+EMPHASIS_END = r"(?:\s+[^\W_]+)*\**_+(?!\w)"
 INTERNAL_UNDERSCORE = re.compile(
     r"(?<=[\w.-])(?<!_)_+(?!_)"
-    r"(?=(?:-[\w./-]*)?(?:\s+[^\W_]+)*\**_+(?!\w))"
+    rf"(?=(?:-[\w./-]*)?{EMPHASIS_END})"
 )
 # An emphasized sentence can include a list. Do not extend emphasis
 # to another path when the underscore opened on the path itself.
 DASHED_LIST_PATH = re.compile(
     r"(?<!\S)([^\W_][\w./-]*?)(_+)"
-    r"(?=-[\w./-]+(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+\**_+(?!\w))"
+    rf"(?=-[\w./-]+(?:(?:,\s+|,?\s+(?:and|or)\s+)(?:[\w./-]+|`+))+{EMPHASIS_END})",
+    re.IGNORECASE,
 )
 EMPHASIS = re.compile(
     r"(?<![\w./-])(?P<mark>\*{1,3}|_{1,3})(?P<body>\S(?:.*?\S)?)"

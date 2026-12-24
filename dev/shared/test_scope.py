@@ -385,7 +385,7 @@ class Guidance(unittest.TestCase):
 
     def test_emphasized_path_before_slash_prose(self):
         for mark in ("_", "__", "_**", "**_", "*", "**"):
-            for suffix in ("--CI/CD uses it.", "-input/output formats."):
+            for suffix in ("--CI/CD uses it.", "-input/output formats.", "--CI/CD and testing."):
                 with self.subTest(mark=mark, suffix=suffix):
                     line = f"{mark}See deev/check{mark[::-1]}{suffix}"
                     self.assertEqual(list(referenced_paths(line, set(), set())), ["deev/check"])
@@ -399,6 +399,33 @@ class Guidance(unittest.TestCase):
                                      ["tools/_entry_--name/check", other.strip("`")])
         line = "See _tools/check_--run and tools/other_."
         self.assertEqual(list(referenced_paths(line, {"tools"}, set())), ["tools/check", "tools/other_"])
+
+    def test_emphasized_list_with_trailing_prose(self):
+        for path in ("tools/_entry_--name/check", "tools/_check_-name"):
+            for other in ("tools/example", "tools/file.py", "`tools/check`"):
+                for join in (" and ", " AND ", ", Or\n", " OR ", ", "):
+                    for tail in ("", " for details", " for\nmore details"):
+                        with self.subTest(path=path, other=other, join=join, tail=tail):
+                            line = f"_See {path}{join}{other}{tail}_."
+                            self.assertEqual(list(referenced_paths(line, set(), set())),
+                                             [path, other.strip("`")])
+
+    def test_emphasized_list_requires_full_target(self):
+        Path("tools/_entry_--name").mkdir(parents=True)
+        for name in ("tools/_entry", "tools/example", "tools/example_"):
+            Path(name).touch()
+        self.base = self.commit()
+        target = Path("tools/_entry_--name/check")
+        for end in ("and tools/example for details", "AND tools/example", "OR tools/example for details"):
+            with self.subTest(end=end):
+                self.guide.write_text(f"_See {target} {end}_.\n")
+                self.select()
+                with self.assertRaisesRegex(ValueError, "missing file"):
+                    check_references(self.base, self.merge, self.files, set())
+                target.touch()
+                self.select()
+                check_references(self.base, self.merge, self.files, set())
+                target.unlink()
 
     def test_dashes_in_emphasized_lists_and_after_sentences(self):
         for name in ("dev/check", "tools/_check", "tools/_valid_-name", "tools/example", "tools/example_"):
