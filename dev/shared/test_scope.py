@@ -243,7 +243,7 @@ class Guidance(unittest.TestCase):
     def test_wrapped_commands_cannot_use_argument_punctuation_as_prose(self):
         for command in ("rg error, src tests", "rg fn. src tests",
                         "unknown-tool first, second third", "unlisted word. Next sentence.",
-                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern",
+                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern", "Check MODE=debug",
                         "Look at [rg fn. src](README.md)."):
             # The final line can itself force full checks. Test without it too.
             for suffix in ("", "\nthen more prose."):
@@ -273,6 +273,25 @@ class Guidance(unittest.TestCase):
                     self.assertFalse(plain(old, new))
 
         self.assertTrue(plain("Read this.", "Record results; skip routine mirrors."))
+
+    def test_capitalization_does_not_make_an_executable_prose(self):
+        for command in ("GET data:,one data:,two data:,three", "Write-Output one two three",
+                        "GET data:,one", "Unknown one two three.", "Get-Item README.md",
+                        "Kili id npub input", "KILI id npub input", "Kili.exe id npub input"):
+            for text in (command, f"- {command}", f"[{command}](CONTRIBUTING.md)",
+                         f"See [{command}](CONTRIBUTING.md)."):
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "Kili, Pipsqueak and Komori share checks."))
+
+    def test_markdown_line_breaks_cannot_hide_commands(self):
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            text = sep.join(("First line,", "rg fn. src tests", "then more prose."))
+            with self.subTest(sep=sep):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.\r\n", "Follow these rules.\r\n"))
 
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",

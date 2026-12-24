@@ -10,8 +10,15 @@ SIMPLE_LINK = re.compile(LINK_START + r"\)")
 LINK = re.compile(LINK_START + r"""(?: +(?:"[^"\n]*"|'[^'\n]*'))?\)""")
 PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:md|rs|py|toml|json|yml)\b)")
 
-# Reviewed starts of wrapped guidance and link labels. Punctuation alone cannot
-# distinguish an unfamiliar executable from a word in a sentence.
+# Reviewed openings for guidance. Neither capitalization nor punctuation
+# distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
+SENTENCE_STARTS = {
+    "A", "An", "Applecider", "Apply", "Authorization", "Authorized", "Check", "Cross-project",
+    "Different", "First", "Follow", "For", "If", "Include", "Inspect", "Keep",
+    "Link", "Look", "New", "One", "PR", "Preserve", "Push", "Read", "Record", "Resolve",
+    "Review", "Search", "See", "Skip", "Tags", "The", "Third-party", "This",
+    "Try", "Two", "Use", "Verify", "When",
+}
 PROSE_STARTS = {
     "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
     "the", "to", "with", "within",
@@ -58,8 +65,15 @@ def continuation(lines, index):
 
 def command_label(label):
     words = label.split()
-    return (len(words) > 1 and re.match(r"[a-z]", words[0])
-            and (words[0] not in PROSE_STARTS or len(words) >= 4))
+    if len(words) < 2:
+        return False
+    return len(words) >= 4 or (words[0] not in PROSE_STARTS and words[0] not in SENTENCE_STARTS)
+
+
+def sentence(text):
+    # Project lists can wrap after a link, including before the final name.
+    return (not text or text.split()[0].rstrip(".,") in SENTENCE_STARTS
+            or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
 
 
 def plain(old, new):
@@ -67,7 +81,10 @@ def plain(old, new):
     # around edited lines. Any change to inline commands goes through full CI.
     if max(len(old), len(new)) > 65536 or max(old.count("\n"), new.count("\n")) > 1500:
         return False
-    if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\x00", text) for text in (old, new)):
+    # Markdown splitlines() also recognizes separators that the LF diff
+    # cannot see. Only LF and CRLF are safe for line-by-line classification.
+    if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\r(?!\n)|[\x00\v\f\x1c-\x1e\x85\u2028\u2029]", text)
+           for text in (old, new)):
         return False
     for lines in edits(old, new):
         for index, line in enumerate(lines):
@@ -77,7 +94,7 @@ def plain(old, new):
             if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*=]|;$|&&|--\w|(?<!\w)-\w|://|\bdev/", text)
                     or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
                     or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
-                    or (re.match(r"[a-z]", text) and not continuation(lines, index))
+                    or (not sentence(text) and not continuation(lines, index))
                     or any(command_label(label) for label, _ in SIMPLE_LINK.findall(line))):
                 return False
     return True
