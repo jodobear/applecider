@@ -347,6 +347,14 @@ class Guidance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing file"):
             check_references(self.base, self.merge, self.files, set())
 
+    def test_formatted_root_filename_requires_review(self):
+        Path("README.md").touch()
+        self.guide.write_text("See **README.md**-backup.\n")
+        self.assertFalse(self.select())
+        check_references(self.base, self.merge, self.files, set())
+        self.output.assert_called_once()
+        self.assertIn("::warning file=AGENTS.md::", self.output.call_args.args[0])
+
     def test_emphasis_preserves_inline_filenames(self):
         Path("dev").mkdir()
         Path("dev/check").touch()

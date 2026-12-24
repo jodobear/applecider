@@ -229,7 +229,7 @@ def review_paths(text):
     # Inline links have explicit destinations. Formatted paths in prose
     # require the full run and a human check of the rendered text.
     prose = SIMPLE_LINK.sub(" ", text)
-    return "/" in prose and bool(re.search(r"[*_`>]", prose))
+    return bool(re.search(r"[*_`>]", prose) and ("/" in prose or PLAIN_PATH.search(prose)))
 
 
 def plain(old, new):
