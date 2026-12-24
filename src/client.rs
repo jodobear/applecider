@@ -1,12 +1,11 @@
 //! Network ingestion: fetch events from explicit relays into an
 //! [`EventStore`].
 //!
-//! Each relay runs its own request, finite with [`fetch_into`] or live with
-//! [`follow_into`], so one relay's copy of an ID never hides another's. A
-//! candidate must match the request filters and pass verification before the
-//! store sees it; only then is its relay credited. The caller chooses every
-//! destination; nothing here routes. Neither retries on its own: only
-//! [`follow_into`] reconnects, and only as the caller's [`Reconnect`] allows.
+//! [`fetch_into`] and [`fetch_bounded_into`] run finite requests. [`follow_into`]
+//! keeps subscriptions open. Each relay sends its own candidates, so one
+//! relay's copy of an ID never hides another's. Only verified matches enter
+//! the store and earn relay credit. The caller chooses every destination.
+//! Only [`follow_into`] reconnects, as the caller's [`Reconnect`] allows.
 
 use crate::event::{Event, Filter, VerifiedEvent, VerifyErrorKind};
 use crate::relay::{
@@ -17,6 +16,7 @@ use crate::store::EventStore;
 use crate::streams::SendError;
 use futures_util::future::{self, Either};
 use futures_util::{Stream, StreamExt, stream};
+use std::collections::HashSet;
 use std::pin::{Pin, pin};
 use std::time::Duration;
 
@@ -133,6 +133,22 @@ impl<E> RelayFetch<E> {
     matches!(self.end, Some(FetchEnd::Eose))
   }
 
+  fn record(
+    &mut self,
+    store: &mut EventStore,
+    filters: &[Filter],
+    item: Result<RequestEvent, E>,
+    now: u64,
+  ) {
+    match item {
+      Ok(RequestEvent::Event(event)) => self.ingest(store, filters, event, now),
+      Ok(RequestEvent::UndecodableEvent(_)) => self.undecodable += 1,
+      Ok(RequestEvent::Eose) => self.end = Some(FetchEnd::Eose),
+      Ok(RequestEvent::Closed { message }) => self.end = Some(FetchEnd::Closed { message }),
+      Err(error) => self.end = Some(FetchEnd::Failed(error)),
+    }
+  }
+
   pub(crate) fn ingest(
     &mut self,
     store: &mut EventStore,
@@ -221,16 +237,192 @@ pub async fn fetch_into<S: TypedRelaySocket>(
   let mut replies = stream::select_all(requests);
   let mut stop = pin!(stop);
   while let Some((index, item)) = next_or_stop(&mut replies, stop.as_mut()).await {
-    let report = &mut reports[index];
-    match item {
-      Ok(RequestEvent::Event(event)) => report.ingest(store, filters, event, now),
-      Ok(RequestEvent::UndecodableEvent(_)) => report.undecodable += 1,
-      Ok(RequestEvent::Eose) => report.end = Some(FetchEnd::Eose),
-      Ok(RequestEvent::Closed { message }) => report.end = Some(FetchEnd::Closed { message }),
-      Err(error) => report.end = Some(FetchEnd::Failed(error)),
-    }
+    reports[index].record(store, filters, item, now);
   }
   reports
+}
+
+/// Inclusive work limits for [`fetch_bounded_into`]. Zero allows no work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchLimits {
+  /// Maximum candidates from any one relay.
+  pub candidates_per_relay: usize,
+  /// Maximum candidates across all relays.
+  pub total_candidates: usize,
+  /// Maximum sum of original UTF-8 EVENT object lengths across all relays.
+  pub total_event_bytes: usize,
+}
+
+/// Why a bounded fetch stopped locally instead of reaching a relay outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FetchStop {
+  /// The per-relay candidate limit took precedence, including on ties.
+  RelayCandidates,
+  /// The relay used its share of the total candidate limit.
+  TotalCandidates,
+  /// The relay's remaining byte allowance could not fit the next object.
+  TotalEventBytes,
+  /// The socket could not supply the original object length.
+  MissingEventBytes,
+  /// An earlier handle already requested this relay identity.
+  DuplicateRelay,
+  /// The caller's stop completed while this request was outstanding.
+  Cancelled,
+}
+
+/// Work admitted before filtering and verification for one relay.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct BoundedRelayFetch<E> {
+  /// Source, verification and store counts, and any relay outcome.
+  pub report: RelayFetch<E>,
+  /// Includes duplicates, unmatched, invalid and attributable undecodable events.
+  pub candidates: usize,
+  /// Sum of the original object lengths of those candidates.
+  pub event_bytes: usize,
+  /// Local interruption. When present, [`RelayFetch::end`] stays `None`.
+  pub stop: Option<FetchStop>,
+}
+
+/// Totals across all sources. Objects refused by the fetch limits are excluded.
+/// Store refusals still count.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct BoundedFetch<E> {
+  /// One entry per input handle, in order.
+  pub reports: Vec<BoundedRelayFetch<E>>,
+  /// Sum of [`BoundedRelayFetch::candidates`].
+  pub candidates: usize,
+  /// Sum of [`BoundedRelayFetch::event_bytes`].
+  pub event_bytes: usize,
+}
+
+impl FetchLimits {
+  fn share(self, index: usize, count: usize) -> Self {
+    let split = |total: usize| total / count + usize::from(index < total % count);
+    Self {
+      total_candidates: split(self.total_candidates),
+      total_event_bytes: split(self.total_event_bytes),
+      ..self
+    }
+  }
+}
+
+impl<E> BoundedRelayFetch<E> {
+  fn exhausted(&self, limits: FetchLimits) -> Option<FetchStop> {
+    if self.candidates >= limits.candidates_per_relay {
+      Some(FetchStop::RelayCandidates)
+    } else if self.candidates >= limits.total_candidates {
+      Some(FetchStop::TotalCandidates)
+    } else if self.event_bytes >= limits.total_event_bytes {
+      Some(FetchStop::TotalEventBytes)
+    } else {
+      None
+    }
+  }
+
+  fn charge(&mut self, limits: FetchLimits, bytes: Option<usize>) -> Result<(), FetchStop> {
+    if let Some(reason) = self.exhausted(limits) {
+      return Err(reason);
+    }
+    let bytes = bytes.ok_or(FetchStop::MissingEventBytes)?;
+    if bytes > limits.total_event_bytes - self.event_bytes {
+      return Err(FetchStop::TotalEventBytes);
+    }
+    self.candidates += 1;
+    self.event_bytes += bytes;
+    Ok(())
+  }
+}
+
+/// Like [`fetch_into`], with fixed shares of the total candidate and byte limits.
+///
+/// Only the first handle per [`RelayIdentity`] sends a request. Each distinct
+/// relay gets an equal share of each total, with remainder units assigned in
+/// input order. Unused shares stay reserved even after EOSE. Zero shares
+/// suppress the request. Each admitted request runs once with its own timeout.
+///
+/// Charge correlated EVENT objects before filtering or verification, including
+/// [`RequestEvent::UndecodableEvent`]. Count both braces, ignored fields and
+/// internal whitespace, excluding the envelope. A candidate that exactly fits
+/// can still be followed by EOSE. On the first excess or unknown size, drop
+/// only that request without ingesting the refused candidate. Check
+/// [`BoundedRelayFetch::stop`] and [`RelayFetch::end`] for each outcome.
+///
+/// The socket can buffer and decode more frames than this fetch admits.
+/// Store eviction still applies. Stopping or dropping the future releases requests
+/// with best-effort CLOSE and keeps prior inserts and sightings.
+///
+/// # Panics
+///
+/// Panics if `timeout` is zero.
+pub async fn fetch_bounded_into<S: TypedRelaySocket>(
+  store: &mut EventStore,
+  relays: &[PooledRelay<S>],
+  filters: &[Filter],
+  limits: FetchLimits,
+  timeout: Duration,
+  now: u64,
+  stop: impl Future<Output = ()>,
+) -> BoundedFetch<FetchError<S>> {
+  assert!(!timeout.is_zero(), "request timeout must be non-zero");
+  let mut identities = HashSet::new();
+  let mut reports: Vec<_> = relays
+    .iter()
+    .map(|relay| BoundedRelayFetch {
+      report: RelayFetch::new(relay.identity().clone()),
+      candidates: 0,
+      event_bytes: 0,
+      stop: (!identities.insert(relay.identity())).then_some(FetchStop::DuplicateRelay),
+    })
+    .collect();
+  let mut replies = stream::FuturesUnordered::new();
+  for (rank, (index, source)) in reports
+    .iter_mut()
+    .enumerate()
+    .filter(|(_, source)| source.stop.is_none())
+    .enumerate()
+  {
+    let share = limits.share(rank, identities.len());
+    source.stop = source.exhausted(share);
+    if source.stop.is_some() {
+      continue;
+    }
+    let request = relays[index].measured_request(filters.to_vec(), timeout);
+    let stream = request.activate().map(move |item| (index, share, item));
+    replies.push(stream.into_future());
+  }
+  let mut stop = pin!(stop);
+  while let Some((next, stream)) = next_or_stop(&mut replies, stop.as_mut()).await {
+    let Some((index, share, item)) = next else {
+      continue;
+    };
+    let source = &mut reports[index];
+    if let Ok((RequestEvent::Event(_) | RequestEvent::UndecodableEvent(_), bytes)) = &item
+      && let Err(reason) = source.charge(share, *bytes)
+    {
+      // Drop this stream now, even when other relays remain silent.
+      source.stop = Some(reason);
+      continue;
+    }
+    source
+      .report
+      .record(store, filters, item.map(|(reply, _)| reply), now);
+    if source.report.end.is_none() {
+      replies.push(stream.into_future());
+    }
+  }
+  for source in &mut reports {
+    if source.stop.is_none() && source.report.end.is_none() {
+      source.stop = Some(FetchStop::Cancelled);
+    }
+  }
+  BoundedFetch {
+    candidates: reports.iter().map(|source| source.candidates).sum(),
+    event_bytes: reports.iter().map(|source| source.event_bytes).sum(),
+    reports,
+  }
 }
 
 /// When [`follow_into`] opens a new subscription after one fails.

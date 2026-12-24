@@ -3,8 +3,8 @@
 use crate::event::Filter;
 use crate::relay::identity::{RelayIdentity, RelayIdentityError};
 use crate::relay::protocol::{
-  Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayOperationError, RequestEvent,
-  SubscriptionEvent, TypedRelaySocket,
+  MeasuredReply, Nip01Codec, PublishAck, PublishError, Relay, RelayConfig, RelayOperationError,
+  RequestEvent, SubscriptionEvent, TypedRelaySocket,
 };
 use crate::streams::{
   BoxStream, Capacity, CapacityError, Driver, DriverError, OperationSpec, ResetPolicy, ShareConfig,
@@ -679,6 +679,15 @@ impl<S: TypedRelaySocket> PooledRelay<S> {
   ) -> OperationSpec<RequestEvent, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
     let operation = self.guard(self.entry.relay.request_with_timeout(filters, timeout));
     self.with_configured_retry(operation)
+  }
+
+  /// One guarded attempt. Replaying a prefix would consume the caller's budget.
+  pub(crate) fn measured_request(
+    &self,
+    filters: Vec<Filter>,
+    timeout: std::time::Duration,
+  ) -> OperationSpec<MeasuredReply, PooledRelayError<RelayOperationError<S::ParentEvent>>, ()> {
+    self.guard(self.entry.relay.finite_request(filters, timeout))
   }
 
   /// Creates a publish operation using this handle's immutable relay defaults.
