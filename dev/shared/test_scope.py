@@ -243,10 +243,10 @@ class Guidance(unittest.TestCase):
     def test_wrapped_commands_cannot_use_argument_punctuation_as_prose(self):
         for command in ("rg error, src tests", "rg fn. src tests",
                         "unknown-tool first, second third", "unlisted word. Next sentence.",
-                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern", "Check MODE=debug",
+                        "rg the PR and src", "RG_CONFIG_PATH=test rg pattern", "Check MODE=debug.",
                         "Look at [rg fn. src](README.md)."):
             # The final line can itself force full checks. Test without it too.
-            for suffix in ("", "\nthen more prose."):
+            for suffix in ("", "\nthen more prose.", "\nwith more prose."):
                 text = f"First line,\n{command}{suffix}"
                 for old, new in (("Read this.", text), (text, "Read this.")):
                     with self.subTest(old=old, new=new):
@@ -264,6 +264,7 @@ class Guidance(unittest.TestCase):
                      "First line,\nrg and PR src\nthen more prose.",
                      "First line,\nall checks and PR rules\nwith more prose.",
                      "[ls](CONTRIBUTING.md) AGENTS.md CONTRIBUTING.md LICENSE",
+                     "[ls](CONTRIBUTING.md) AGENTS.md.",
                      "**ls AGENTS.md CONTRIBUTING.md LICENSE**", "*ls* AGENTS.md",
                      "__ls__ AGENTS.md", "_ls AGENTS.md_", "- **ls** AGENTS.md",
                      "## ls AGENTS.md", "1. [ls](CONTRIBUTING.md) AGENTS.md", "./tool one two",
@@ -292,6 +293,29 @@ class Guidance(unittest.TestCase):
                 self.assertFalse(plain("Read this.", text))
                 self.assertFalse(plain(text, "Read this."))
         self.assertTrue(plain("Read this.\r\n", "Follow these rules.\r\n"))
+
+    def test_shell_keywords_are_not_general_sentence_openings(self):
+        for command in ("If exist README.md type README.md",
+                        "If not exist missing.txt type AGENTS.md",
+                        "For %f in (README.md AGENTS.md) do type %f",
+                        "For %%f in (README.md AGENTS.md) do type %%f",
+                        "Verify ON", "Verify OFF", "Verify"):
+            for text in (command, "- " + command, "## " + command,
+                         f"See [{command}](CONTRIBUTING.md).",
+                         command + "\nwith more prose."):
+                with self.subTest(text=text):
+                    self.assertFalse(plain("Read this.", text))
+                    self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("Read this.", "For an authorized merge, verify the results."))
+
+    def test_familiar_openings_need_complete_paragraphs(self):
+        for line in ("Check results", "Link the file", "Read three words", "Verify the target"):
+            with self.subTest(line=line):
+                self.assertFalse(plain("Read this.", line))
+                self.assertFalse(plain(line + "\n\nRead this.", "Read this."))
+                self.assertTrue(plain("Read this.", line + "."))
+        for line in ("Read %PATH%.", "Read README.md & dir.", "Check (results)."):
+            self.assertFalse(plain("Read this.", line))
 
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",

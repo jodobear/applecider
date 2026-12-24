@@ -14,11 +14,13 @@ PLAIN_PATH = re.compile(r"(?<![\w./-])(?:/[\w./-]+|[\w.-]+/[\w./-]*|[\w.-]+\.(?:
 # distinguishes an unfamiliar executable from ordinary text. Unknowns run full.
 SENTENCE_STARTS = {
     "A", "An", "Applecider", "Apply", "Authorization", "Authorized", "Check", "Cross-project",
-    "Different", "First", "Follow", "For", "If", "Include", "Inspect", "Keep",
-    "Link", "Look", "New", "One", "PR", "Preserve", "Push", "Read", "Record", "Resolve",
+    "Different", "First", "Follow", "Include", "Inspect", "Keep",
+    "Look", "New", "One", "PR", "Preserve", "Push", "Read", "Record", "Resolve",
     "Review", "Search", "See", "Skip", "Tags", "The", "Third-party", "This",
-    "Try", "Two", "Use", "Verify", "When",
+    "Try", "Two", "Use", "When",
 }
+# These first words also name commands. Only accept the reviewed phrases.
+SENTENCE_PHRASES = ("For an ", "Link the ", "Verify changes ", "Verify the ")
 PROSE_STARTS = {
     "a", "across", "all", "an", "and", "any", "for", "in", "of", "only", "or",
     "the", "to", "with", "within",
@@ -66,13 +68,14 @@ def continuation(lines, index):
 def command_label(label):
     words = label.split()
     if len(words) < 2:
-        return False
+        return label.strip().lower() in {"if", "for", "link", "verify"}
     return len(words) >= 4 or (words[0] not in PROSE_STARTS and words[0] not in SENTENCE_STARTS)
 
 
 def sentence(text):
     # Project lists can wrap after a link, including before the final name.
     return (not text or text.split()[0].rstrip(".,") in SENTENCE_STARTS
+            or text.startswith(SENTENCE_PHRASES)
             or re.match(r"(?:Kili|Pipsqueak|Komori)(?:[.,]| and)(?: |$)", text))
 
 
@@ -90,8 +93,13 @@ def plain(old, new):
         for index, line in enumerate(lines):
             # Leave titled links intact so their brackets require full checks.
             text = SIMPLE_LINK.sub(r"\1", line).strip()
+            # A familiar verb alone does not establish a sentence. Require
+            # punctuation at the end of each changed paragraph, except headings.
+            if (text and not text.startswith("#") and not text.endswith((".", "?", "!"))
+                    and (index + 1 == len(lines) or not lines[index + 1].strip())):
+                return False
             text = re.sub(r"^(?:[-*+]|\d+[.)]|#{1,6})\s+", "", text)
-            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*=]|;$|&&|--\w|(?<!\w)-\w|://|\bdev/", text)
+            if (re.search(r"^[^A-Za-z]|[`$<>|\\{}\[\]~*=%&^()]|;$|--\w|(?<!\w)-\w|://|\bdev/", text)
                     or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
                     or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
                     or (not sentence(text) and not continuation(lines, index))
