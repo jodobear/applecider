@@ -90,6 +90,7 @@ After EOSE the caller records the newest note before starting the refresh. Only 
 |---|---|
 | `initial` | The first batch changes the cached row. Only the next arrival prints as `live` |
 | `closed` | The live subscription closes while the profile request stalls. Both failures appear on stderr |
+| `broken` | With `NOTE_60` as input, the profile signature verifies but the metadata is unreadable. The reader also reports the timeout and history gap |
 | `profile` | With `NOTE_60` from `examples/events.json` as input, the feed advances and prints `profile "alice-x"` from the refreshed store |
 
 Snapshots can skip intermediate changes. Even a successful profile response says nothing about missing note history. Use [ordered inserts](../CONCURRENT-READS.md#available-now) when each surviving change matters.

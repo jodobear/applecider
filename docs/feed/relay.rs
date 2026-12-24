@@ -56,7 +56,10 @@ async fn serve(
     }
     return Ok(());
   }
-  if matches!(mode, Some("live" | "initial" | "profile" | "closed")) {
+  if matches!(
+    mode,
+    Some("live" | "initial" | "profile" | "closed" | "broken")
+  ) {
     if mode == Some("initial") {
       socket
         .send(Message::text(
@@ -69,7 +72,7 @@ async fn serve(
       .await?;
     let request = socket.next().await.ok_or("missing profile REQ")??;
     let profile: Value = serde_json::from_str(request.to_text()?)?;
-    let cached = if mode == Some("profile") {
+    let cached = if matches!(mode, Some("profile" | "broken")) {
       &author["NOTE_60"]
     } else {
       &notes[2]
@@ -94,6 +97,12 @@ async fn serve(
         .await?;
       socket
         .send(Message::text(json!(["EOSE", profile[1]]).to_string()))
+        .await?;
+    } else if mode == Some("broken") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
+        ))
         .await?;
     } else if mode == Some("closed") {
       socket
