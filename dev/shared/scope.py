@@ -23,8 +23,26 @@ def edits(old, new):
     before, after = old.split("\n"), new.split("\n")
     for tag, i, j, k, end in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
         if tag != "equal":
-            yield from before[i:j]
-            yield from after[k:end]
+            yield before[i:j]
+            yield after[k:end]
+
+
+def bare_command(text):
+    text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text.strip())
+    return re.match(r"[a-z][\w.-]*(?:\s|$)", text) and not re.search(r"[.,;:!?](?:\s|$)", text)
+
+
+def continuation(lines, index):
+    # Only recognize word-only clauses with a conjunction and an initialism
+    # inside the same changed prose block (e.g. wrapped PR instructions).
+    # An insertion between unchanged lines cannot inherit their context.
+    line = lines[index].strip()
+    return (0 < index < len(lines) - 1
+            and re.search(r"[A-Za-z],?$", lines[index - 1])
+            and re.match(r" *[a-z].*[.?!](?: |$)", lines[index + 1])
+            and re.fullmatch(r"[a-z][a-z-]*(?: [A-Za-z-]+){3,}", line)
+            and re.search(r" (?:and|or) ", line)
+            and re.search(r"\b[A-Z]{2,}s?\b", line))
 
 
 def plain(old, new):
@@ -34,13 +52,17 @@ def plain(old, new):
         return False
     if any(re.search(r"(?m)^(?: {4}|\t| *```| *~~~)|\x00", text) for text in (old, new)):
         return False
-    for line in edits(old, new):
-        # Leave titled links intact so their brackets require full checks.
-        text = SIMPLE_LINK.sub(r"Link \1", line)
-        if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|(?<!\w)-\w|://|^ *[./]/|\bdev/|^ */\w", text)
-                or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo)\s+\S", text)
-                or re.fullmatch(r" *(?:[-*] )?[a-z][\w-]*(?: +[\w-]+){0,2}", text)):
-            return False
+    for lines in edits(old, new):
+        for index, line in enumerate(lines):
+            # Leave titled links intact so their brackets require full checks.
+            text = SIMPLE_LINK.sub(r"Link \1", line)
+            if (re.search(r"[`$<>|\\{}\[\]~]|&&|--\w|(?<!\w)-\w|://|^ *[./]/|\bdev/|^ */\w", text)
+                    or re.search(r"(?i)\b(?:run|execute|invoke|cargo|rustup|git|python3?|bash|sh|npm|make|sudo|echo|printf)\s+\S", text)
+                    or re.search(r"\b(?:kili|pipsqueak|komori)\s+\S", text)
+                    or (bare_command(text) and not continuation(lines, index))
+                    or any(bare_command(label) and len(label.split()) >= 4
+                           for label, _ in SIMPLE_LINK.findall(line))):
+                return False
     return True
 
 

@@ -208,6 +208,38 @@ class Guidance(unittest.TestCase):
     def test_wrapped_project_links(self):
         self.assertTrue(plain("Read this.", "[One](https://example.invalid) and\n[Two](README.md)."))
 
+    def test_bare_command_in_committed_guide(self):
+        example = "kili id npub 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        prose = self.guide.read_text()
+        self.guide.write_text(prose + example + "\n")
+        self.assertFalse(self.select())
+        self.base = self.head
+        self.guide.write_text(prose)
+        self.assertFalse(self.select())
+
+    def test_bare_commands_have_no_argument_limit(self):
+        for text in ("unknown-tool one two three", "new_tool one two THREE four five six",
+                     "- tool one two three four", "  * tool\tone two three  ",
+                     "tool one two input.txt", "tool one two path/to/file",
+                     "1. tool one two three", "[tool one two three](README.md)",
+                     "Check [tool one two three](README.md).",
+                     "Try kili id npub input.", "See [kili id](README.md).",
+                     "First line,\ntool one and two\nthen more prose.",
+                     "First line,\necho tests and CI\nthen more prose."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+
+    def test_wrapped_coordination_prose(self):
+        text = ("Authorization includes the issue reports, technical comments,\n"
+                "cross-links and scoped PRs needed to complete that task across these four\n"
+                "repositories. Continue coordination.\n"
+                "- Link the fixing PR. Return consumer\n"
+                "  verification results to the owning issue or PR and close only after its\n"
+                "  acceptance is met.")
+        self.assertTrue(plain("Read this.", text))
+        self.assertTrue(plain(text, "Read this."))
+
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
                      "Run `unknown command`.", "cargo test", "$ do-something", "do-new --help",
