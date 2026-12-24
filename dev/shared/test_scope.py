@@ -244,7 +244,7 @@ class Guidance(unittest.TestCase):
         for command in ("rg error, src tests", "rg fn. src tests",
                         "unknown-tool first, second third", "unlisted word. Next sentence.",
                         "rg the PR and src", "RG_CONFIG_PATH=test rg pattern", "Check MODE=debug.",
-                        "Look at [rg fn. src](README.md)."):
+                        "Look at [rg fn. src](README.md).", "Read [rg fn. src](README.md)."):
             # The final line can itself force full checks. Test without it too.
             for suffix in ("", "\nthen more prose.", "\nwith more prose."):
                 text = f"First line,\n{command}{suffix}"
@@ -316,6 +316,21 @@ class Guidance(unittest.TestCase):
                 self.assertTrue(plain("Read this.", line + "."))
         for line in ("Read %PATH%.", "Read README.md & dir.", "Check (results)."):
             self.assertFalse(plain("Read this.", line))
+
+    def test_heading_words_are_not_command_prefixes(self):
+        for text in ("PR README.md AGENTS.md Cargo.tom?", "## PR README.md AGENTS.md Cargo.toml",
+                     "## PR scope README.md", "## PR src tests", "PR src tests.",
+                     "See [PR README.md](CONTRIBUTING.md).", "## Look README.md",
+                     "## Inspect README.md", "## See README.md", "## Link the file",
+                     "## Read README.md", "Read README.m?", "Look pattern src.",
+                     "Inspect README.md.", "See ..", "See README.md AGENTS.md.",
+                     "Read README.m? and AGENTS.md.",
+                     "Read README.m?\nwith more prose.", "Follow [PR](README.md).",
+                     "See README.md AGENTS.md\nwith more prose."):
+            with self.subTest(text=text):
+                self.assertFalse(plain("Read this.", text))
+                self.assertFalse(plain(text, "Read this."))
+        self.assertTrue(plain("## PR scope\n", "## New scope\n"))
 
     def test_examples_and_commands_stay_full(self):
         for text in ("```sh\necho hello\n```", "~~~\nexercise\n~~~", "    example",
