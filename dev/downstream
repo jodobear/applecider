@@ -2,6 +2,7 @@
 """Run one trusted app's dev/check-sdk against its pin and a reviewed local SDK commit."""
 
 import argparse
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
@@ -75,16 +76,110 @@ def source(sha):
     return f"git+{URL}?rev={sha}#{sha}"
 
 
+def locked_edges(packages):
+    references = defaultdict(list)
+    dependencies = {}
+    for package in packages:
+        name, version = package["name"], package["version"]
+        identity = f"{name}@{version}"
+        if name == "applecider":
+            identity = name
+        elif source_id := package.get("source"):
+            identity = f"{source_id}#{identity}"
+        elif name != "kili":
+            raise ValueError("Unexpected path package in Kili nip19 lock")
+        if identity in dependencies:
+            raise ValueError("Duplicate package in Kili nip19 lock")
+        dependencies[identity] = package.get("dependencies", [])
+        references[name].append(identity)
+        references[f"{name} {version}"].append(identity)
+        if "source" in package:
+            references[f"{name} {version} ({package['source']})"].append(identity)
+
+    def dependency(reference):
+        identity, = references[reference]
+        return identity
+
+    return {identity: {dependency(ref) for ref in refs}
+            for identity, refs in dependencies.items()}
+
+
 def pairing(app, sdk):
     manifest = tomllib.loads((app / "Cargo.toml").read_text())
+    name = manifest["package"]["name"]
     spec = manifest["dependencies"]["applecider"]
     pin = spec["rev"]
     lock = tomllib.loads((app / "Cargo.lock").read_text())
     entry, = [p for p in lock["package"] if p["name"] == "applecider"]
-    if (spec != {"git": URL, "rev": pin} or entry["source"] != source(pin)
+    default = {"git": URL, "rev": pin}
+    nip19 = name == "kili" and spec == dict(default, features=["nip19"])
+    if ((spec != default and not nip19) or entry["source"] != source(pin)
             or entry["version"] != version(sdk, pin)):
         raise ValueError("SDK pin, lock and local SDK disagree")
-    return manifest["package"]["name"], pin, entry["version"]
+    feature_lock = None
+    if nip19:
+        kili, = [p for p in lock["package"] if p["name"] == "kili"]
+        if any("bech32" not in p.get("dependencies", []) for p in (entry, kili)):
+            raise ValueError("Kili and SDK lock must include bech32")
+        package, = [p for p in lock["package"] if p["name"] == "bech32"]
+        bech32 = f"{package['source']}#bech32@{package['version']}"
+        feature_lock = (bech32, locked_edges(lock["package"]))
+    return name, pin, entry["version"], feature_lock
+
+
+def nip19_graph(lines, version, feature_lock):
+    bech32, locked = feature_lock
+    prefix = "SDK_NIP19 "
+    receipts = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+    if len(receipts) != 1:
+        raise ValueError("Expected one Kili nip19 graph")
+    resolve = json.loads(receipts[0])
+    root = resolve["root"]
+    if not isinstance(root, str):
+        raise ValueError("Expected archived Kili root")
+    archive, separator, app_version = root.rpartition("/app#kili@")
+    if not separator or not app_version or not archive.startswith("path+file://"):
+        raise ValueError("Expected archived Kili root")
+    sdk = f"{archive}/sdk#applecider@{version}"
+    nodes = {node["id"]: node for node in resolve["nodes"]}
+    if len(nodes) != len(resolve["nodes"]):
+        raise ValueError("Duplicate package in Kili nip19 graph")
+
+    def normal_edge(node, name, target):
+        return [dep for dep in node["deps"] if dep["name"] == name] == [
+            dict(name=name, pkg=target, dep_kinds=[dict(kind=None, target=None)])
+        ]
+
+    if sdk not in nodes or not normal_edge(nodes[root], "applecider", sdk):
+        raise ValueError("Expected direct archived Applecider")
+    if nodes[sdk]["features"] != ["nip19"]:
+        raise ValueError("Expected selected SDK nip19 feature")
+    if bech32 not in nodes or not all(normal_edge(nodes[pkg], "bech32", bech32)
+                                       for pkg in (root, sdk)):
+        raise ValueError("Expected shared bech32 dependency")
+
+    # These two package IDs contain disposable archive paths. The SDK version
+    # may also change. Preserve every other package, edge and selected feature.
+    aliases = {root: f"kili@{app_version}", sdk: "applecider"}
+    graph = {}
+    resolved = {}
+    for package, node in nodes.items():
+        targets = {dep["pkg"] for dep in node["deps"]}
+        if targets != set(node["dependencies"]) or not targets <= nodes.keys():
+            raise ValueError("Inconsistent dependencies in Kili nip19 graph")
+        edges = sorted(
+            (dep["name"], aliases.get(dep["pkg"], dep["pkg"]),
+             sorted(json.dumps(kind, sort_keys=True) for kind in dep["dep_kinds"]))
+            for dep in node["deps"]
+        )
+        identity = aliases.get(package, package)
+        if identity in graph:
+            raise ValueError("Duplicate package in Kili nip19 graph")
+        graph[identity] = (sorted(node["features"]), edges)
+        resolved[identity] = {aliases.get(target, target) for target in targets}
+    if resolved != locked:
+        raise ValueError("Kili nip19 dependency graph disagrees with lock")
+    return graph
 
 
 def adapt(app, pin, old, sha, new):
@@ -104,7 +199,7 @@ def adapt(app, pin, old, sha, new):
         "commit", "--quiet", "-m", "Replay SDK " + sha, "--", "Cargo.toml", "Cargo.lock")
 
 
-def run(work, app, sdk, name, sha, record, log):
+def run(work, app, sdk, name, sha, record, log, *, sdk_version, feature_lock):
     head = git(app, "rev-parse", "HEAD")
     git(sdk, "checkout", "--quiet", "--detach", sha)
     record.update(app=head, sdk=sha, log=log.name, status="failed")
@@ -142,7 +237,12 @@ def run(work, app, sdk, name, sha, record, log):
     for repo, expected in [(app, head), (sdk, sha)]:
         if git(repo, "status", "--porcelain") or git(repo, "rev-parse", "HEAD") != expected:
             raise ValueError(f"Runner changed {repo.name} checkout")
+    graph = None
+    if feature_lock:
+        graph = nip19_graph(lines, sdk_version, feature_lock)
+        record["sdk_features"] = ["nip19"]
     record["status"] = "passed"
+    return graph
 
 
 def replay(args, work, report):
@@ -153,12 +253,13 @@ def replay(args, work, report):
     for path in (app / "Cargo.toml", app / "Cargo.lock", app / "dev/check-sdk"):
         if path.resolve() != path or not path.is_file():
             raise ValueError(f"Expected regular app file {path.name}")
-    name, pin, old = pairing(app, sdk)
+    name, pin, old, feature_lock = pairing(app, sdk)
     new = version(sdk, args.sdk_sha)
     report.update(package=name, pin=pin, pinned_version=old, candidate_version=new)
     if name not in LABEL:
         raise ValueError("Expected CLI, Pipsqueak or development relay")
-    run(work, app, sdk, name, pin, report["baseline"], args.out / "baseline.log")
+    baseline_graph = run(work, app, sdk, name, pin, report["baseline"],
+                         args.out / "baseline.log", sdk_version=old, feature_lock=feature_lock)
     report["other_pin_files"] = [
         path for path in git(app, "grep", "-lF", pin, "--").splitlines()
         if path not in ("Cargo.toml", "Cargo.lock")
@@ -166,7 +267,7 @@ def replay(args, work, report):
 
     def prepare_patch():
         adapt(app, pin, old, args.sdk_sha, new)
-        if pairing(app, sdk) != (name, args.sdk_sha, new):
+        if pairing(app, sdk) != (name, args.sdk_sha, new, feature_lock):
             raise ValueError("Unexpected pairing commit")
         # Preserve blank context lines and trailing spaces in the patch.
         patch = subprocess.check_output(["git", "-C", app, "diff", "--full-index", args.app_sha, "HEAD"])
@@ -175,7 +276,10 @@ def replay(args, work, report):
 
     if old != new:
         prepare_patch()
-    run(work, app, sdk, name, args.sdk_sha, report["candidate"], args.out / "candidate.log")
+    candidate_graph = run(work, app, sdk, name, args.sdk_sha, report["candidate"],
+                          args.out / "candidate.log", sdk_version=new, feature_lock=feature_lock)
+    if candidate_graph != baseline_graph:
+        raise ValueError("Dependency graph changed between Kili nip19 replays")
     if report["candidate"]["suites"] != report["baseline"]["suites"]:
         raise ValueError("Rust suite counts changed between replays")
     for index, (old_suite, new_suite) in enumerate(zip(
