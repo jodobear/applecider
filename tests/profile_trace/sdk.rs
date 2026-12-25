@@ -927,7 +927,20 @@ async fn cancellation_after_lease_check_commits_only_the_admitted_event() {
       while !peer.closed.lock().unwrap().contains(&peer.sub) {
         tokio::task::yield_now().await;
       }
+      assert_eq!(peer.closed.lock().unwrap().len(), 1);
+      let retired = peer.sub.clone();
+      let mut next = client.follow(&pool[0], alice_profiles()).await.unwrap();
+      peer.accept().await;
+      let active = peer.sub.clone();
+      assert_ne!(active, retired);
+      peer.sub = retired;
       peer.send(event(LOW_42));
+      peer.sub = active;
+      peer.eose();
+      while !next.report().is_complete() {
+        next.changed().await.unwrap();
+      }
+      assert_eq!(next.report().accepted, 0);
       let page = client.timeline(&Filter::default(), size).await.unwrap();
       assert_eq!(page.revision, 1);
       assert_eq!(page.events.len(), 1);
@@ -935,7 +948,7 @@ async fn cancellation_after_lease_check_commits_only_the_admitted_event() {
       assert_eq!(calls.load(Ordering::SeqCst), 1);
       assert!(inserts.next().now_or_never().is_none());
       assert!(peer.reqs.try_recv().is_err());
-      assert_eq!(peer.closed.lock().unwrap().len(), 1);
+      drop(next);
       client.shutdown();
       assert_eq!(owners.join_next().await.unwrap().unwrap().revision(), 1);
     }
