@@ -70,10 +70,14 @@ Require independent review and passing [CI](.github/workflows/ci.yml) on the cur
 
 | Run | Rule |
 |---|---|
-| Guidance | Only prose in [AGENTS.md](AGENTS.md) and this guide. Use inline links, reviewed destinations, ATX headings and code formatting for commands |
-| Full checks | All other changes, including commands, examples, dependencies, workflows and selection rules. Always run for uncertain scope, manual runs and candidates |
+| Guidance | Coordination prose in [AGENTS.md](AGENTS.md) and this guide, plus edits to [listed Markdown pages](dev/passed-pr). Check local links and anchors without building products or running commands from documentation |
+| Full checks | Mixed changes, Rust example edits, release notes, unlisted files, dependencies, workflows, selection rules and uncertain scope. Manual product checks and release candidates always run in full |
 | Reuse | Identical revisions, inputs, environment, flags, tool versions and test selection. Keep passing records. On `master`, match the PR plan, base, head and tree |
 | [Lean pilot](docs/LEAN.md#first-pilot) | Advisory, manual |
+
+For a full documentation check, choose **Actions → Check all documentation → Run workflow**
+and select the branch. Or run `dev/passed-pr docs` locally on the committed revision.
+Both check inline local links and anchors across Markdown pages without building the SDK.
 
 ## Review
 

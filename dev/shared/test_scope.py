@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from shared import passed_pr
 from shared.test_passed_pr import JOBS, receipt
-from shared.scope import (check_guidance, check_references, git, guidance, plain, reference_blocks,
+from shared.scope import (check_docs, check_guidance, check_references, git, guidance, plain, reference_blocks,
                           referenced_paths, unwrap_emphasis)
 
 
@@ -41,11 +41,85 @@ class Guidance(unittest.TestCase):
         git("commit", "-qm", "fixture")
         return git("rev-parse", "HEAD").strip()
 
-    def select(self):
+    def select(self, *, docs=()):
         self.head = self.commit()
         self.merge = git("commit-tree", "HEAD^{tree}", "-p", self.base, "-p", self.head,
                          "-m", "merge").strip()
-        return guidance(self.base, self.merge, self.head, self.files)
+        return guidance(self.base, self.merge, self.head, self.files, docs=docs)
+
+    def test_documentation_prose_and_relative_links(self):
+        page = Path("docs/DESIGN.md")
+        page.parent.mkdir()
+        docs = (str(page),)
+        original = "# Design\n\nThe window shows the current session.\n\n```sh\ncargo test\n```\n"
+        page.write_text(original)
+        self.base = self.commit()
+        page.write_text(original.replace("current session", "active session") +
+                        "\nThe inspector has a session list and Static, Floating and Collapsed bar\n"
+                        "modes. See [desktop controls](../CONTRIBUTING.md#review).\n"
+                        "Automatic tiling, workspaces and napplet permissions remain design goals.\n")
+        changes = self.select(docs=docs)
+        self.assertEqual(list(changes), list(docs))
+        check_guidance(self.merge, changes, self.files, set(), docs=docs)
+        self.assertFalse(guidance(self.base, self.merge, self.head, self.files))
+        for target in ("../missing.md", "../CONTRIBUTING.md#missing", "../../AGENTS.md"):
+            page.write_text(original + f"\nSee [the rules]({target}).\n")
+            changes = self.select(docs=docs)
+            with self.assertRaisesRegex(ValueError, "missing|invalid"):
+                check_guidance(self.merge, changes, self.files, set(), docs=docs)
+            with self.assertRaisesRegex(ValueError, "missing|invalid"):
+                check_references(self.base, self.merge, self.files, set(), docs=docs)
+
+    def test_documentation_examples_and_mixed_changes(self):
+        page = Path("README.md")
+        docs = (str(page),)
+        original = "The current session.\n\n~~~sh\ncargo test\n~~~\n\n```rust\nlet a = 1;\n```\n"
+        page.write_text(original)
+        self.base = self.commit()
+        page.write_text(original.replace("cargo test", "touch marker"))
+        changes = self.select(docs=docs)
+        self.assertEqual(list(changes), list(docs))
+        check_guidance(self.merge, changes, self.files, set(), docs=docs)
+        self.assertFalse(Path("marker").exists())
+        for edit in (original.replace("1;", "2;"), original.split("```")[0],
+                     original + "~~~rust\nlet a = 2;\n~~~\n"):
+            with self.subTest(edit=edit):
+                page.write_text(edit)
+                self.assertFalse(self.select(docs=docs))
+        page.write_text(original.replace("current", "active"))
+        Path("Cargo.toml").touch()
+        self.assertFalse(self.select(docs=docs))
+
+    def test_quoted_rust_examples_stay_on_full_checks(self):
+        page = Path("README.md")
+        docs = (str(page),)
+        text = "A local example.\n\n"
+        example = "> ```rust\n> let n = 1;\n> ```\n"
+        page.write_text(text)
+        self.base = self.commit()
+        page.write_text(text + example)
+        self.assertFalse(self.select(docs=docs))
+        self.base = self.head
+        for edit in (example.replace("1;", "2;"), ""):
+            page.write_text(text + edit)
+            self.assertFalse(self.select(docs=docs))
+        page.write_text(text + example + "\nThis example stays local.\n")
+        self.assertEqual(list(self.select(docs=docs)), list(docs))
+
+    def test_full_docs_checks_unedited_pages_and_source_lines(self):
+        Path("src").mkdir()
+        Path("src/lib.rs").write_text("fn demo() {}\n")
+        page = Path("README.md")
+        page.write_text("See [source](src/) and [the first\nline](src/lib.rs#L1).\n")
+        self.base = self.commit()
+        check_docs(self.base)
+        page.write_text("See [missing](src/lib.rs#L2).\n")
+        self.base = self.commit()
+        self.guide.write_text("Check results.\n")
+        changes = self.select()
+        check_guidance(self.merge, changes, self.files, set())
+        with self.assertRaisesRegex(ValueError, "missing line"):
+            check_docs(self.merge)
 
     def test_regular_edits_and_source_binding(self):
         changed = self.select()
