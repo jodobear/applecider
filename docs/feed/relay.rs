@@ -2,6 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -85,6 +86,8 @@ async fn serve(
     if mode == Some("immediate") {
       socket.feed(update.clone()).await?;
     }
+    // The reader can't start its one-second refresh before EOSE.
+    let eose = Instant::now();
     socket.flush().await?;
     let request = socket.next().await.ok_or("missing profile REQ")??;
     let profile: Value = serde_json::from_str(request.to_text()?)?;
@@ -103,6 +106,21 @@ async fn serve(
     if mode != Some("immediate") {
       socket.send(update).await?;
     }
+    if mode == Some("broken") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
+        ))
+        .await?;
+    }
+    // Don't add time spent delivering the REQ to the reader's deadline.
+    let pending_until = match mode {
+      Some("profile" | "closed") => Instant::now() + Duration::from_millis(250),
+      _ => eose + Duration::from_millis(900),
+    };
+    if timeout_at(pending_until, socket.next()).await.is_ok() {
+      return Err("connection or request ended during pending profile refresh".into());
+    }
     if mode == Some("profile") {
       socket
         .send(Message::text(
@@ -112,12 +130,6 @@ async fn serve(
       socket
         .send(Message::text(json!(["EOSE", profile[1]]).to_string()))
         .await?;
-    } else if mode == Some("broken") {
-      socket
-        .send(Message::text(
-          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
-        ))
-        .await?;
     } else if mode == Some("closed") {
       socket
         .send(Message::text(
@@ -125,7 +137,7 @@ async fn serve(
         ))
         .await?;
     }
-    // A profile CLOSE must not disconnect the live subscription.
+    // Shutdown can deliver the two CLOSEs in either order.
     while let Some(frame) = socket.next().await {
       let frame = frame?;
       if frame.is_close() {

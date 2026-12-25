@@ -21,6 +21,7 @@ fn account() -> AccountSession {
 async fn loopback_reports_keep_destinations_and_never_resend() {
   tokio::time::timeout(Duration::from_secs(8), demo())
     .await
+    .unwrap()
     .unwrap();
 }
 
@@ -178,4 +179,81 @@ async fn revocation_after_dispatch_keeps_delivery_unknown_and_retires_driver() {
   tokio::time::timeout(Duration::from_secs(4), run)
     .await
     .unwrap();
+}
+
+#[test]
+fn failed_diagnostic_write_does_not_hide_later_acknowledgments() {
+  use applecider::streams::DriverError;
+
+  let destinations = [
+    "ws://127.0.0.1:10001/".parse().unwrap(),
+    "ws://127.0.0.1:10002/".parse().unwrap(),
+  ];
+  let reports: Vec<Publication<(), ()>> = vec![
+    Publication {
+      outcome: Attempt::Unknown(None),
+      retirement: Err(DriverError("cleanup failed".into())),
+    },
+    Publication {
+      outcome: Attempt::Accepted("stored".into()),
+      retirement: Ok(()),
+    },
+  ];
+  let mut out = Vec::new();
+  let error = report_publications(&destinations, reports, &mut out, &mut [][..]).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+  assert_eq!(
+    String::from_utf8(out).unwrap(),
+    format!(
+      "{:?}: delivery unknown\n{:?}: accepted\n",
+      destinations[0], destinations[1]
+    )
+  );
+}
+
+#[test]
+fn early_retirement_errors_preserve_later_acknowledgments() {
+  use applecider::{relay::RelayIdentity, streams::DriverError};
+
+  let destinations: Vec<RelayIdentity> = [
+    "ws://127.0.0.1:10001/",
+    "ws://127.0.0.1:10002/",
+    "ws://127.0.0.1:10003/",
+  ]
+  .map(|url| url.parse().unwrap())
+  .into();
+  let reports: Vec<Publication<(), ()>> = vec![
+    Publication {
+      outcome: Attempt::Unknown(None),
+      retirement: Err(DriverError("first cleanup failed".into())),
+    },
+    Publication {
+      outcome: Attempt::Accepted("stored".into()),
+      retirement: Ok(()),
+    },
+    Publication {
+      outcome: Attempt::Rejected("blocked".into()),
+      retirement: Err(DriverError("last cleanup failed".into())),
+    },
+  ];
+  let mut out = Vec::new();
+  let mut errors = Vec::new();
+  let result = report_publications(&destinations, reports, &mut out, &mut errors);
+  assert!(result.is_err());
+  let out = String::from_utf8(out).unwrap();
+  let errors = String::from_utf8(errors).unwrap();
+  assert_eq!(
+    out,
+    format!(
+      "{:?}: delivery unknown\n{:?}: accepted\n{:?}: rejected\n",
+      destinations[0], destinations[1], destinations[2]
+    )
+  );
+  assert_eq!(
+    errors,
+    format!(
+      "{:?}: driver retirement failed: first cleanup failed\n{:?}: driver retirement failed: last cleanup failed\n",
+      destinations[0], destinations[2]
+    )
+  );
 }

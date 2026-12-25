@@ -18,7 +18,7 @@ Await `session.shutdown()` even on failure. Check `end.shutdown` separately from
 | Finite request | `refresh` | One relay per call. Poll calls together and inspect each report |
 | Older pages | `history` | One cursor per relay. Both `next_page` and `next_page_bounded` send at most one request |
 
-Local reads create no network demand. Dropping a refresh or the last live lease cancels that request. Already committed events remain. The SDK does not reconnect automatically. For single-owner reconnects, see [`follow_into`](../src/client.rs).
+Local reads create no network demand. Dropping a refresh or the last live lease cancels that request. Already committed events remain. An event that passed the driver's lease check can still commit after drop. Cancellation cannot roll back that synchronous admission. Later frames stop. The SDK does not reconnect automatically. For single-owner reconnects, see [`follow_into`](../src/client.rs).
 
 With direct access to an `EventStore`, use [`fetch_bounded_into`](../src/client.rs) for a finite multi-relay read. It divides candidate and EVENT byte limits among distinct relays before sending. Duplicates and invalid candidates count. Unused shares stay reserved. Check each relay's `stop` and `report` for partial results. These limits bound admitted verification work, separate from WebSocket and store limits. Sockets may buffer and decode additional frames. Byte accounting covers original UTF-8 EVENT objects, including braces and ignored fields, but excludes the envelope.
 

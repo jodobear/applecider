@@ -6,7 +6,7 @@ use applecider::{
   Event,
   event::note_draft,
   relay::WebSocketRelayFactory,
-  sdk::{AccountSession, Attempt},
+  sdk::{AccountSession, Attempt, Publication},
   streams::Capacity,
 };
 use loopback::{destination, peer, policy};
@@ -14,7 +14,7 @@ use nostr::{
   event::{AsyncSignEvent, UnsignedEvent},
   key::Keys,
 };
-use std::time::Duration;
+use std::{io::Write, time::Duration};
 use tokio::net::TcpListener;
 
 async fn sign(
@@ -26,13 +26,13 @@ async fn sign(
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
   tokio::time::timeout(Duration::from_secs(8), demo())
     .await
-    .expect("bounded demo");
+    .expect("bounded demo")
 }
 
-async fn demo() {
+async fn demo() -> Result<(), Box<dyn std::error::Error>> {
   let signer = Keys::generate();
   let session = AccountSession::new(signer.public_key(), Capacity::new(5).unwrap());
   let draft = note_draft(signer.public_key(), 60, "Hello from loopback");
@@ -82,7 +82,29 @@ async fn demo() {
   assert!(matches!(reports[2].outcome, Attempt::Unknown(_)));
   assert!(matches!(reports[3].outcome, Attempt::Unsent(_)));
   assert!(matches!(reports[4].outcome, Attempt::Denied));
-  // Results follow input order, including destinations with no network demand.
+  let reporting = report_publications(&destinations, reports, std::io::stdout(), std::io::stderr());
+  for listener in &peers {
+    assert!(
+      tokio::time::timeout(Duration::from_millis(20), listener.accept())
+        .await
+        .is_err()
+    );
+  }
+  session.revoke();
+  reporting?;
+  Ok(())
+}
+
+// Results follow input order, including destinations with no network demand.
+fn report_publications<P, E>(
+  destinations: &[applecider::relay::RelayIdentity],
+  reports: Vec<Publication<P, E>>,
+  mut out: impl Write,
+  mut errors: impl Write,
+) -> std::io::Result<()> {
+  let mut failed = false;
+  // Try both streams for every relay, retaining the first write error.
+  let mut output = Ok(());
   for (destination, report) in destinations.iter().zip(reports) {
     let status = match report.outcome {
       Attempt::Accepted(_) => "accepted",
@@ -93,17 +115,22 @@ async fn demo() {
       Attempt::Setup(_) => "setup failed",
       _ => "unrecognized outcome",
     };
-    println!("{destination:?}: {status}");
-    report.retirement.expect("driver retired");
+    output = output.and(writeln!(out, "{destination:?}: {status}"));
+    if let Err(error) = report.retirement {
+      failed = true;
+      output = output.and(writeln!(
+        errors,
+        "{destination:?}: driver retirement failed: {error}"
+      ));
+    }
   }
-  for listener in &peers {
-    assert!(
-      tokio::time::timeout(Duration::from_millis(20), listener.accept())
-        .await
-        .is_err()
-    );
+  output?;
+  if failed {
+    return Err(std::io::Error::other(
+      "publication driver retirement failed",
+    ));
   }
-  session.revoke();
+  Ok(())
 }
 
 #[cfg(test)]
