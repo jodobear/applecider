@@ -182,6 +182,36 @@ async fn revocation_after_dispatch_keeps_delivery_unknown_and_retires_driver() {
 }
 
 #[test]
+fn failed_diagnostic_write_does_not_hide_later_acknowledgments() {
+  use applecider::streams::DriverError;
+
+  let destinations = [
+    "ws://127.0.0.1:10001/".parse().unwrap(),
+    "ws://127.0.0.1:10002/".parse().unwrap(),
+  ];
+  let reports: Vec<Publication<(), ()>> = vec![
+    Publication {
+      outcome: Attempt::Unknown(None),
+      retirement: Err(DriverError("cleanup failed".into())),
+    },
+    Publication {
+      outcome: Attempt::Accepted("stored".into()),
+      retirement: Ok(()),
+    },
+  ];
+  let mut out = Vec::new();
+  let error = report_publications(&destinations, reports, &mut out, &mut [][..]).unwrap_err();
+  assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+  assert_eq!(
+    String::from_utf8(out).unwrap(),
+    format!(
+      "{:?}: delivery unknown\n{:?}: accepted\n",
+      destinations[0], destinations[1]
+    )
+  );
+}
+
+#[test]
 fn early_retirement_errors_preserve_later_acknowledgments() {
   use applecider::{relay::RelayIdentity, streams::DriverError};
 

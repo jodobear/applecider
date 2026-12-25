@@ -97,7 +97,7 @@ history unresolved
 
 Expect a profile timeout on stderr and exit 1. The refresh budget is one second. The caller allows three seconds for the network reads together, then stops and joins both drivers. No manual stop required.
 
-In `live` mode the peer rejects a disconnect or CLOSE on either request during the first 900 ms after the update. At shutdown it accepts either CLOSE order. The checker also measures elapsed time, so a caller that reports a timeout after 100 ms fails even with the right diagnostic.
+In `live` mode the peer rejects a disconnect or CLOSE on either request until 900 ms after EOSE. At shutdown it accepts either CLOSE order. The checker also measures elapsed time, so a caller that reports a timeout after 100 ms fails even with the right diagnostic.
 
 To try a silent relay, run `./target/debug/examples/relay silent` and repeat the live command with its new URL. Without EOSE the caller never requests a profile. Only the cached ID appears on stdout. After three seconds the caller reports the feed deadline and unresolved history on stderr and exits with status 1. The separate `history unresolved` line on stdout appears only when a profile request returns a report.
 

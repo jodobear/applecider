@@ -16,11 +16,12 @@ def stage(crate, consumer):
         text += "[" + section + "]\n"
         for key, value in values.items():
             if isinstance(value, dict):
-                value = "{" + ",".join(k + "=" + json.dumps(v) for k, v in value.items()) + "}"
+                value = "{" + ",".join(k + "=" + json.dumps(v, ensure_ascii=False)
+                                       for k, v in value.items()) + "}"
             else:
                 value = json.dumps(value)
             text += key + "=" + value + "\n"
-    (consumer / "Cargo.toml").write_text(text)
+    (consumer / "Cargo.toml").write_text(text, encoding="utf-8")
     for source, destination in [
         (guide / "first.rs", "src/main.rs"), (guide / "live.rs", "src/bin/live.rs"),
         (guide / "relay.rs", "examples/relay.rs"), (guide / "check.py", "check.py"),

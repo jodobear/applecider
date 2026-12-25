@@ -2,6 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -85,6 +86,8 @@ async fn serve(
     if mode == Some("immediate") {
       socket.feed(update.clone()).await?;
     }
+    // The reader can't start its one-second refresh before EOSE.
+    let eose = Instant::now();
     socket.flush().await?;
     let request = socket.next().await.ok_or("missing profile REQ")??;
     let profile: Value = serde_json::from_str(request.to_text()?)?;
@@ -110,16 +113,12 @@ async fn serve(
         ))
         .await?;
     }
-    // Hold both requests open before replying. For the one-second timeout
-    // allow 100 ms for local delivery of the profile REQ and update.
-    let pending_ms = match mode {
-      Some("profile" | "closed") => 250,
-      _ => 900,
+    // Don't add time spent delivering the REQ to the reader's deadline.
+    let pending_until = match mode {
+      Some("profile" | "closed") => Instant::now() + Duration::from_millis(250),
+      _ => eose + Duration::from_millis(900),
     };
-    if tokio::time::timeout(Duration::from_millis(pending_ms), socket.next())
-      .await
-      .is_ok()
-    {
+    if timeout_at(pending_until, socket.next()).await.is_ok() {
       return Err("connection or request ended during pending profile refresh".into());
     }
     if mode == Some("profile") {

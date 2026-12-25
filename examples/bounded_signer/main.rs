@@ -103,6 +103,8 @@ fn report_publications<P, E>(
   mut errors: impl Write,
 ) -> std::io::Result<()> {
   let mut failed = false;
+  // Try both streams for every relay, retaining the first write error.
+  let mut output = Ok(());
   for (destination, report) in destinations.iter().zip(reports) {
     let status = match report.outcome {
       Attempt::Accepted(_) => "accepted",
@@ -113,12 +115,16 @@ fn report_publications<P, E>(
       Attempt::Setup(_) => "setup failed",
       _ => "unrecognized outcome",
     };
-    writeln!(out, "{destination:?}: {status}")?;
+    output = output.and(writeln!(out, "{destination:?}: {status}"));
     if let Err(error) = report.retirement {
       failed = true;
-      writeln!(errors, "{destination:?}: driver retirement failed: {error}")?;
+      output = output.and(writeln!(
+        errors,
+        "{destination:?}: driver retirement failed: {error}"
+      ));
     }
   }
+  output?;
   if failed {
     return Err(std::io::Error::other(
       "publication driver retirement failed",
