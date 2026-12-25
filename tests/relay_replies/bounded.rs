@@ -360,6 +360,32 @@ fn history_session(
 }
 
 #[tokio::test(start_paused = true)]
+async fn unreadable_event_key_keeps_history_pending_after_eose() {
+  let (session, relay, commands) = history_session(page(|| vec![r#"{"\ud800":1}"#.into()]));
+  let mut pages = session
+    .client()
+    .history(&relay, Filter::default(), Capacity::new(1).unwrap());
+  let original = pages.pending().cloned();
+  let page = pages
+    .next_page_bounded(LIMIT, LIMITS)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(page.progress, PageProgress::Interrupted);
+  assert_eq!(pages.pending(), original.as_ref());
+  assert_eq!((page.fetch.candidates, page.fetch.event_bytes), (1, 12));
+  assert_eq!(page.fetch.report.undecodable, 1);
+  assert!(page.fetch.report.is_complete());
+  assert!(!page.fetch.report.is_clean());
+  let end = session.shutdown().await;
+  end.shutdown.unwrap();
+  assert_eq!(end.store.unwrap().revision(), 0);
+  let sent = commands.lock().unwrap();
+  assert_eq!(sent.len(), 2);
+  assert_eq!(sent[1], json!(["CLOSE", sent[0][1]]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn protected_local_import_interrupts_history_even_after_eose() {
   let one = Capacity::new(1).unwrap();
   let (session, relay) = ReadSession::open(

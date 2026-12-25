@@ -11,7 +11,7 @@ use crate::transport::connection::{
 use async_stream::stream;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, Either};
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 #[cfg(test)]
 use serde_json::{Value, json};
 use std::fmt;
@@ -412,36 +412,21 @@ fn undecodable_event_for(error: &Nip01DecodeError, id: &str) -> bool {
       {
         return Ok(false);
       }
-      // The deserializer rejects any element after the event.
-      Ok(seq.next_element_seed(Object)?.is_some())
-    }
-  }
-
-  /// Skips a JSON object without reading its contents.
-  struct Object;
-
-  impl<'de> DeserializeSeed<'de> for Object {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-      deserializer.deserialize_map(self)
-    }
-  }
-
-  impl<'de> Visitor<'de> for Object {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("an event object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-      while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-      Ok(())
+      // Skip the entire value. Reading map keys as strings would reject
+      // an unpaired surrogate in a key before we could count this event.
+      Ok(seq.next_element::<IgnoredAny>()?.is_some())
     }
   }
 
   if error.error == NOT_UTF8 {
+    return false;
+  }
+  // In a valid three-element array only an object can end in '}' before
+  // the closing bracket. Serde checks the array length and JSON syntax.
+  let Some(fields) = error.raw.trim_end().strip_suffix(']') else {
+    return false;
+  };
+  if !fields.trim_end().ends_with('}') {
     return false;
   }
   let mut frame = serde_json::Deserializer::from_str(&error.raw);
@@ -1488,6 +1473,7 @@ mod tests {
     };
     for raw in [
       r#"["EVENT","s",{"content":"\ud800"}]"#,
+      r#"["EVENT","s",{"\ud800":1}]"#,
       r#" [ "EVENT" , "s" , {"kind":"1"} ] "#,
       r#"["\u0045VENT","s",{"content":"\ud800"}]"#,
     ] {
@@ -1497,6 +1483,10 @@ mod tests {
       r#"["EVENT","s",{}]x"#,
       r#"["EVENT","s",{}]["EVENT","s",{}]"#,
       r#"["EVENT","s",null]"#,
+      r#"["EVENT","s",[{}]]"#,
+      r#"["EVENT","s","}"]"#,
+      r#"["EVENT","s",{"\ud800":}]"#,
+      r#"["EVENT","other",{"\ud800":1}]"#,
       r#"["EVENT","s","event"]"#,
       r#"["COUNT","s",{"count":1}]"#,
       r#"["EVENT","s"]"#,
