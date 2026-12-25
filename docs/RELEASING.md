@@ -35,7 +35,9 @@ any change to that commit. Tagging and publication follow the approval below.
 2. Pass [checks and review](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#checks) and affected [downstream replays](TESTING.md#downstream-replay).
 3. Run **Release candidate** on reviewed commit, VERSION without `v`. Metadata validation precedes CI/build. Inspect artifacts, `release.json`, `SHA256SUMS`. Retention: 30 days.
 
-Local, clean checkout, Python 3.12+, Rust 1.100.1:
+Use a clean checkout, Python 3.12+ and Rust 1.100.1. Leave Cargo's
+`build.target` and `CARGO_BUILD_TARGET` unset. The loopback checks run
+the host binaries from `target/debug`.
 
 ```sh
 python3 dev/release.py VERSION --check
