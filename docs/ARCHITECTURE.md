@@ -136,7 +136,7 @@ Avoid runtime-specific types in new portable public APIs. No generic runtime abs
 
 [`Shared::new`](../src/streams/share.rs) schedules source tasks and reset timers on Tokio. With `Shared::with_host`, callers provide a `ShareHost` that schedules tasks without blocking and returns cancellable timers. The host must keep polling scheduled tasks so cancellation can release resources. Native socket sessions still run inside the host-polled `SocketDriver`. Transport, shutdown and timed operators still use Tokio.
 
-The [browser probe](../.github/wasm-probe/src/lib.rs) compiles selected modules directly for `wasm32-unknown-unknown`. Its [test adapter](../.github/wasm-probe/src/browser.rs) uses browser WebSockets and timers with the shared JSON codec, event verification and profile store. The full crate still depends on Tokio networking and cannot target browser WASM. See [platform checks](TESTING.md#platform-checks) for the evidence and limits.
+The [browser probe](https://github.com/jodobear/applecider/blob/master/.github/wasm-probe/src/lib.rs) compiles selected modules directly for `wasm32-unknown-unknown`. Its [test adapter](https://github.com/jodobear/applecider/blob/master/.github/wasm-probe/src/browser.rs) uses browser WebSockets and timers with the shared JSON codec, event verification and profile store. The full crate still depends on Tokio networking and cannot target browser WASM. See [platform checks](TESTING.md#platform-checks) for the evidence and limits.
 
 ### State, execution and delivery
 

@@ -15,9 +15,9 @@
 
 ## Development
 
-- [Contributing](../CONTRIBUTING.md) and [Rust style](../STYLE.md)
+- [Contributing](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md) and [Rust style](https://github.com/jodobear/applecider/blob/master/STYLE.md)
 - [Nostr field guide and Applesauce coverage](NOSTR-FIELD-GUIDE.md)
 - [Testing](TESTING.md) and [benchmarks](BENCHMARKS.md)
 - [Lean proof scope](LEAN.md)
-- [Development tools](TESTING.md#tool-checks-and-task-measurements), [temporary builds and worktrees](AGENT_WORK.md), [shared CI helpers](../dev/SHARED.md)
+- [Development tools](TESTING.md#tool-checks-and-task-measurements), [temporary builds and worktrees](AGENT_WORK.md), [shared CI helpers](https://github.com/jodobear/applecider/blob/master/dev/SHARED.md)
 - [Releases](RELEASING.md)

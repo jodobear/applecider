@@ -1,6 +1,6 @@
 # Releases
 
-Library + SDK share version; clients version independently. Keep exact SDK pin and lockfile. [Compatibility policy](../CONTRIBUTING.md#api-compatibility).
+The library and SDK share a version. Clients version independently and pin the SDK in their manifests and lockfiles. See the [compatibility policy](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#api-compatibility).
 
 ## Candidate
 
@@ -32,20 +32,26 @@ any change to that commit. Tagging and publication follow the approval below.
 ### Build candidate
 
 1. Release PR updates manifest/lockfile; adds `## [VERSION]` to CHANGELOG.md. Note migrations, Rust/target requirements, limits. Versions: `X.Y.Z`, optional `-alpha.N`, `-beta.N`, `-rc.N`.
-2. Pass [checks/review](../CONTRIBUTING.md#checks) and affected [downstream replays](TESTING.md#downstream-replay).
+2. Pass [checks and review](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#checks) and affected [downstream replays](TESTING.md#downstream-replay).
 3. Run **Release candidate** on reviewed commit, VERSION without `v`. Metadata validation precedes CI/build. Inspect artifacts, `release.json`, `SHA256SUMS`. Retention: 30 days.
 
-Local, clean checkout, Python 3.12+, Rust 1.100.1:
+Use a clean checkout, Python 3.12+ and Rust 1.100.1. Leave Cargo's
+`build.target` and `CARGO_BUILD_TARGET` unset. The loopback checks run
+the host binaries from `target/debug`.
 
 ```sh
 python3 dev/release.py VERSION --check
 python3 dev/release.py VERSION /absolute/new/output
 ```
 
-The library candidate tests the extracted crate and compiles a fresh default
-consumer. A second fresh consumer enables `nip19` and runs public pointer
-decoding, exact-filter, verified-match and refusal checks against the extracted
-crate. Both consumers use the packaged source.
+The build runs all targets, doctests and rustdoc on the extracted crate with
+default features and again with `nip19`. Empty test runs and documentation
+warnings fail the build.
+
+Cargo must resolve Applecider to that extract alone for three consumers.
+One checks the default API. One tests `nevent` and `naddr` filters against
+signed fixtures. The [feed guide](feed/README.md) runs both readers against
+its loopback relay. Check the guide's public Git pin separately.
 
 Clients require Linux x86-64 GNU host. Candidate never tags or publishes.
 

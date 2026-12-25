@@ -8,4 +8,4 @@
 
 Kakko is the planned Rust toolkit for napplet hosts. Build verification, grants and session lifetimes belong there. Komori remains the Linux application.
 
-Each project pins Applecider independently. For a suspected SDK gap, compare the pinned and current behavior with [downstream replay](TESTING.md#downstream-replay). Follow [cross-project coordination](../CONTRIBUTING.md#cross-project-coordination) when reporting a fix.
+Each project pins Applecider independently. For a suspected SDK gap, compare the pinned and current behavior with [downstream replay](TESTING.md#downstream-replay). Follow [cross-project coordination](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#cross-project-coordination) when reporting a fix.

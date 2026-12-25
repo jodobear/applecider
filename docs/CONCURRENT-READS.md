@@ -13,14 +13,16 @@ Await `session.shutdown()` even on failure. Check `end.shutdown` separately from
 | Current view | `observe` | Starts with a snapshot. Slow readers can skip revisions |
 | Author metadata | `watch_profile`, `watch_profile_content` | Use the raw watch to distinguish missing and unreadable profiles |
 | Ordered inserts | `watch_inserts` | Reports new IDs and lag. Sightings alone produce no row |
-| Live request | `follow`, `live.initial()` | Wait for EOSE or failure with a caller deadline. EOSE leaves the subscription open. Clone the lease to share it |
+| Live request | `follow`, `live.initial()`, `live.eose_revision()` | Wait for EOSE or failure with a caller deadline. EOSE leaves the subscription open. Clone the lease to share it |
 | Profile refresh | `refresh_profile` | Requests kind 0 for one author. Shares the public key with the relay. Local watches update independently |
 | Finite request | `refresh` | One relay per call. Poll calls together and inspect each report |
 | Older pages | `history` | One cursor per relay. Both `next_page` and `next_page_bounded` send at most one request |
 
 Local reads create no network demand. Dropping a refresh or the last live lease cancels that request. Already committed events remain. The SDK does not reconnect automatically. For single-owner reconnects, see [`follow_into`](../src/client.rs).
 
-With direct access to an `EventStore`, use [`fetch_bounded_into`](../src/client.rs) for a finite multi-relay read. It divides candidate and EVENT byte limits among distinct relays before sending. Duplicates and invalid candidates count. Unused shares stay reserved. Check each relay's `stop` and `report` for partial results. These limits bound verification work, separate from WebSocket and store limits.
+With direct access to an `EventStore`, use [`fetch_bounded_into`](../src/client.rs) for a finite multi-relay read. It divides candidate and EVENT byte limits among distinct relays before sending. Duplicates and invalid candidates count. Unused shares stay reserved. Check each relay's `stop` and `report` for partial results. These limits bound admitted verification work, separate from WebSocket and store limits. Sockets may buffer and decode additional frames. Byte accounting covers original UTF-8 EVENT objects, including braces and ignored fields, but excludes the envelope.
+
+Register `watch_inserts` before `follow`. Check the report from `initial()` before refreshing profiles. A later failure can supersede EOSE in that report. `eose_revision()` still records the first EOSE. The [live reader](feed/live.rs) uses that revision to catch inserts that arrived before `initial()` returned. Other reads and sightings can advance the revision too.
 
 ## Recovering from lag
 
@@ -59,8 +61,4 @@ Check permissions before admission, cache updates and delivery. On revocation, s
 
 ## Proposed SDK work
 
-| Current caller responsibility | [Proposed change](ROADMAP.md#near-term) |
-|---|---|
-| Combine single-relay refreshes | Enforce per-relay and total work limits across one read. Page size alone cannot bound verification work |
-| Track page recovery and missing history separately | Return the rebuilt page with unresolved intervals by source. A new snapshot cannot fill a gap in the insert log |
-| Coordinate profile refreshes across views | Share compatible requests until the last reader leaves. Keep local watches free of network I/O |
+[Next steps](ROADMAP.md#next) include bounded multi-relay refreshes through the shared store and page recovery with unresolved intervals per relay. Today callers coordinate both.
