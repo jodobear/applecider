@@ -4,23 +4,25 @@ Applecider is a fast, reactive Nostr library and SDK for Rust, inspired by [Appl
 
 The functional core handles filter matching, thread resolution and replaceable event ordering without an async runtime. The Tokio SDK adds live queries over an indexed `EventStore`. Local subscriptions never open relay connections.
 
-In [paired benchmarks](docs/BENCHMARKS.md#applesauce-comparison), Applecider returned the latest 50 of 8,192 cached notes about 25× faster than TypeScript Applesauce. Both stores were warm. The timing excludes verification and network I/O.
+Applecider rc.1 read the newest 50 of 8,192 cached notes 1,000 times in 1.58 ms. TypeScript Applesauce took 34.12 ms. These are [medians from five paired runs](docs/BENCHMARKS.md#applesauce-comparison) with warm stores and the default JS verifier. Query timings exclude verification and network I/O.
 
 Like Applesauce, Applecider shares one store across reactive views. Applecider tracks relay sightings per event ID and sorts equal-time notes by ascending ID. See the [Applesauce comparison](docs/NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for model and loader support.
 
 ## Try it locally
 
-Requires Rust 1.100.1 and a C compiler for aws-lc-rs. Run from the repository root.
+Use Rust 1.100.1 and a C compiler for aws-lc-rs. From the repository root on Linux with Python 3.11+, run
 
 ```sh
-cargo run --locked --example recovery
+python3 docs/feed/check.py --demo
 ```
 
-The [example](examples/recovery.rs) feeds three signed notes through a loopback relay into a two-slot change stream. The reader detects lag and rebuilds the page from the store. The missing change stays visible as a gap.
+A loopback relay sends a new note while the reader waits for kind 0. The [reader](docs/feed/live.rs) prints the cached ID, the live ID, `profile "alice-x"` and `history unresolved`. The [guide](docs/feed/README.md) shows how to keep the standalone Cargo project.
 
-For a standalone Cargo project, start with the [feed reader](docs/feed/README.md).
-
-Run `cargo run --locked --example bounded_signer` to [sign a note](examples/bounded_signer/main.rs) with an ephemeral key and publish it once to loopback relays. A missing acknowledgement leaves delivery unknown.
+| Example | What to check |
+|---|---|
+| [`cargo run --locked --example recovery`](examples/recovery.rs) | After lag, a snapshot restores the current page. The gap stays visible |
+| [`cargo run --locked --example profile_history`](examples/profile_history.rs) | Only one relay saw the unreadable winning event. Three relays have seen some version of this profile |
+| [`cargo run --locked --example bounded_signer`](examples/bounded_signer/main.rs) | An ephemeral host key signs one note. Each loopback destination gets at most one attempt. A missing acknowledgement leaves delivery unknown |
 
 ## Current API
 

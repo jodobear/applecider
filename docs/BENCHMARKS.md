@@ -4,16 +4,16 @@ Run paired release builds on the same idle machine. Match inputs, verification, 
 
 ## Applesauce comparison
 
-[Applecider e2c1f85](https://github.com/jodobear/applecider/commit/e2c1f852358394c0d4ae2e4103c7560f1ec45d28) and [Applesauce 6642bf39](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517) imported 8,192 signed kind-1 notes from eight authors on one Linux host. Each batch then ran 1,000 queries per selector against the populated store.
+[Applecider rc.1](https://github.com/jodobear/applecider/commit/67067095bf7f165fa546aa54269ce7b0af4603b2) and [Applesauce 6642bf39](https://github.com/hzrd149/applesauce/tree/6642bf3925e5cfdfd4e17174c094609c3f6d2517) imported the same 8,192 signed kind-1 notes from eight authors on one Linux host. Each run checked ordered results and timed 1,000 warm queries per selector. TypeScript ran first. Only import includes verification.
 
-Median TypeScript time divided by Rust time, with observed ranges across five pairs per verifier. Verification runs during import only.
+Each cell gives the median TypeScript time divided by Rust time and the range across five pairs per verifier.
 
 | TypeScript verifier | Import | Newest 50 | One author | 1,024 exact IDs |
 |---|---:|---:|---:|---:|
-| Default JS | 16.6× (12.5–24.2) | 26.3× (20.4–27.4) | 41.3× (29.2–54.0) | 4.7× (2.9–5.2) |
-| Full WASM | 3.6× (3.0–4.1) | 24.7× (15.4–33.2) | 34.2× (23.1–61.8) | 3.6× (1.9–3.7) |
+| Default JS | 14.2× (14.2–14.4) | 21.6× (19.8–22.1) | 33.4× (32.6–34.9) | 3.2× (2.9–3.6) |
+| Full WASM | 3.6× (3.5–3.6) | 22.1× (21.2–26.6) | 33.1× (32.4–52.4) | 3.1× (2.9–3.2) |
 
-These historical measurements exclude relay traffic and rendering. Indexes also cost memory and insert time. See the [original measurements](https://github.com/jodobear/applecider/blob/86fc0dfe080a2a754cd1ea0cff9b3029e4559eb6/docs/READ-EXPERIMENTS.md#indexed-timeline-measurements) for sparse queries, tag frequency and write costs.
+These ratios measure rc.1 on one workload. They exclude relay traffic and rendering. Indexes also cost memory and insert time. See [earlier results](https://github.com/jodobear/applecider/blob/67067095bf7f165fa546aa54269ce7b0af4603b2/docs/BENCHMARKS.md#applesauce-comparison) and [index costs](https://github.com/jodobear/applecider/blob/86fc0dfe080a2a754cd1ea0cff9b3029e4559eb6/docs/READ-EXPERIMENTS.md#indexed-timeline-measurements).
 
 ## Reproduce a comparison
 
