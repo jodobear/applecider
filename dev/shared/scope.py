@@ -284,7 +284,11 @@ def plain(old, new):
 def documentation(old, new):
     """Human documentation is data. Changed Rust examples require compilation."""
     def examples(text):
-        return re.findall(r"(?ims)^ *(?:`{3,}|~{3,}) *(?:rust|rs)\b.*?(?:^ *(?:`{3,}|~{3,}) *$|\Z)", text)
+        # Quoted and list-contained examples still need compilation. Match
+        # the opening delimiter so a shorter fence cannot hide later edits.
+        blocks = re.finditer(r"(?ims)^[> \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?"
+                             r"(`{3,}|~{3,})[ \t]*(?:rust|rs)\b.*?(?:^[> \t]*\1[ \t]*\r?$|\Z)", text)
+        return [block[0] for block in blocks]
 
     return "\0" not in old + new and examples(old) == examples(new)
 

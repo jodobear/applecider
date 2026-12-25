@@ -90,6 +90,22 @@ class Guidance(unittest.TestCase):
         Path("Cargo.toml").touch()
         self.assertFalse(self.select(docs=docs))
 
+    def test_quoted_rust_examples_stay_on_full_checks(self):
+        page = Path("README.md")
+        docs = (str(page),)
+        text = "A local example.\n\n"
+        example = "> ```rust\n> let n = 1;\n> ```\n"
+        page.write_text(text)
+        self.base = self.commit()
+        page.write_text(text + example)
+        self.assertFalse(self.select(docs=docs))
+        self.base = self.head
+        for edit in (example.replace("1;", "2;"), ""):
+            page.write_text(text + edit)
+            self.assertFalse(self.select(docs=docs))
+        page.write_text(text + example + "\nThis example stays local.\n")
+        self.assertEqual(list(self.select(docs=docs)), list(docs))
+
     def test_full_docs_checks_unedited_pages_and_source_lines(self):
         Path("src").mkdir()
         Path("src/lib.rs").write_text("fn demo() {}\n")
