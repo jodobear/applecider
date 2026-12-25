@@ -121,8 +121,11 @@ impl AccountSession {
   /// each driver. A stalled driver is dropped and reported separately from
   /// any acknowledgement. The factory must keep driver polls nonblocking
   /// and own its resources until the driver finishes or is dropped.
-  /// Revoke and await the call to collect outcomes. Dropping the call leaves
-  /// any dispatched publication uncertain.
+  /// `allowed` checks permission at callback time, before relay construction.
+  /// It is not rechecked while publication awaits.
+  /// If permission changes afterward, the host must revoke the session and
+  /// await this call to collect outcomes and driver retirement errors.
+  /// Dropping the call leaves any dispatched publication uncertain.
   pub async fn publish_once<F: RelayFactory>(
     &self,
     event: &VerifiedEvent,

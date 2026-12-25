@@ -124,6 +124,8 @@ impl std::error::Error for ReadError {
 /// A lease on one live request. Clone to share it. Dropping the last
 /// lease frees its read slot at once and wakes the driver to cancel the
 /// request, even when admission is full. No relay acknowledgement is awaited.
+/// An event that passed the driver's lease check can still commit after drop.
+/// Cancellation cannot roll back that synchronous admission. Later frames stop.
 #[derive(Clone)]
 #[must_use]
 pub struct Live<E>(watch::Receiver<ReadStatus<E>>);
@@ -368,6 +370,7 @@ where
 
   /// Admit one live operation. Admission does not imply connection or EOSE.
   /// Separate calls create independent operations. Clone the lease to share.
+  /// See [`Live`] for the cancellation boundary of an admitted event.
   ///
   /// # Keep a live feed open during a profile refresh
   ///
@@ -462,6 +465,8 @@ where
 
   /// Refresh from one source. Poll independent refreshes together for
   /// multiple relays. Drop to cancel. Already committed events stay visible.
+  /// An event that passed the driver's lease check can still commit after drop.
+  /// Cancellation cannot roll back that synchronous admission. Later frames stop.
   /// Inspect counts as well as EOSE, which does not guarantee local retention.
   /// Use [`RelayFetch::is_timeout`] for a relay deadline. A zero timeout
   /// returns [`ReadError::ZeroTimeout`] before sending a request.

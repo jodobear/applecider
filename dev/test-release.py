@@ -325,6 +325,19 @@ class PreparationTests(unittest.TestCase):
 
 class CargoPreparationTests(unittest.TestCase):
     """Run the CLI against tiny committed crates, local Git SDK, and real Cargo."""
+    @unittest.skipUnless(PACKAGE == 'applecider', "Feed demo belongs to Applecider")
+    def test_local_feed_manifest_preserves_unicode_paths(self):
+        import runpy
+        source = Path(spec.origin).resolve().parent.parent
+        stage = runpy.run_path(str(source / "docs/feed/stage.py"))["stage"]
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory) / "🍎"
+            crate.symlink_to(source, target_is_directory=True)
+            consumer = Path(directory) / "consumer"
+            stage(crate, consumer)
+            manifest = tomllib.loads((consumer / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["dependencies"]["applecider"], {"path": str(crate)})
+
     def test_real_cargo_preparation_and_preflight(self):
         helper = Path(spec.origin).resolve()
         library = PACKAGE == 'applecider'
@@ -389,6 +402,7 @@ pub mod pointer {
                 (sdk / 'docs').mkdir()
                 feed = sdk / 'docs/feed'
                 feed.mkdir()
+                shutil.copy(helper.parent.parent / "docs/feed/stage.py", feed)
                 (feed / 'Cargo.toml.example').write_text('[package]\nname="feed"\nversion="0.1.0"\nedition="2024"\n[dependencies]\napplecider={git="https://example.invalid/sdk",rev="unused"}\n')
                 for name in ['first.rs', 'live.rs', 'relay.rs']:
                     (feed / name).write_text('fn main() {}\n')
