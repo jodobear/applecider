@@ -32,7 +32,7 @@
 //! # }
 //! ```
 //!
-//! Make one [history](Client::history) request to an authorized relay.
+//! Fetch one [history](Client::history) page.
 //!
 //! ```no_run
 //! use applecider::{Filter, relay::WebSocketRelayFactory, sdk::ReadSession,
@@ -54,7 +54,7 @@
 //!         if page.report.is_timeout() && let Some(store) = end.store {
 //!             eprintln!("timeout, retained {} events", store.len());
 //!         }
-//!         println!("{:?} {:?}", page.progress, page.report);
+//!         println!("{:?}, accepted {}, clean {}", page.progress, page.report.accepted, page.report.is_clean());
 //!     }
 //!     stopped.map_err(Into::into)
 //! }
@@ -206,6 +206,9 @@ where
   /// relay reads. A slot frees when the read ends or its last lease drops.
   /// Further starts at capacity fail with [`ReadError::Busy`]. Up to 32
   /// commands may wait for admission.
+  ///
+  /// `now` returns the current Unix time in seconds. [Store admission](EventStore::insert)
+  /// rejects new profiles dated more than 15 minutes ahead of this clock.
   pub fn open(
     store: EventStore,
     max_reads: Capacity,
