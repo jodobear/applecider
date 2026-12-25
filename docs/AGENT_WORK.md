@@ -1,6 +1,6 @@
 # Temporary builds and worktrees
 
-Use [`dev/agent-work`](../dev/agent-work) on Linux with Python 3.12+, Git, GNU `cp` and the pinned Rust toolchain. Cargo runs offline. Cache dependencies first.
+Use [`dev/agent-work`](https://github.com/jodobear/applecider/blob/master/dev/agent-work) on Linux with Python 3.12+, Git, GNU `cp` and the pinned Rust toolchain. Cargo runs offline. Cache dependencies first.
 
 Keep one writer per checkout and a separate target for every checkout and mutation copy. Record your run names. Clean only your own runs. A handoff requires explicit acceptance.
 

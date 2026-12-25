@@ -17,7 +17,7 @@ These historical measurements exclude relay traffic and rendering. Indexes also 
 
 ## Reproduce a comparison
 
-[`dev/bench/run`](../dev/bench/run) takes the note count, pairs per verifier and queries per selector. Use Node 26, npm, Rust, curl, tar, sha256sum and lscpu. Set `APPLESAUCE_ARCHIVE` to an absolute cached tarball and `npm_config_offline=true` for a populated npm cache. Choose available CPU numbers.
+[`dev/bench/run`](https://github.com/jodobear/applecider/blob/master/dev/bench/run) takes the note count, pairs per verifier and queries per selector. Use Node 26, npm, Rust, curl, tar, sha256sum and lscpu. Set `APPLESAUCE_ARCHIVE` to an absolute cached tarball and `npm_config_offline=true` for a populated npm cache. Choose available CPU numbers.
 
 ```sh
 taskset -c 5 dev/bench/run 8192 5 1000

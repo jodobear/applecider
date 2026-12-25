@@ -1,6 +1,6 @@
 # Testing
 
-[Contributing](../CONTRIBUTING.md#checks) defines required checks. Run commands from the repository root. Use [isolated targets](AGENT_WORK.md) for parallel checkouts and mutation runs.
+[Contributing](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#checks) defines required checks. Run commands from the repository root. Use [isolated targets](AGENT_WORK.md) for parallel checkouts and mutation runs.
 
 ## Test commands
 
@@ -43,15 +43,15 @@ The first two commands only list cases. Use an exact ID for focused replay, then
 
 | Source | What runs |
 |---|---|
-| [Requirements](../dev/behavior/requirements.json) | Named native tests run through Cargo. External cases run in the owning app. Pending and excluded cases stay visible |
+| [Requirements](https://github.com/jodobear/applecider/blob/master/dev/behavior/requirements.json) | Named native tests run through Cargo. External cases run in the owning app. Pending and excluded cases stay visible |
 | [Reference cases](../dev/behavior/reference/cases.json) | Selecting a reference case runs the full TypeScript suite. Parity and deviation cases also run the paired Rust suite |
-| [Inventory](../dev/behavior/reference/inventory.json) | Checks package entry points only. See [capabilities and gaps](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for behavior |
+| [Inventory](https://github.com/jodobear/applecider/blob/master/dev/behavior/reference/inventory.json) | Checks package entry points only. See [capabilities and gaps](NOSTR-FIELD-GUIDE.md#applesauce-capabilities) for behavior |
 
 The reference runner needs Bash, Node 26, npm, tar, sha256sum and curl or an absolute `APPLESAUCE_ARCHIVE` path. For a populated npm cache set `npm_config_offline=true`. `dev/behavior/reference/run --upstream-core` runs upstream core tests alone.
 
 When changing a contract, record the source, input and reason for any deviation. In a disposable copy, change one expected result without resealing. Run `dev/behavior/reference/run` or `cargo test --locked --test behavior_reference -- --nocapture` directly. Require failure naming that case. Restore it, check the inverse fault in actual output and rerun clean.
 
-After inspecting a deliberate catalogue change, update only its matching digest. Commit both for [independent review](../CONTRIBUTING.md#review). Never reseal unexplained drift.
+After inspecting a deliberate catalogue change, update only its matching digest. Commit both for [independent review](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#review). Never reseal unexplained drift.
 
 ```sh
 sha256sum dev/behavior/reference/cases.json | cut -d ' ' -f 1 > dev/behavior/reference.sha256
@@ -89,7 +89,7 @@ Run `cargo test --locked --test relay_replies backfill::`. Size both `Connection
 
 Compare the same consumer commit against its pin and the reviewed SDK revision. Use trusted clean checkouts, full SHAs, cached Cargo dependencies, loopback access and a fresh private output directory outside both repositories.
 
-For Kili and Pipsqueak, use Python 3.11+ and [`dev/downstream`](../dev/downstream). Komori has a [separate replay procedure](https://github.com/jodobear/komori/blob/60cfc90a0e0a87f6b7040ade6ac73c748c2f065c/docs/TESTING.md#sdk-replay).
+For Kili and Pipsqueak, use Python 3.11+ and [`dev/downstream`](https://github.com/jodobear/applecider/blob/master/dev/downstream). Komori has a [separate replay procedure](https://github.com/jodobear/komori/blob/60cfc90a0e0a87f6b7040ade6ac73c748c2f065c/docs/TESTING.md#sdk-replay).
 
 Use `https://github.com/jodobear/applecider` for new pins. Replay also accepts the pre-rename URL. The manifest and lockfile must agree. Generated patches preserve the consumer's URL.
 
@@ -120,9 +120,9 @@ FEED_PROBE="$PROJECT/target/$(rustc --print host-tuple)/debug/feed-probe" \
 
 ## Tool checks and task measurements
 
-[`dev/check tools`](../dev/check) checks the behavior inventory and runs offline tests for the development scripts. It skips the native Rust suite. See [shared CI helpers](../dev/SHARED.md) for pin checks and [temporary builds](AGENT_WORK.md) for target isolation and cleanup.
+[`dev/check tools`](https://github.com/jodobear/applecider/blob/master/dev/check) checks the behavior inventory and runs offline tests for the development scripts. It skips the native Rust suite. See [shared CI helpers](https://github.com/jodobear/applecider/blob/master/dev/SHARED.md) for pin checks and [temporary builds](AGENT_WORK.md) for target isolation and cleanup.
 
-[`dev/measure`](../dev/measure) records a task once, including retries. Keep fresh trials and replays in separate groups. Include failures, omit unknown metrics and store records privately outside all checkouts.
+[`dev/measure`](https://github.com/jodobear/applecider/blob/master/dev/measure) records a task once, including retries. Keep fresh trials and replays in separate groups. Include failures, omit unknown metrics and store records privately outside all checkouts.
 
 ```sh
 dev/measure record "$RECORDS" applecider consumer-v1 trial-01 "$REVISION" "$EVIDENCE" \
@@ -145,12 +145,12 @@ PROFILE_EXAMPLE="$PROFILE_EXAMPLE" cargo test --locked --test profile_cli -- --i
 
 ## Platform checks
 
-- **Browser.** [`dev/check-browser`](../dev/check-browser) runs the WASM probe in headless Chrome on loopback port 18765. Install `wasm32-unknown-unknown`, a WASM C compiler and archiver, matching ChromeDriver and `wasm-bindgen-cli` at the [locked version](../.github/wasm-probe/Cargo.lock). The adapter is test-only.
-- **Android.** The [ARM64 job](../.github/workflows/checks.yml) cross-links the profile example. Device behavior requires a separate run.
+- **Browser.** [`dev/check-browser`](https://github.com/jodobear/applecider/blob/master/dev/check-browser) runs the WASM probe in headless Chrome on loopback port 18765. Install `wasm32-unknown-unknown`, a WASM C compiler and archiver, matching ChromeDriver and `wasm-bindgen-cli` at the [locked version](https://github.com/jodobear/applecider/blob/master/.github/wasm-probe/Cargo.lock). The adapter is test-only.
+- **Android.** The [ARM64 job](https://github.com/jodobear/applecider/blob/master/.github/workflows/checks.yml) cross-links the profile example. Device behavior requires a separate run.
 
 ## Local relays
 
-The [Compose project](../dev/relays/compose.yaml) runs strfry and nostr-rs-relay on loopback ports 7777 and 7778. Their toxiproxy ports are 7787 and 7788. Always tear down after the run, including failures.
+The [Compose project](https://github.com/jodobear/applecider/blob/master/dev/relays/compose.yaml) runs strfry and nostr-rs-relay on loopback ports 7777 and 7778. Their toxiproxy ports are 7787 and 7788. Always tear down after the run, including failures.
 
 ```sh
 docker compose -f dev/relays/compose.yaml up -d --wait

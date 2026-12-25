@@ -10,7 +10,7 @@ The client library needs to embed in applications. A standalone relay server cou
 | ID | Agreement | Reason |
 |---|---|---|
 | 01 | [One modular library and an integrated SDK](PRODUCT.md#library-sdk-and-host). [NMP](https://github.com/pablof7z/nmp/blob/2ce3fdb536960b8a1f12c9f9f76c93ed4717f6c1/README.md#L18-L73) reference only. | Small consumers need one capability; apps need integrated setup. |
-| 02 | Choose the simplest design that preserves required behavior. Reuse existing code and third-party modules where they fit. Follow the [API compatibility policy](../CONTRIBUTING.md#api-compatibility). | Preserve tested guarantees through redesign. Reuse proven cryptography and avoid competing owners of relay work. |
+| 02 | Choose the simplest design that preserves required behavior. Reuse existing code and third-party modules where they fit. Follow the [API compatibility policy](https://github.com/jodobear/applecider/blob/master/CONTRIBUTING.md#api-compatibility). | Preserve tested guarantees through redesign. Reuse proven cryptography and avoid competing owners of relay work. |
 | 03 | Synchronous functional core plus first-class reactive APIs. | Lookup and long-lived view share rules. |
 | 04 | Store reads/watches local. Client coordinates relay work/network demand. | Opening local view predictable offline. |
 | 05 | Explicit read, refresh, live subscription. Freshness defaults deferred. | CLI/mobile bandwidth needs differ. |
