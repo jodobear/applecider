@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from shared.scope import check_guidance, check_references, git, guidance
+from shared.scope import PR_TEMPLATE, check_docs, check_guidance, check_references, git, guidance
 
 LOOKUP = "Look for a passing PR run"
 PLAN = "Select checks"
@@ -36,7 +36,7 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
 
-def reusable_changes(files):
+def reusable_changes(files, *, guides=()):
     """Keep cache inputs and the rules deciding eligibility on fresh checks."""
     if not 0 < len(files) < 300:
         return False
@@ -52,6 +52,8 @@ def reusable_changes(files):
         if change["status"] == "renamed" or "previous_filename" in change:
             paths.append(change["previous_filename"])
         for path in paths:
+            if path == PR_TEMPLATE and path in guides and change["status"] == "modified":
+                continue
             if (not path or path.startswith((".github/", "dev/shared", "dev/passed-pr",
                                             "dev/test-passed-pr", ".cargo/"))
                     or PurePosixPath(path).name in ("Cargo.lock", "Cargo.toml", "rust-toolchain",
@@ -111,7 +113,8 @@ def decide(get, repo, sha, before, workflow, checks, *, guides=()):
     """Use a single merged PR and the newest run. Lookup errors propagate to CI."""
     root = f"repos/{repo}"
     comparison = get(f"{root}/compare/{before}...{sha}")
-    if comparison["merge_base_commit"]["sha"] != before or not reusable_changes(comparison["files"]):
+    if (comparison["merge_base_commit"]["sha"] != before
+            or not reusable_changes(comparison["files"], guides=guides)):
         return False, "change requires fresh checks"
 
     if guides:
@@ -164,7 +167,10 @@ def verdict(get, repo, run, expected):
     return exact_jobs(page, run, expected, reporting=True)
 
 
-def main(workflow, checks, allowed, external):
+def main(workflow, checks, allowed, external, *, docs=()):
+    if sys.argv[1:] == ["docs"]:
+        check_docs(git("rev-parse", "HEAD").strip())
+        return
     env = os.environ
     repo, sha, base = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"], env["BEFORE"]
     push = env["GITHUB_EVENT_NAME"] == "push"
@@ -175,7 +181,7 @@ def main(workflow, checks, allowed, external):
         if env["CHECK_RESULT"] != ("skipped" if reused else "success"):
             raise SystemExit("unexpected reusable workflow result")
         if not prose and not reused:
-            check_references(base, sha, allowed, external)
+            check_references(base, sha, allowed, external, docs=docs)
         run = {"id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
                "head_sha": sha if push else env["PR_HEAD"]}
         if not verdict(api, repo, run, inventory(checks, prose, push=push, reused=reused)):
@@ -183,9 +189,9 @@ def main(workflow, checks, allowed, external):
         return
 
     head = git("rev-parse", sha + "^2").strip() if push else env["PR_HEAD"]
-    changed = guidance(base, sha, head, allowed)
+    changed = guidance(base, sha, head, allowed, docs=docs)
     if action == ["guidance"] and not push:
-        check_guidance(sha, changed, allowed, external)
+        check_guidance(sha, changed, allowed, external, docs=docs)
         return
     if action == ["plan"] and not push:
         result = "scope=guidance" if changed else "scope=full"
