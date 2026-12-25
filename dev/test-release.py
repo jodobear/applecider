@@ -389,6 +389,7 @@ pub mod pointer {
                 (sdk / 'docs').mkdir()
                 feed = sdk / 'docs/feed'
                 feed.mkdir()
+                shutil.copy(helper.parent.parent / "docs/feed/stage.py", feed)
                 (feed / 'Cargo.toml.example').write_text('[package]\nname="feed"\nversion="0.1.0"\nedition="2024"\n[dependencies]\napplecider={git="https://example.invalid/sdk",rev="unused"}\n')
                 for name in ['first.rs', 'live.rs', 'relay.rs']:
                     (feed / name).write_text('fn main() {}\n')

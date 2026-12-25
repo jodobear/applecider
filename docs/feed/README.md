@@ -1,8 +1,25 @@
-# Read three verified notes
+# Read a verified feed
 
-Build a standalone Cargo project. One local WebSocket peer sends signed notes out of order. The caller asks for kind 1 once and prints the retained IDs newest first. No account or public relay required.
+On Linux, run this command from the repository root or the unpacked crate. Use Python 3.11+, Rust 1.100.1 and a C compiler for aws-lc-rs. No account or public relay required.
 
-Use Rust 1.100.1, Git and a C compiler for aws-lc-rs. The [manifest](Cargo.toml.example) pins a Git revision. The [caller](first.rs) uses only Applecider and Tokio. The [live caller](live.rs) adds futures-util and serde_json. The [fixture](relay.rs) also needs tokio-tungstenite.
+```sh
+python3 docs/feed/check.py --demo
+```
+
+The demo builds a temporary Cargo project against your local Applecider source. Cargo may download dependencies. The [live caller](live.rs) verifies `NOTE_60` from [events.json](../../dev/behavior/reference/events.json), follows notes on loopback and refreshes the cached author's profile. Expect exit 0 and these lines on stdout.
+
+```text
+cached e70d4db4b3711c26dbed7b7c10dd2710c490b02a8cd4c82f88d4508f117fbd08
+live e873c0c18af7cd56ea046516f3b299c265fc23d3e493999def36f37a1f6afb47
+profile "alice-x"
+history unresolved
+```
+
+The peer sends a newer note while the profile request is pending. A successful refresh leaves gaps in note history unresolved. The demo checks both processes before printing the caller's output and removes the temporary project on exit.
+
+## Read three verified notes
+
+To keep a standalone project, use Git and the [manifest](Cargo.toml.example) with its pinned revision. One local WebSocket peer sends signed notes out of order. The [caller](first.rs) asks for kind 1 once and prints the retained IDs newest first. It uses only Applecider and Tokio. The live caller adds futures-util and serde_json. The [fixture](relay.rs) also needs tokio-tungstenite.
 
 From the SDK source directory, copy the files into a new directory. This works with the unpacked crate too.
 
@@ -79,6 +96,8 @@ history unresolved
 ```
 
 Expect a profile timeout on stderr and exit 1. The refresh budget is one second. The caller allows three seconds for the network reads together, then stops and joins both drivers. No manual stop required.
+
+In `live` mode the peer rejects a disconnect or CLOSE on either request during the first 900 ms after the update. At shutdown it accepts either CLOSE order. The checker also measures elapsed time, so a caller that reports a timeout after 100 ms fails even with the right diagnostic.
 
 To try a silent relay, run `./target/debug/examples/relay silent` and repeat the live command with its new URL. Without EOSE the caller never requests a profile. Only the cached ID appears on stdout. After three seconds the caller reports the feed deadline and unresolved history on stderr and exits with status 1. The separate `history unresolved` line on stdout appears only when a profile request returns a report.
 
