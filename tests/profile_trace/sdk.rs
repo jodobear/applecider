@@ -865,3 +865,80 @@ async fn insert_lag_counts_changes_while_recovery_keeps_ordered_evidence() {
   })
   .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_after_lease_check_commits_only_the_admitted_event() {
+  bounded_trace(async {
+    for refresh in [false, true] {
+      let (pool, mut peers, _driver) = relays(&[R1]);
+      let (entered, admitted) = oneshot::channel();
+      let entered = Mutex::new(Some(entered));
+      let (resume, gate) = std::sync::mpsc::channel();
+      let gate = Mutex::new(gate);
+      let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+      let clock_calls = calls.clone();
+      let size = Capacity::new(2).unwrap();
+      let (client, driver) = Client::open(EventStore::new(), size, move || {
+        if clock_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+          let _ = entered.lock().unwrap().take().unwrap().send(());
+          // Bound synchronous waiting too. Dropping the test's sender on
+          // failure disconnects this gate, so runtime shutdown cannot hang.
+          gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("test did not release admitted event");
+        }
+        NOW
+      });
+      // JoinSet aborts owned tasks if any assertion or outer timeout fails.
+      let mut owners = tokio::task::JoinSet::new();
+      owners.spawn(driver);
+      let mut inserts = client.watch_inserts().await.unwrap();
+      let mut pending =
+        Box::pin(client.refresh(&pool[0], alice_profiles(), Duration::from_secs(20)));
+      let live = if refresh {
+        assert!(pending.as_mut().now_or_never().is_none());
+        None
+      } else {
+        Some(client.follow(&pool[0], alice_profiles()).await.unwrap())
+      };
+      let peer = &mut peers[0];
+      peer.accept().await;
+      peer.send(event(OLD_41));
+      admitted.await.unwrap();
+      assert!(inserts.next().now_or_never().is_none());
+      // Queue another frame while synchronous admission is paused.
+      peer.send(event(HIGH_42));
+      drop(pending);
+      drop(live);
+      resume.send(()).unwrap();
+      // FIFO local command observes the completed synchronous admission.
+      assert_eq!(
+        client
+          .timeline(&Filter::default(), size)
+          .await
+          .unwrap()
+          .revision,
+        1
+      );
+      let commit = inserts.next().await.unwrap().unwrap();
+      assert_eq!((commit.revision, commit.id), (1, id(OLD_41)));
+      while !peer.closed.lock().unwrap().contains(&peer.sub) {
+        tokio::task::yield_now().await;
+      }
+      peer.send(event(LOW_42));
+      let page = client.timeline(&Filter::default(), size).await.unwrap();
+      assert_eq!(page.revision, 1);
+      assert_eq!(page.events.len(), 1);
+      assert_eq!(page.events[0].as_event().id, id(OLD_41));
+      assert_eq!(calls.load(Ordering::SeqCst), 1);
+      assert!(inserts.next().now_or_never().is_none());
+      assert!(peer.reqs.try_recv().is_err());
+      assert_eq!(peer.closed.lock().unwrap().len(), 1);
+      client.shutdown();
+      assert_eq!(owners.join_next().await.unwrap().unwrap().revision(), 1);
+    }
+  })
+  .await
+}
