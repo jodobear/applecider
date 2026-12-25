@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+## [0.1.0-rc.1]
+
+Applecider pairs a verified Nostr event store with a Tokio SDK. This
+candidate adds managed readers, bounded reads and local imports.
+
+- Use `ReadSession::open` to start the store and relay pool. Await
+  `shutdown()` even after a read error. Inspect `shutdown` and `store`
+  separately. Dropping the session aborts both tasks and loses the store.
+  Existing manual drivers remain available.
+- Import a `VerifiedEvent` through `Client::import` without opening a relay
+  connection. Check the returned admission outcome. Local observers and
+  network reads share the same store.
+- Register `watch_inserts` before following a feed. `Live::eose_revision`
+  separates initial rows from later arrivals, even during a profile refresh.
+  Recover a lagging view with `timeline_when_ready`. A snapshot cannot
+  reconstruct missing history.
+- Use `fetch_bounded_into` for finite reads across relays and
+  `History::next_page_bounded` for a single SDK page. Duplicates and invalid
+  events consume verification budgets. Unused relay shares stay reserved.
+  Transport buffers, decoding and store capacity have separate limits.
+- Run `cargo run --locked --example bounded_signer` to sign with an ephemeral
+  host key and publish once over loopback. Without an acknowledgement,
+  delivery may be unknown. The SDK never retries that send.
+
+Build with Rust 1.100.1 and a C compiler for aws-lc-rs. Enable `nip19`
+for offline `nevent` and `naddr` decoding. Checkpoints and saved history
+gaps require Unix. Browser support is limited to a probe.
+
+Existing manual readers need no migration. When switching a Git dependency
+to `https://github.com/jodobear/applecider`, update the lockfile and check
+the resolved revision.
+
 ## [0.1.0-alpha.1]
 
 This first alpha packages the Rust library and SDK together. Existing
