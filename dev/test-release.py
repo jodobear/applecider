@@ -338,6 +338,20 @@ class CargoPreparationTests(unittest.TestCase):
             manifest = tomllib.loads((consumer / "Cargo.toml").read_text(encoding="utf-8"))
             self.assertEqual(manifest["dependencies"]["applecider"], {"path": str(crate)})
 
+    @unittest.skipUnless(PACKAGE == 'applecider', "Feed demo belongs to Applecider")
+    def test_demo_leaves_packaged_docs_clean(self):
+        guide = Path(spec.origin).resolve().parent.parent / 'docs/feed'
+        with tempfile.TemporaryDirectory() as directory:
+            feed = Path(directory) / 'docs/feed'
+            feed.mkdir(parents=True)
+            shutil.copy(guide / 'check.py', feed)
+            # Stop before Cargo. Run with bytecode enabled even under python -B.
+            (feed / 'stage.py').write_text('def stage(crate, consumer): raise SystemExit(42)\n')
+            before = set(feed.rglob('*'))
+            demo = subprocess.run([sys.executable, '-E', 'check.py', '--demo'], cwd=feed)
+            self.assertEqual(demo.returncode, 42)
+            self.assertEqual(set(feed.rglob('*')), before)
+
     def test_real_cargo_preparation_and_preflight(self):
         helper = Path(spec.origin).resolve()
         library = PACKAGE == 'applecider'

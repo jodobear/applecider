@@ -143,9 +143,11 @@ def profile_note():
 
 def demo():
     from contextlib import chdir
-    from stage import stage
+    import runpy
 
     crate = Path(__file__).resolve().parents[2]
+    # Cargo packages docs/feed, so importing stage must not leave bytecode here.
+    stage = runpy.run_path(str(crate / "docs/feed/stage.py"))["stage"]
     with tempfile.TemporaryDirectory() as directory, chdir(directory):
         stage(crate, Path.cwd())
         subprocess.run(["cargo", "build", "--bin", "live", "--example", "relay",
