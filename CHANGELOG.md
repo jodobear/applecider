@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.1.0-rc.2]
+
+- Bounded history counts a matching EVENT even when a JSON field name
+  contains an unpaired surrogate. After EOSE, the page stays interrupted
+  and the same interval remains pending. Check `progress` before advancing.
+- Dropping a refresh or the last live lease stops later frames. An event
+  already past the lease check can still enter the store.
+- Run `python3 docs/feed/check.py --demo` on Linux with Python 3.11+
+  to see a live note arrive during a profile refresh. The demo uses
+  the local crate and a loopback relay.
+- The `bounded_signer` example reports later outcomes even if a relay
+  driver fails to shut down. An unknown result still needs reconciliation.
+
+No API migration from rc.1. Use Rust 1.100.1 and a C compiler for aws-lc-rs.
+Checkpoints and saved history gaps require Unix. Browser support remains
+limited to a probe.
+
 ## [0.1.0-rc.1]
 
 Applecider pairs a verified Nostr event store with a Tokio SDK. This
