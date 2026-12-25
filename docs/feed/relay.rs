@@ -103,6 +103,25 @@ async fn serve(
     if mode != Some("immediate") {
       socket.send(update).await?;
     }
+    if mode == Some("broken") {
+      socket
+        .send(Message::text(
+          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
+        ))
+        .await?;
+    }
+    // Hold both requests open before replying. For the one-second timeout
+    // allow 100 ms for local delivery of the profile REQ and update.
+    let pending_ms = match mode {
+      Some("profile" | "closed") => 250,
+      _ => 900,
+    };
+    if tokio::time::timeout(Duration::from_millis(pending_ms), socket.next())
+      .await
+      .is_ok()
+    {
+      return Err("connection or request ended during pending profile refresh".into());
+    }
     if mode == Some("profile") {
       socket
         .send(Message::text(
@@ -112,12 +131,6 @@ async fn serve(
       socket
         .send(Message::text(json!(["EOSE", profile[1]]).to_string()))
         .await?;
-    } else if mode == Some("broken") {
-      socket
-        .send(Message::text(
-          json!(["EVENT", profile[1], author["BROKEN_43"]]).to_string(),
-        ))
-        .await?;
     } else if mode == Some("closed") {
       socket
         .send(Message::text(
@@ -125,7 +138,7 @@ async fn serve(
         ))
         .await?;
     }
-    // A profile CLOSE must not disconnect the live subscription.
+    // Shutdown can deliver the two CLOSEs in either order.
     while let Some(frame) = socket.next().await {
       let frame = frame?;
       if frame.is_close() {
