@@ -113,7 +113,9 @@ def check_feed_consumer(crate, scratch):
     verify_consumer_source(consumer, crate)
     run("cargo", "build", "--locked", "--bins", "--example", "relay",
         "--manifest-path", str(consumer / "Cargo.toml"), "--target-dir", str(consumer / "target"))
-    run(sys.executable, "-B", "check.py", cwd=consumer)
+    output = run(sys.executable, "-B", "check.py", cwd=consumer)
+    if "Finite, live, profile, interruption and cache refusal checks passed" not in output.splitlines():
+        raise ValueError("Packaged feed checks missing success marker")
 
 
 def event_fields(event):

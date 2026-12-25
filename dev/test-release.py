@@ -161,7 +161,7 @@ class PreparationTests(unittest.TestCase):
             self.assertTrue((kwargs['cwd'] / 'check.py').is_file())
             self.assertEqual((kwargs['cwd'] / 'examples/events.json').read_bytes(),
                              (Path(spec.origin).parent / 'behavior/reference/events.json').read_bytes())
-            return ''
+            return 'Finite, live, profile, interruption and cache refusal checks passed\n'
         if args[:2] == ('cargo', 'build'):
             if '--bins' in args:
                 self.assertIn('--locked', args)
@@ -247,13 +247,19 @@ class PreparationTests(unittest.TestCase):
                     self.assertFalse((output / 'SHA256SUMS').exists())
 
     def test_consumer_requires_exact_success_marker(self):
-        for index, stdout in enumerate(['', 'packaged nip19 consumer passed extra\n',
-                                         'prefix packaged nip19 consumer passed\n']):
+        for command, marker in [
+            (('cargo', 'run'), 'packaged nip19 consumer passed'),
+            ((sys.executable, '-B'), 'Finite, live, profile, interruption and cache refusal checks passed'),
+        ]:
+            self.check_success_marker(command, marker)
+
+    def check_success_marker(self, command, marker):
+        for index, stdout in enumerate(['', marker + ' extra\n', 'prefix ' + marker + '\n']):
             def noop(*args, **kwargs):
                 result = self.command(*args, **kwargs)
-                return stdout if args[:2] == ('cargo', 'run') else result
-            output = self.root / f'noop-{index}'
-            with self.subTest(stdout=stdout), patch.object(release, 'run', side_effect=noop):
+                return stdout if args[:2] == command else result
+            output = self.root / f'noop-{command[1]}-{index}'
+            with self.subTest(command=command, stdout=stdout), patch.object(release, 'run', side_effect=noop):
                 with self.assertRaisesRegex(ValueError, 'success marker'):
                     release.prepare('0.1.0', output)
             self.assertFalse((output / 'SHA256SUMS').exists())
@@ -387,7 +393,7 @@ pub mod pointer {
                 for name in ['first.rs', 'live.rs', 'relay.rs']:
                     (feed / name).write_text('fn main() {}\n')
                 (feed / 'relay.rs').write_text('fn main() { assert!(!include_str!("events.json").is_empty()); }\n')
-                (feed / 'check.py').write_text('from pathlib import Path\nimport json\nassert json.loads(Path("examples/events.json").read_text())["OLD_41"]\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\n')
+                (feed / 'check.py').write_text('from pathlib import Path\nimport json\nassert json.loads(Path("examples/events.json").read_text())["OLD_41"]\nassert Path("target/debug/feed").is_file()\nassert Path("target/debug/live").is_file()\nassert Path("target/debug/examples/relay").is_file()\nprint("Finite, live, profile, interruption and cache refusal checks passed")\n')
                 (sdk / 'tests/profile_trace/sdk').mkdir(parents=True)
                 (sdk / 'tests/profile_trace/sdk/history.json').write_text('[]')
                 (sdk / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.100.1"\n')
